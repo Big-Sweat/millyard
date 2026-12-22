@@ -1,0 +1,16 @@
+name: Something is wrong
+description: A crash, a wrong number, or a screen that misbehaves
+labels: [bug]
+body:
+  - type: dropdown
+    attributes: { label: Which app, options: [Cribwork, Rillwork, Desktop shell] }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: What happened, description: What you did, what you expected, what you got }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Project file, description: Save the project from the app menu and drag the file here (zip it first). Leave out anything confidential. }
+  - type: input
+    attributes: { label: Expected value and where it comes from, description: "For wrong numbers: a hand calculation, a textbook, or another program" }
+  - type: input
+    attributes: { label: Browser or desktop version, and your computer }

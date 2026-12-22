@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rillwork flow simulation</title>
+<meta name="claude:search" content="Rillwork is a computational fluid dynamics (CFD) workbench that runs in the page. Build or import a mesh, choose turbulence, heat and material settings, set boundaries, solve the flow, then look at contours, vectors, pathlines, plots, forces and reports. Teal and white engineering app with an outline, a settings panel, a 2D and 3D viewer and a typed console. Also known as a flow solver, wind tunnel simulator or finite-volume Navier-Stokes solver.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600&family=Barlow:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app.css">
+<script type="application/json" id="claude-artifacts-manifest">{"permissions": []}</script>
+</head>
+<body data-tab="view">
+<claude-header id="top">
+  <button id="b-outline" class="bar-btn" aria-label="Show the outline" aria-expanded="false"><svg class="i"><path d="M3 4.5h10M5.5 8H13M5.5 11.5H13"/></svg></button>
+  <div id="brand">
+    <svg id="wheel" viewBox="0 0 32 32" aria-hidden="true">
+      <g class="turn" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+        <circle cx="16" cy="14" r="8.2"/>
+        <circle cx="16" cy="14" r="1.6" fill="currentColor"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(45 16 14)"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(90 16 14)"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(135 16 14)"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(180 16 14)"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(225 16 14)"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(270 16 14)"/>
+        <path d="M16 11V1.8M13.7 1.8h4.6" transform="rotate(315 16 14)"/>
+      </g>
+      <path class="water" d="M1.5 28.4c2.4-2 4.8-2 7.2 0s4.9 2 7.3 0 4.9-2 7.3 0 4.8 2 7.2 0" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+    </svg>
+    <span id="word">Rillwork</span>
+  </div>
+  <input id="case-name" aria-label="Case name" value="" spellcheck="false" autocomplete="off">
+  <nav id="menus" aria-label="Menus">
+    <button class="bar-btn text" id="m-file" aria-haspopup="menu" aria-expanded="false">File</button>
+    <button class="bar-btn text" id="m-mesh" aria-haspopup="menu" aria-expanded="false">Mesh</button>
+    <button class="bar-btn text" id="m-setup" aria-haspopup="menu" aria-expanded="false">Setup</button>
+    <button class="bar-btn text" id="m-solution" aria-haspopup="menu" aria-expanded="false">Solution</button>
+    <button class="bar-btn text" id="m-results" aria-haspopup="menu" aria-expanded="false">Results</button>
+    <button class="bar-btn text" id="m-view" aria-haspopup="menu" aria-expanded="false">View</button>
+    <button class="bar-btn text" id="m-all" aria-haspopup="menu" aria-expanded="false">Menu</button>
+  </nav>
+  <button id="b-search" aria-label="Search settings and results"><svg class="i"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg><span>Find a setting, or the term you know</span><kbd id="k-search">Ctrl K</kbd></button>
+  <div id="runbar" role="group" aria-label="Run controls">
+    <button id="b-init" class="bar-btn text">Initialize</button>
+    <label id="run-count"><input id="run-n" inputmode="numeric" autocomplete="off" aria-label="Number of Iterations"><span id="run-unit">iterations</span></label>
+    <button id="b-run"><svg class="i"><path d="M5 3.200v9.600l8-4.800z" fill="currentColor" stroke="none"/></svg><span>Calculate</span></button>
+  </div>
+</claude-header>
+
+<div id="work">
+  <nav id="outline" aria-label="Outline"><p class="wait">Loading the outline…</p></nav>
+  <section id="panel" aria-label="Settings"><p class="wait">Loading settings…</p></section>
+  <main id="stage">
+    <div id="tabs" role="tablist" aria-label="Views">
+      <button role="tab" id="t-graphics" aria-controls="pane-graphics" aria-selected="true">Graphics</button>
+      <button role="tab" id="t-residuals" aria-controls="pane-residuals" aria-selected="false" tabindex="-1">Residuals</button>
+      <button role="tab" id="t-monitors" aria-controls="pane-monitors" aria-selected="false" tabindex="-1">Monitors</button>
+      <button role="tab" id="t-plot" aria-controls="pane-plot" aria-selected="false" tabindex="-1">XY Plot</button>
+      <span id="tab-note"></span>
+    </div>
+    <div id="panes">
+      <div id="pane-graphics" class="pane" role="tabpanel" aria-labelledby="t-graphics">
+        <div id="view">
+          <canvas id="gl" tabindex="0" aria-label="Picture of the flow. Drag to move or rotate, scroll to zoom, click a boundary to select it, right-click for actions."></canvas>
+          <div id="labels" aria-hidden="true"></div>
+          <div id="viewtools" role="toolbar" aria-label="View"></div>
+          <div id="sketchbar" hidden></div>
+          <output id="hover" hidden></output>
+          <div id="busy" hidden><svg viewBox="0 0 32 32" aria-hidden="true"><use href="#wheel"/></svg><span></span></div>
+          <div id="blank" hidden></div>
+          <div id="zoombox" hidden></div>
+        </div>
+        <div id="what-box"></div>
+        <div id="legend"></div>
+      </div>
+      <div id="pane-residuals" class="pane chart-pane" role="tabpanel" aria-labelledby="t-residuals" hidden></div>
+      <div id="pane-monitors" class="pane chart-pane" role="tabpanel" aria-labelledby="t-monitors" hidden></div>
+      <div id="pane-plot" class="pane chart-pane" role="tabpanel" aria-labelledby="t-plot" hidden></div>
+    </div>
+    <section id="console" aria-label="Console">
+      <div id="con-size" role="separator" aria-orientation="horizontal" aria-label="Resize the console" tabindex="0"></div>
+      <div id="con-head">
+        <button id="b-con" aria-expanded="true" aria-controls="con-body"><svg class="i"><path d="m4 6 4 4 4-4"/></svg>Console</button>
+        <output id="status">Starting…</output>
+        <button id="b-script" class="mini">Script</button>
+        <button id="b-clear" class="mini">Clear</button>
+      </div>
+      <div id="con-body">
+        <div id="log" role="log" aria-live="polite" tabindex="0"></div>
+        <form id="con-form"><label for="con-in">&gt;</label><input id="con-in" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type help, or a command such as calculate 200"><div id="con-hint" hidden></div></form>
+      </div>
+    </section>
+  </main>
+</div>
+
+<nav id="phone" aria-label="Sections">
+  <button data-go="outline"><svg class="i"><path d="M3 4.500h10M5.5 8H13M5.5 11.500H13"/></svg>Outline</button>
+  <button data-go="panel"><svg class="i"><path d="M3 5h6M12 5h1M3 11h1M7 11h6"/><circle cx="10.5" cy="5" r="1.5"/><circle cx="5.5" cy="11" r="1.5"/></svg>Settings</button>
+  <button data-go="view"><svg class="i"><path d="M2.5 5.500c2-1.5 3.5-1.5 5.5 0s3.5 1.5 5.5 0M2.5 10c2-1.5 3.5-1.5 5.5 0s3.5 1.5 5.5 0"/></svg>View</button>
+  <button data-go="console"><svg class="i"><path d="m3.5 5 3 3-3 3M8.5 11.500h4"/></svg>Console</button>
+</nav>
+
+<div id="scrim" hidden></div>
+<div id="menu" role="menu" hidden></div>
+<dialog id="find" aria-label="Search"></dialog>
+<dialog id="sheet"></dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<input type="file" id="file" hidden>
+<script src="app.js"></script>
+</body>
+</html>

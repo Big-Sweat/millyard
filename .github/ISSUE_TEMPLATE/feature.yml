@@ -1,0 +1,9 @@
+name: Idea or missing feature
+description: Something one of the apps should do
+labels: [idea]
+body:
+  - type: textarea
+    attributes: { label: The job you are trying to do }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: How you do it today }

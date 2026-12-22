@@ -1,0 +1,10 @@
+node_modules/
+desktop/app/
+desktop/native/
+desktop/out/
+desktop/builder.json
+desktop/icon.png
+**/desktop/native/build/
+**/dist/
+*.log
+.DS_Store

@@ -1,0 +1,20 @@
+{
+  "name": "millyard-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop shell for the Millyard apps",
+  "author": "Millyard contributors",
+  "license": "MIT OR Apache-2.0",
+  "main": "main.js",
+  "scripts": {
+    "prepare-app": "node build.js",
+    "start": "node build.js && electron .",
+    "dist": "node build.js && electron-builder --config builder.json --publish never"
+  },
+  "devDependencies": {
+    "@fontsource/barlow": "^5.2.0",
+    "@fontsource/barlow-semi-condensed": "^5.2.0",
+    "electron": "^45.8.0",
+    "electron-builder": "^26.18.0"
+  }
+}

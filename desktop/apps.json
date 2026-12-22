@@ -1,0 +1,13 @@
+{
+  "cribwork": {
+    "name": "Cribwork", "appId": "org.millyard.cribwork", "native": true,
+    "about": "Stress, vibration, heat, buckling and impact analysis",
+    "open": ["cribwork", "step", "stp", "stl", "3mf", "inp", "cdb", "dat", "bdf", "k"],
+    "files": [{ "ext": "cribwork", "name": "Cribwork project", "role": "Editor" }]
+  },
+  "rillwork": {
+    "name": "Rillwork", "appId": "org.millyard.rillwork", "native": false,
+    "about": "Flow and heat simulation",
+    "open": ["msh", "stl"], "files": []
+  }
+}

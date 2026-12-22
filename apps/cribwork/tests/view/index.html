@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Viewer bench</title>
+<style>
+html,body{margin:0;height:100%;font:13px/1.4 system-ui,sans-serif;background:#e6eaec;color:#1c2529}
+#bar{height:40px;display:flex;gap:6px;align-items:center;padding:0 10px;box-sizing:border-box;overflow:auto}
+#stage{position:absolute;inset:40px 0 0 0}
+canvas{position:absolute;inset:0;width:100%;height:100%;outline:none}
+#hud{position:absolute;inset:0}
+body.dark{background:#171b1e;color:#e2e7ea}
+button,select{font:inherit}
+</style></head>
+<body><div id="bar"></div><div id="stage"><canvas id="c"></canvas><div id="hud"></div></div>
+<script src="../../js/base.js"></script><script src="../../js/view.js"></script><script src="models.js"></script><script src="demo.js"></script>
+</body></html>

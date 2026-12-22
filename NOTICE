@@ -1,0 +1,15 @@
+Millyard: Cribwork, Rillwork and the desktop shell
+Copyright 2026 Big-Sweat and the Millyard contributors
+
+Licensed under either the MIT License (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE), at your option.
+
+These parts come from other people and keep their own licenses:
+
+  apps/cribwork/vendor/occt-import-js.*   occt-import-js by Viktor Kovacs, with Open CASCADE Technology.
+                                          LGPL-2.1, see the license files beside them. Used unmodified, as separate
+                                          files that can be replaced. Source: https://github.com/kovacsv/occt-import-js
+  apps/rillwork/delaunator.min.js         Delaunator by Mapbox. ISC License.
+                                          Source: https://github.com/mapbox/delaunator
+  Barlow fonts (desktop builds only)      The Barlow Project Authors. SIL Open Font License 1.1.
+
+Product names mentioned for file compatibility belong to their owners. Millyard is not affiliated with or endorsed by any of them.
