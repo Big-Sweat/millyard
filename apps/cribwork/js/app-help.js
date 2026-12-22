@@ -9,7 +9,7 @@
     ['Assign a material to a body', 'Select the part and use Material, or right-click it. Select several parts to set them together.'],
     ['Make automatic contacts', 'Connections, then Find contacts. Touching faces are paired and bonded; change the type on each.', go('Find contacts', () => A.findContacts())],
     ['Set body sizing, face sizing, a sweep', 'Mesh, then Add control: Sizing for bodies, faces, edges or a sphere; Method for bricks or tetrahedra.'],
-    ['Insert a load by right-clicking', 'Pick faces on the model and right-click, right-click the analysis in the outline, or press ' + 'the key for loads. Only loads that fit that analysis are offered.'],
+    ['Insert a load by right-clicking', 'Pick faces on the model and right-click, right-click the analysis in the outline, or use the loads key listed under Keys and mouse. Only loads that fit that analysis are offered.'],
     ['Change what an existing load applies to', 'Drag it from the outline onto the model. Drop it on picked faces to use all of them; hold Ctrl to add instead of replace.'],
     ['Copy loads to another analysis', 'Copy and paste them in the outline, drag them across with Ctrl held, or right-click and use Copy to.'],
     ['Use a tabular or function load', 'Open the small arrow beside any load value and choose Table or Formula.'],

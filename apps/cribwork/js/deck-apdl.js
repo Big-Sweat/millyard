@@ -4,8 +4,6 @@
    TR.deckApdl.read(text, {name, units, include(name)})
         -> { doc, assets, script, issues:[{line, text, why, level:'skipped'|'changed'|'note'}], requests, summary, warnings:[text] }
         Nothing is dropped silently: every line that has no place here is listed in issues with the reason.
-        text may be the bytes of the file. A deck that carries a finished mesh (NBLOCK and EBLOCK, as front ends export it) is read by the
-        second half of this file, which keeps contacts, remote points, joints, bolts and load steps; anything that builds shapes goes the first way.
    TR.deckApdl.session({units})       -> { line(text) -> {out:[text], issues}, build() }   one line at a time, for a console
    TR.deckApdl.write(doc, geom, mesh, result, res, opts) -> text of a deck with the mesh, materials, loads and settings of a project
 
@@ -178,7 +176,6 @@
       const jump = (label) => { const t = L.findIndex((q) => q.t.trim().toUpperCase() === label); if (t < 0) throw new Skip('There is no label “' + label + '”.'); return t; };
       for (let i = 0; i < L.length; i++) {
         const l = L[i]; this.n = l.n; this.text = l.t;
-        if (l.bulk) { this.takeBulk(l.bulk); continue; }
         const w = uncomment(l.t).trim(); if (!w) continue;
         const u = w.toUpperCase(), h = u.split(/[,\s]/)[0];
         try {
@@ -196,7 +193,7 @@
             }
           } else if (h === '*ELSEIF' || h === '*ELSE') { const P = to.get(i); if (P) i = P.end; } else if (h === '*ENDIF' || h === '*END' || h[0] === ':') { /* nothing left to do */ } else if (h === '*GO') { const k = jump(cut(u)[1]); if (k <= i && (this.jumps = (this.jumps || 0) + 1) > 1e5) throw new Skip('This jump never ends.'); i = k; } else if (h === '*REPEAT') this.repeat(cut(w));
           else if (h === '*CREATE') { const P = to.get(i), e = P ? P.end : L.length; this.macros.set(cut(u)[1].replace(/\.MAC$/, ''), L.slice(i + 1, e)); i = e; } else if (h === 'NBLOCK' || h === 'EBLOCK' || h === 'CMBLOCK') i = this.block(h, cut(w), L, i);
-          else if (h === '/EXIT' || h === '/QUIT' || h === '/EOF') return; else if (h === '/COM' || h === '/STITLE' || h === 'C***') { if (this.comment) this.comment(w); } else if (h === '/TITLE') this.title = w.slice(7).trim();
+          else if (h === '/EXIT' || h === '/QUIT' || h === '/EOF') return; else if (h === '/COM' || h === '/STITLE' || h === 'C***') { /* a comment */ } else if (h === '/TITLE') this.title = w.slice(7).trim();
           else for (const part of splitDollar(w)) this.command(part.trim());
         } catch (x) {
           if (x instanceof Skip || (x && x.plain)) this.say('skipped', x.message); else { if (globalThis.TR_DEBUG) console.error(x); this.say('skipped', 'This line could not be read (' + (x && x.message) + ').'); }
@@ -235,12 +232,11 @@
       if (m) return this.assign(m[1], m[2], m[3]);
       const a = cut(w), h = a[0].toUpperCase(), s = h.slice(0, 4);
       if (s !== '*REP') this.lastCmd = w;
-      if (this.own) { const g = this.own(h, s, a, w); if (g) return g.call(this, a, w); }
       const f = H[h] || (h.length >= 4 && h[0] !== '*' && SHORT[s] ? H[SHORT[s]] : null);
       if (f) return f.call(this, a, w);
       if (this.macros.has(h)) return this.use([h, ...a]);
       const why = NOWAY[h] || NOWAY[s]; if (why) throw new Skip(why[0].toUpperCase() + why.slice(1) + '.');
-      if (quiet.has(s)) { this.hush = (this.hush || 0) + 1; return; } // pictures, listings, files
+      if (quiet.has(s)) return; // pictures, listings, files
       const inc = this.opt.include && this.opt.include(h); if (inc) return this.use([h, ...a], inc);
       throw new Skip('“' + a[0] + '” isn’t a command this reader knows.');
     }
@@ -490,7 +486,6 @@
 
   const H = {
     /* ---- general ---- */
-    '*TAXIS'(a) { const m = /^(\w+)(\(.*\))?$/.exec(a[1].replace(/\s/g, '')), p = m && this.par.get(m[1].toUpperCase()); if (!(p instanceof Arr)) throw new Skip('“' + a[1] + '” is not a table.'); const ix = m[2] ? cut(m[2].slice(1, -1)).map((x) => this.num(x)) : [1], ax = this.int(a[2], 1); a.slice(3).forEach((v, i) => { if (v === '') return; const k = [ax === 1 ? ix[0] + i : 0, ax === 2 ? (ix[ax - 1] || 1) + i : ax === 1 ? 0 : 0, 1]; p.set(k, this.num(v)); }); },
     '/CLEAR'() { const p = this.par; this.reset(); this.par = p; this.par.clear(); }, '*SET'(a) { this.assign(a[1], /\(/.test(a[1]) ? a[1].slice(a[1].indexOf('(')) : null, a.slice(2).join(',')); },
     '/UNITS'(a) { this.unitsWord = this.word(a[1]); }, '*AFUN'(a) { this.deg = this.word(a[1]).startsWith('DEG'); }, '*ULIB'() { throw new Skip('Macro libraries are not part of this deck.'); }, '*USE'(a) { this.use(a); }, '/PMACRO'() {}, 'PARRES'() { throw new Skip('Saved parameters are not part of this deck.'); },
     FINISH() {}, '/SOLU'() { if (this.runs.length) this.an = Object.assign({}, this.an, { id: ++this.anN }); }, '/PREP7'() {}, '*ASK'(a) { this.par.set(this.word(a[1]), this.num(a[3], 0)); this.say('changed', 'The deck asks for a value here; its default was used.'); },
@@ -515,8 +510,8 @@
     MPDATA(a) { const l = this.word(a[1]); let i = 4, st = 1; if (l === 'UVID') return; if (!MPLAB[l]) throw new Skip('Material property “' + l + '” is not used here.'); if (/^\s*$/.test(a[3] || '') || Number.isInteger(+a[3])) st = this.int(a[3], 1); else i = 3; const m = this.matOf(this.int(a[2], 1)); if (!m[l] || !m[l].tab) m[l] = { tab: [], T: this.mptemp }; m[l].T = this.mptemp.slice(); a.slice(i).forEach((x, k) => { if (x !== '') m[l].tab[st - 1 + k] = this.num(x); }); },
     MPDELE(a) { const m = this.matOf(this.int(a[2], 1)); delete m[this.word(a[1])]; }, MPCHG(a) { const m = this.int(a[1]); for (const e of this.ids('elem', a[2])) this.elem.get(e).mat = m; }, EMODIF(a) { const k = { MAT: 'mat', TYPE: 'type', REAL: 'real', SECN: 'sec' }[this.word(a[2])]; if (!k) throw new Skip('Changing single nodes of elements is not read.'); for (const e of this.ids('elem', a[1])) this.elem.get(e)[k] = this.int(a[3]); },
     MPCOPY() { throw new Skip('Copying materials is not read.'); },
-    TB(a) { const l = this.word(a[1]), id = this.int(a[2], 1), o = { lab: l, opt: this.word(a[5]), npts: a[4] ? this.int(a[4], 0) : 0, temps: [], sets: [], data: [], pts: [], line: this.n, text: this.text }; if (l === 'DAMA' || l === 'FAIL') throw new Skip('Material damage is not supported.'); if (!TBLAB.has(l)) throw new Skip('The material model “' + l + '”' + (o.opt ? ' (' + o.opt + ')' : '') + ' is not supported.'); this.tb.set(id, (this.tb.get(id) || []).filter((x) => x.lab !== l).concat(o)); this.tbNow = o; },
-    TBTEMP(a) { const t = this.tbNow; if (!t) return; const v = this.num(a[1]); t.temps.push(v); t.next = 0; t.sets.push({ T: v, data: t.temps.length === 1 ? t.data : [] }); if (t.temps.length === 2 && !t.lab.startsWith('ELAS')) this.say('changed', 'Only the data at the first temperature is kept for this material model.'); }, TBDATA(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); const to = t.sets.length ? t.sets[t.sets.length - 1].data : t.data, s = this.int(a[1], (t.next || 0) + 1) || 1; a.slice(2).forEach((x, i) => { if (x !== '') to[s - 1 + i] = this.num(x); }); t.next = s - 1 + a.length - 2; }, TBPT(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); if (t.temps.length > 1) return; t.pts.push(/^[A-Z]/i.test(a[1] || 'D') ? [this.num(a[2]), this.num(a[3])] : [this.num(a[1]), this.num(a[2])]); }, TBDELE(a) { this.tb.set(this.int(a[2], 1), (this.tb.get(this.int(a[2], 1)) || []).filter((x) => x.lab !== this.word(a[1]))); }, TBCOPY() { throw new Skip('Copying materials is not read.'); }, TBFIELD() { throw new Skip('Properties that depend on other fields are not supported.'); },
+    TB(a) { const l = this.word(a[1]), id = this.int(a[2], 1), o = { lab: l, opt: this.word(a[5]), temps: [], T: null, data: [], pts: [], line: this.n, text: this.text }; if (l === 'DAMA' || l === 'FAIL') throw new Skip('Material damage is not supported.'); if (!TBLAB.has(l)) throw new Skip('The material model “' + l + '”' + (o.opt ? ' (' + o.opt + ')' : '') + ' is not supported.'); this.tb.set(id, (this.tb.get(id) || []).filter((x) => x.lab !== l).concat(o)); this.tbNow = o; },
+    TBTEMP(a) { if (!this.tbNow) return; this.tbNow.temps.push(this.num(a[1])); if (this.tbNow.temps.length === 2) this.say('changed', 'Only the data at the first temperature is kept for this material model.'); }, TBDATA(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); if (t.temps.length > 1) return; const s = this.int(a[1], 1); a.slice(2).forEach((x, i) => { if (x !== '') t.data[s - 1 + i] = this.num(x); }); }, TBPT(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); if (t.temps.length > 1) return; t.pts.push([this.num(a[2]), this.num(a[3])]); }, TBDELE(a) { this.tb.set(this.int(a[2], 1), (this.tb.get(this.int(a[2], 1)) || []).filter((x) => x.lab !== this.word(a[1]))); }, TBCOPY() { throw new Skip('Copying materials is not read.'); }, TBFIELD() { throw new Skip('Properties that depend on other fields are not supported.'); },
     TREF(a) { this.tref = this.num(a[1]); }, TOFFST(a) { this.toffst = this.num(a[1]); },
 
     /* ---- nodes and elements by hand ---- */
@@ -601,7 +596,7 @@
   /* names worth abbreviating: the first four letters say which command is meant, unless two share them */
   const SHORT = {}; { const twice = new Set(); for (const h of Object.keys(H)) { if (h.length < 4) continue; const s = h.slice(0, 4); if (SHORT[s] && SHORT[s] !== h) twice.add(s); else SHORT[s] = h; } for (const s of twice) if (!H[s]) SHORT[s] = { SFED: 'SFEDELE', SECD: 'SECDATA', ESEL: 'ESEL', ESLV: 'ESLV' }[s] || SHORT[s]; }
   const MPLAB = Object.fromEntries('EX EY EZ NUXY NUYZ NUXZ PRXY PRYZ PRXZ GXY GYZ GXZ ALPX ALPY ALPZ CTEX CTEY CTEZ REFT DENS KXX KYY KZZ C MU DAMP BETD DMPR DMPS HF EMIS ALPD ENTH'.split(' ').map((k) => [k, 1]));
-  const TBLAB = new Set('BISO MISO BKIN KINH MKIN PLAS HYPE ELAS MOON SDAM FRIC'.split(' ').concat('PLASTIC', 'HYPER', 'ELASTIC', 'NEO', 'MOONEY', 'CHAB', 'SDAMP'));
+  const TBLAB = new Set('BISO MISO BKIN KINH MKIN PLAS HYPE ELAS MOON'.split(' ').concat('PLASTIC', 'HYPER', 'ELASTIC', 'NEO', 'MOONEY', 'CHAB'));
   const zxy = ([z, x, y]) => { const c = Math.cos, s = Math.sin, Z = rotZ(z), X = [1, 0, 0, 0, c(x), -s(x), 0, s(x), c(x)], Y = [c(y), 0, s(y), 0, 1, 0, -s(y), 0, c(y)]; return matMul(matMul(Z, X), Y); };
   const frame = (o, x, p) => { if (!o || !x) throw new Skip('A point of this axis system does not exist.'); const X = v3.unit(v3.sub(x, o)), z = v3.unit(v3.cross(X, v3.sub(p || v3.add(o, v3.perp(X)), o))), y = v3.cross(z, X); return [X[0], y[0], z[0], X[1], y[1], z[1], X[2], y[2], z[2]]; };
   const attrs = (d, a) => ({ mat: d.int(a[1], 1), real: d.int(a[2], 1), type: d.int(a[3], 1), sec: d.int(a[5], 1) });
@@ -719,9 +714,9 @@
   const flipWedge = (r) => ({ type: r.type, n: [3, 4, 5, 0, 1, 2, ...(r.n.length > 6 ? [9, 10, 11, 6, 7, 8, 12, 13, 14] : [])].map((i) => r.n[i]), sides: r.sides.map((s) => (s === 0 ? 1 : s === 1 ? 0 : s)) });
 
   /* ---- which units the numbers are in ---- */
-  const SYS = { m: { L: 1, F: 1, f: 0, name: 'metres, newtons and pascals' }, mm: { L: 1e-3, F: 1, f: 0, name: 'millimetres, newtons and megapascals' }, in: { L: 0.0254, F: 4.4482216152605, f: 1, name: 'inches, pounds of force and psi' }, ft: { L: 0.3048, F: 4.4482216152605, f: 1, name: 'feet, pounds of force and pounds per square foot' }, cgs: { L: 0.01, F: 1e-5, f: 0, doc: 'mm', name: 'centimetres, grams and seconds' }, um: { L: 1e-6, F: 1e-6, f: 0, doc: 'mm', name: 'micrometres, kilograms and seconds' } };
+  const SYS = { m: { L: 1, F: 1, f: 0, name: 'metres, newtons and pascals' }, mm: { L: 1e-3, F: 1, f: 0, name: 'millimetres, newtons and megapascals' }, in: { L: 0.0254, F: 4.4482216152605, f: 1, name: 'inches, pounds of force and psi' }, ft: { L: 0.3048, F: 4.4482216152605, f: 1, name: 'feet, pounds of force and pounds per square foot' } };
   function guessUnits(d) {
-    const w = { SI: 'm', MKS: 'm', MPA: 'mm', BIN: 'in', BFT: 'ft', CGS: 'cgs', UMKS: 'um' }[d.unitsWord]; if (d.opt.units && SYS[d.opt.units]) return [d.opt.units, 'as you chose'];
+    const w = { SI: 'm', MKS: 'm', MPA: 'mm', BIN: 'in', BFT: 'ft', CGS: '', UMKS: '' }[d.unitsWord]; if (d.opt.units && SYS[d.opt.units]) return [d.opt.units, 'as you chose'];
     if (w) return [w, 'from its /UNITS line'];
     let E = 0, rho = 0; for (const m of d.mp.values()) { const v = first(m.EX); if (v) E = Math.max(E, v); if (m.DENS) rho = Math.max(rho, first(m.DENS)); }
     if (rho > 0) { if (rho > 90) return ['m', 'guessed from the density']; if (rho < 5e-8 && rho > 1e-11) return ['mm', 'guessed from the density']; if (rho < 5e-3 && rho > 2e-5) return ['in', 'guessed from the density']; }
@@ -731,13 +726,12 @@
   const first = (v) => (v == null ? 0 : typeof v === 'number' ? v : v.tab ? v.tab.find((x) => x != null) || 0 : v.poly[0]);
   const keyOf = (ids) => { let a = 5381, b = 0x811c9dc5; for (const i of ids) { a = (Math.imul(a, 33) + i) | 0; b = Math.imul(b ^ i, 16777619); } return ids.length + ':' + (a >>> 0).toString(36) + (b >>> 0).toString(36); };
 
-  /* units, scaling and materials, shared by both ways of building a project */
-  Deck.prototype.toolkit = function () {
+  Deck.prototype.build = function () {
     const me = this, [sys, how] = guessUnits(this), Un = SYS[sys], L = Un.L, F = Un.F, P = F / (L * L), kT = Un.f ? 1 / 1.8 : 1;
-    const heatAny = this.runs.some((r) => r.heat) || this.isHeat(), W = this.btu ? 1055.05585 : F * L; // watts per unit of heat flow
+    const heatAny = this.runs.some((r) => r.heat) || this.isHeat();
     const off0 = this.toffst != null ? this.toffst : Un.f ? 459.67 : 273.15, off = Math.abs(off0 - 273) < 1 ? 273.15 : Math.abs(off0 - 460) < 1 ? 459.67 : off0, T = (v) => (v + off) * kT;
     const note = (level, why, line, text) => { if (!me.issues.some((x) => x.why === why && x.line === (line || 0))) me.issues.push({ line: line || 0, text: text || '', why, level }); };
-    const doc = S.newDoc(this.title || this.name.replace(/\.\w+$/, '')); doc.units = Un.doc || sys; doc.materials = [];
+    const doc = S.newDoc(this.title || this.name.replace(/\.\w+$/, '')), assets = {}; doc.units = sys; doc.materials = [];
     const scale = (v, k) => (v && v.tab ? { tab: v.tab.map(([t, x]) => [t, x * k]) } : v * k), temp = (v) => (v && v.tab ? { tab: v.tab.map(([t, x]) => [t, T(x)]) } : T(v));
     const zero = (v) => (typeof v === 'number' ? v === 0 : v.tab.every((r) => !r[1])), plus = (a, b) => (typeof a === 'number' ? a + b : a);
 
@@ -748,8 +742,8 @@
       if (usedMat.has(id)) return matName(id); usedMat.add(id);
       const m = this.mp.get(id) || {}, o = Object.assign(S.defaults(S.material), { id: matName(id), name: 'Material ' + id, Sy: 0, Su: 0 });
       const E = prop(m, 'EX', P), nu = prop(m, 'PRXY', 1), nu2 = prop(m, 'NUXY', 1); if (E != null) o.E = E; else if (!heatAny || Object.keys(m).length === 0) note('changed', 'Material ' + id + ' has no stiffness (EX) in the deck; structural steel is used for what is missing.');
-      o.nu = nu != null ? nu : nu2 != null ? nu2 : 0.3; if (nu == null && nu2 != null && m.EX != null && m.EY == null) o.nu = nu2; if (typeof o.nu === 'number') o.nu = Math.min(0.4999, o.nu);
-      const set = (k, l, f) => { const v = prop(m, l, f); if (v != null) o[k] = v; }; set('rho', 'DENS', F / L ** 4); if (typeof o.rho !== 'number') o.rho = o.rho.tab[0][1]; set('k', 'KXX', W / L / kT); set('cp', 'C', (W * L) / F / kT); set('alpha', m.ALPX != null ? 'ALPX' : 'CTEX', 1 / kT); if (m.ALPX == null && m.CTEX != null) note('changed', 'CTEX (instant expansion) is used as the average one.');
+      o.nu = nu != null ? nu : nu2 != null ? nu2 : 0.3; if (typeof o.nu === 'number') o.nu = Math.min(0.4999, o.nu);
+      const set = (k, l, f) => { const v = prop(m, l, f); if (v != null) o[k] = v; }; set('rho', 'DENS', F / L ** 4); if (typeof o.rho !== 'number') o.rho = o.rho.tab[0][1]; set('k', 'KXX', F / kT); set('cp', 'C', (L * L) / kT); set('alpha', m.ALPX != null ? 'ALPX' : 'CTEX', 1 / kT); if (m.ALPX == null && m.CTEX != null) note('changed', 'CTEX (instant expansion) is used as the average one.');
       if (m.DENS == null) o.rho = 1e-9; if (m.DENS == null && this.runs.some((r) => r.an.type !== 'static' || r.accel.some(Boolean) || r.omega.some(Boolean)) && !heatAny) note('changed', 'Material ' + id + ' has no density in the deck, so it has almost no mass.');
       o.Tref = T(m.REFT != null ? m.REFT : this.tref != null ? this.tref : 0); if (m.DMPR != null) o.zetaM = first(m.DMPR);
       if ((m.EY != null && first(m.EY) !== first(m.EX)) || (m.EZ != null && first(m.EZ) !== first(m.EX)) || m.GXY != null) { const g = (l, f, d) => (m[l] != null ? first(m[l]) * f : d), ex = g('EX', P, 0), ey = g('EY', P, ex), ez = g('EZ', P, ex), pr = (a, b, ea, eb, d) => (m['PR' + a] != null ? first(m['PR' + a]) : m['NU' + a] != null ? (first(m['NU' + a]) * ea) / eb : d); if (ex) { const xy = pr('XY', 0, ex, ey, 0.3), yz = pr('YZ', 0, ey, ez, xy), xz = pr('XZ', 0, ex, ez, xy); const iso = ex / (2 * (1 + xy)); if (ey !== ex || ez !== ex || Math.abs(g('GXY', P, iso) - iso) > 1e-3 * iso) o.ortho = [[ex, ey, ez, xy, yz, xz, g('GXY', P, iso), g('GYZ', P, iso), g('GXZ', P, iso)]]; } }
@@ -757,22 +751,11 @@
         const l = t.lab, d = t.data.map((x) => x || 0), bad = () => note('skipped', 'The material model “' + l + (t.opt ? ', ' + t.opt : '') + '” is not supported.', t.line, t.text), e0 = typeof o.E === 'number' ? o.E : o.E.tab[0][1];
         if (l === 'BISO' || l === 'BKIN' || (l.startsWith('PLAS') && /^B/.test(t.opt))) { o.plastic = 'bilinear'; o.Sy = d[0] * P; o.Et = (d[1] || 0) * P; o.hard = l === 'BKIN' || /KIN/.test(t.opt) ? 'kin' : 'iso'; } else if (['MISO', 'KINH', 'MKIN'].includes(l) || (l.startsWith('PLAS') && /^(MISO|KINH)/.test(t.opt))) { const plastic = l.startsWith('PLAS'), c = t.pts.map(([x, y]) => [plastic ? x : Math.max(0, x - (y * P) / e0), y * P]).filter((q) => q[1] > 0); if (!c.length) { bad(); continue; } if (!(c[0][0] < 1e-9)) c.unshift([0, c[0][1]]); c[0][0] = 0; o.plastic = 'multi'; o.curve = c; o.Sy = c[0][1]; o.hard = l === 'KINH' || l === 'MKIN' || t.opt === 'KINH' ? 'kin' : 'iso'; } else if (l.startsWith('HYPE') || l.startsWith('MOON') || l === 'NEO') {
           const w = t.opt || (l === 'NEO' ? 'NEO' : 'MOON'), n = d.length, put = (h, c, dd) => { o.hyper = h; o.hc = c.map((x) => [x]); o.d1 = dd ? dd / P : 0; };
-          if (w.startsWith('NEO')) put('neo', [d[0] * P], d[1]); else if (w.startsWith('MOON') && n <= 3) put('mr2', [d[0] * P, (d[1] || 0) * P], d[2]); else if (w.startsWith('MOON') && (t.npts === 3 || n === 4)) put('mr5', [d[0], d[1], 0, d[2], 0].map((x) => (x || 0) * P), d[3]); else if (w.startsWith('MOON') && n <= 6) put('mr5', [0, 1, 2, 3, 4].map((i) => (d[i] || 0) * P), d[5]); else if (w.startsWith('YEOH')) { const k = t.npts > 0 && t.npts < 4 ? t.npts : n > 4 ? 3 : n > 2 ? 2 : 1; put('yeoh', [0, 1, 2].map((i) => (i < k ? (d[i] || 0) * P : 0)), d[k]); } else if (w.startsWith('OGDE') && n <= 3) put('ogden1', [d[0] * P, d[1]], d[2]); else bad();
-        } else if (l.startsWith('ELAS')) {
-          if (/^AEL/.test(t.opt)) bad(); else if (/^(OEL|ORTH)/.test(t.opt)) { const q = [0, 1, 2, 6, 7, 8, 3, 4, 5].map((i) => d[i]); o.ortho = [[q[0] * P, q[1] * P, q[2] * P, q[3], q[4], q[5], q[6] * P, q[7] * P, q[8] * P]]; if (typeof o.E === 'number' && m.EX == null) { o.E = q[0] * P; o.nu = q[3]; } } else {
-            const rows = t.sets && t.sets.length > 1 ? t.sets.filter((x) => x.data[0]) : []; if (rows.length > 1) { o.E = { tab: rows.map((x) => [T(x.T), x.data[0] * P]).sort((p, q) => p[0] - q[0]) }; o.nu = rows.every((x) => x.data[1] === rows[0].data[1]) ? rows[0].data[1] : { tab: rows.map((x) => [T(x.T), x.data[1]]).sort((p, q) => p[0] - q[0]) }; } else { if (d[0]) o.E = d[0] * P; if (d[1]) o.nu = d[1]; }
-          }
-        } else if (l.startsWith('SDAM')) { // damping that belongs to the material
-          if (/^(STRU|ISTR|)$/.test(t.opt) && d[0]) o.zetaM = d[0] / 2; else if (t.opt.startsWith('DMPR') && d[0]) o.zetaM = d[0]; else if (d[0]) note('skipped', 'Mass or stiffness damping that belongs to one material is not kept; set it in the analysis.', t.line, t.text);
-        } else if (l.startsWith('FRIC')) { /* read with the contact that uses it */ } else bad();
+          if (w.startsWith('NEO')) put('neo', [d[0] * P], d[1]); else if (w.startsWith('MOON') && n <= 3) put('mr2', [d[0] * P, (d[1] || 0) * P], d[2]); else if (w.startsWith('MOON') && n <= 6) put('mr5', [0, 1, 2, 3, 4].map((i) => (d[i] || 0) * P), d[5]); else if (w.startsWith('YEOH')) put('yeoh', n > 4 ? [d[0] * P, d[1] * P, d[2] * P] : [d[0] * P, 0, 0], n > 4 ? d[3] : d[1]); else if (w.startsWith('OGDE') && n <= 3) put('ogden1', [d[0] * P, d[1]], d[2]); else bad();
+        } else if (l.startsWith('ELAS')) { if (d[0]) o.E = d[0] * P; if (d[1]) o.nu = d[1]; } else bad();
       }
       doc.materials.push(o); return o.id;
     };
-    return { sys, how, Un, L, F, P, kT, W, T, heatAny, note, doc, scale, temp, zero, plus, material };
-  };
-
-  Deck.prototype.build = function () {
-    const me = this, { sys, how, Un, L, F, P, kT, T, heatAny, note, doc, scale, temp, zero, material } = this.toolkit(), assets = {};
 
     /* ---- elements into bodies: one per material, thickness, section and plane type ---- */
     const groups = new Map(), lone = { mass: [], spring: [] }, out = new Map();
@@ -993,8 +976,6 @@
     for (const q of d.requests) { if (q.kind === 'frequencies') o.push('print frequencies()'); if (q.kind !== 'value') continue; const f = fw(q.item || 'U', q.comp || 'SUM'); if (q.mode) o.push('print "' + q.name.toLowerCase() + ' =", frequency(' + q.mode + ')'); else if (f && q.p) o.push('print "' + q.name.toLowerCase() + ' =", ' + f + ' at [' + q.p.map((v) => num12(v) + (v ? w : '')).join(', ') + ']'); else if (f) o.push('print "' + q.name.toLowerCase() + ' =", ' + (q.ext || 'max') + '(' + f + ')'); }
     return o.length ? '\nsolve all\n' + [...new Set(o)].join('\n') + '\n' : '';
   }
-  /* for the second half of this file */
-  D._ = { Deck, Arr, Skip, H, SHORT, ET, SYS, NOWAY, quiet, readFormat, cut, first, keyOf, zxy, matMul, section, plotOf, heatType, num12, DOF, FORCES, dofs, asks, SFACE, TETMID, flipHex, flipWedge };
   D.read = function (text, o) { return finish(new Deck(o).run(typeof text === 'string' ? text : new TextDecoder().decode(text))); };
   /* one line at a time; a line that opens *DO, *IF or a data block waits for the rest */
   D.session = function (o) {

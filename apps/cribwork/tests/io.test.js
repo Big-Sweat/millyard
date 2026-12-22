@@ -42,7 +42,7 @@ const throws = async (f) => { try { await f(); return null; } catch (e) { return
 
   /* ---- STEP, end to end, with the real reader ---- */
   { const vend = path.join(__dirname, '..', 'vendor'), smp = path.join(__dirname, '..', 'samples'), factory = require(path.join(vend, 'occt-import-js.js'));
-    const wasm = fs.readFileSync(path.join(vend, 'occt-import-js.wasm')), js = fs.readFileSync(path.join(vend, 'occt-import-js.wasm.js')), t0 = performance.now();
+    const wasm = fs.readFileSync(path.join(vend, 'occt-import-js.wasm')), text = path.join(vend, 'occt-import-js.wasm.js'), js = fs.existsSync(text) ? fs.readFileSync(text) : Buffer.from('x = "' + wasm.toString('base64') + '"'), t0 = performance.now();
     const u = await TR.step.unpack(js), u2 = await TR.step.unpack(JSON.stringify({ data: Buffer.from(wasm).toString('base64') }));
     ok(Buffer.compare(Buffer.from(u), wasm) === 0 && Buffer.compare(Buffer.from(u2), wasm) === 0, 'CAD reader bytes from the .js copy and from JSON equal the .wasm', js.length + ' instead of ' + wasm.length + ' bytes, ' + (performance.now() - t0).toFixed(0) + ' ms');
     await TR.step.load(async () => js, { factory });

@@ -69,6 +69,10 @@ const T = {
     await p.fill('.p-details [data-k=mag] input', '500 N'); await p.press('.p-details [data-k=mag] input', 'Enter'); await step(4); await p.waitForTimeout(300); await p.keyboard.press('F9'); await step(5); await p.waitForTimeout(1200); const t = await p.textContent('.guide'); ok(/largest stress is [\d.]+ MPa/.test(t), 'six steps by hand end with a solved result', t.replace(/\s+/g, ' ').slice(0, 90)); await L.shot(p, 'guide-6');
     await p.click('.guide .btn.primary'); await p.waitForFunction(() => TR.app.doc.name === 'My bracket'); ok(true, 'and the project from before comes back', ((Date.now() - t0) / 1000).toFixed(0) + ' s in all'); return p;
   },
+  async speed(s) {
+    const p = await s.page({ w: 720 }); await ready(p); await p.evaluate(() => TR.analyze.sw.prefs()); const none = await p.locator('[data-sec=speed]').count(); await p.click('.dlg .foot .primary'); const real = await p.evaluate(() => !!TR.speedTest);
+    await p.evaluate(() => { TR.speedTest = async () => ({ unit: 'GFLOP/s', one: 8.1, all: { value: 30.4, cores: 4 }, gpu: null }); TR.analyze.sw.prefs('speed'); }); await p.click('[data-sec=speed] .btn'); await p.waitForSelector('.speed-row'); const t = await p.textContent('.speed'); ok((real || !none) && /One core.*8.1/.test(t) && /30.4/.test(t) && /not available/.test(t), 'speed test shows bars, and hides without the module', t); await L.shot(p, 'speed-720'); return p;
+  },
   async looks(s) {
     for (const [w, dark] of [[1440, 1], [720, 0], [720, 1]]) { const p = await s.page({ w, dark, welcome: 1 }); await p.waitForSelector('.hello'); await ready(p); await L.shot(p, 'hello-' + w + (dark ? '-dark' : '')); await p.click('.hello [data-id=solidworks]'); await p.click('.hello-foot .quiet'); await p.evaluate(() => TR.analyze.sw.prefs()); await L.shot(p, 'prefs-' + w + (dark ? '-dark' : '')); await p.click('.dlg .foot .primary'); await p.evaluate(() => TR.analyze.sw.guide.start()); await p.waitForTimeout(1600); await L.shot(p, 'guide-' + w + (dark ? '-dark' : '')); ok(!p.errors.length, 'looks ' + w + (dark ? ' dark' : ''), p.errors[0]); await p.context().close(); }
   }

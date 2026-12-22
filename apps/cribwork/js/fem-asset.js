@@ -2,12 +2,9 @@
    meshes into the mesh of a project. Used by the Abaqus, Nastran, Gmsh and VTK readers in io.js and by the deck readers.
 
    TR.femAsset(name, bodies, {shared}) -> { asset, sets }      raw nodes and elements -> an asset for parts of type 'mesh'
-        bodies: [{ name, X:[3nn], blocks:[{type, conn}], ids?, skin? (TR.femSkin of the blocks, when it is already known),
-                   nodeSets?:[{name, nodes, kind?:'auto'|'vertex', split? (may give faces, edges and points at once), faces? (never edges)}],
-                   facetSets?:[{name, list:[[elem, side]]} | {name, at:[facets of the skin]}], edgeSets?:[{name, segs:[[node, node]]}] (borders of sheets, stretches of beams) }]
+        bodies: [{ name, X:[3nn], blocks:[{type, conn}], ids?, nodeSets?:[{name, nodes, kind?:'auto'|'vertex'}], facetSets?:[{name, list:[[elem, side]]}] }]
         asset = { kind:'mesh', name, shared, bodies:[GPart with .fem] }        sets: [{ name, body, kind:'face'|'edge'|'vertex'|'body', ids }]
         fem = { nn, X, blocks:[{type, ne, conn, e0}], facets:{faceId:[{type, n, conn, elem, side}]}, lines:{edgeId:{npl, n, conn}}, points:{vertId:node}, ids, shared }
-   TR.femSkin(blocks) -> outside facets of a mesh, with a look-up by corner nodes
    TR.femMerge(doc, gparts) -> mesh pieces of the placed parts that carry a .fem, ready to join a mesh; bodies of one shared asset keep common nodes. */
 (function () {
   'use strict';
@@ -22,114 +19,77 @@
     return { asset: { kind: 'mesh', name, shared: !!shared, bodies: out }, sets };
   };
   function femBody(b, bi, sets, shared) {
-    const X = b.X instanceof Float64Array ? b.X : Float64Array.from(b.X), nn = X.length / 3, ints = (a) => (a instanceof Int32Array ? a : Int32Array.from(a)); let e0 = 0;
-    const blocks = b.blocks.filter((q) => q.conn.length).map((q) => { const E = TR.ET[q.type], r = { type: q.type, ne: q.conn.length / E.npe, conn: ints(q.conn), e0 }; e0 += r.ne; return r; });
-    const dim = blocks.length ? TR.ET[blocks[0].type].dim : 0, fem = { nn, X, blocks, facets: {}, lines: {}, points: {}, ids: b.ids ? ints(b.ids) : null, shared };
+    const X = Float64Array.from(b.X), nn = X.length / 3; let e0 = 0;
+    const blocks = b.blocks.filter((q) => q.conn.length).map((q) => { const E = TR.ET[q.type], r = { type: q.type, ne: q.conn.length / E.npe, conn: Int32Array.from(q.conn), e0 }; e0 += r.ne; return r; });
+    const dim = blocks.length ? TR.ET[blocks[0].type].dim : 0, fem = { nn, X, blocks, facets: {}, lines: {}, points: {}, ids: b.ids ? Int32Array.from(b.ids) : null, shared };
     const g = dim === 1 ? lineBody(b, bi, fem, sets) : skinBody(b, bi, fem, sets, dim);
     g.name = b.name || 'Body ' + (bi + 1); g.fem = fem;
     return g;
   }
-
-  /* The outside of a mesh. Sides that two solids share cancel out; every element of a sheet is a facet of its own.
-     -> { n, nodes:[8 per facet, corners first, -1 where there is none], nc, nt (corners, all nodes), e, s (element, side), find(a, b, c, d) -> facet with these corners or -1 } */
-  TR.femSkin = function (blocks) {
-    const dim = blocks.length ? TR.ET[blocks[0].type].dim : 0, solid = dim === 3; let nf = 0;
-    for (const q of blocks) nf += (q.conn.length / TR.ET[q.type].npe) * (solid ? TR.ET[q.type].faces.length : 1);
-    let size = 16; while (size < 1.6 * nf) size *= 2;
-    const mask = size - 1, tab = new Int32Array(size).fill(-1), K = new Int32Array(4 * nf), dead = new Uint8Array(nf), E1 = new Int32Array(nf), S1 = new Uint8Array(nf), B1 = new Uint8Array(nf), k4 = new Int32Array(4);
-    const sort = (a, b, c, d) => { let t; if (a > b) { t = a; a = b; b = t; } if (b > c) { t = b; b = c; c = t; } if (a > b) { t = a; a = b; b = t; } if (d < 0) d = 0x7fffffff; else { if (c > d) { t = c; c = d; d = t; } if (b > c) { t = b; b = c; c = t; } if (a > b) { t = a; a = b; b = t; } } k4[0] = a; k4[1] = b; k4[2] = c; k4[3] = d; };
-    const start = () => { let h = Math.imul(k4[0], 73856093) ^ Math.imul(k4[1], 19349663) ^ Math.imul(k4[2], 83492791) ^ Math.imul(k4[3], 50331653); h ^= h >>> 15; return h & mask; };
-    let f = 0, e0 = 0;
-    blocks.forEach((q, bi) => {
-      const E = TR.ET[q.type], c = q.conn, npe = E.npe, ne = c.length / npe, sides = solid ? E.faces.map((fc) => fc.slice(0, E.order === 2 ? fc.length / 2 : fc.length)) : [Array.from({ length: E.nc }, (_, i) => i)];
-      for (let e = 0; e < ne; e++) for (let s = 0; s < sides.length; s++, f++) {
-        const w = sides[s], o = e * npe; sort(c[o + w[0]], c[o + w[1]], c[o + w[2]], w.length > 3 ? c[o + w[3]] : -1);
-        K.set(k4, 4 * f); E1[f] = e0 + e; S1[f] = s; B1[f] = bi;
-        for (let j = start(); ; j = (j + 1) & mask) { const t = tab[j]; if (t < 0) { tab[j] = f; break; } const o2 = 4 * t; if (K[o2] === k4[0] && K[o2 + 1] === k4[1] && K[o2 + 2] === k4[2] && K[o2 + 3] === k4[3]) { if (solid) dead[t] = dead[f] = 1; break; } }
-      }
-      e0 += ne;
-    });
-    let n = 0; const to = new Int32Array(nf).fill(-1); for (let i = 0; i < nf; i++) if (!dead[i]) to[i] = n++;
-    const r = { n, nodes: new Int32Array(8 * n).fill(-1), nc: new Uint8Array(n), nt: new Uint8Array(n), e: new Int32Array(n), s: new Uint8Array(n) }, first = []; e0 = 0; for (const q of blocks) { first.push(e0); e0 += q.conn.length / TR.ET[q.type].npe; }
-    for (let i = 0; i < nf; i++) {
-      const k = to[i]; if (k < 0) continue; const q = blocks[B1[i]], E = TR.ET[q.type], o = (E1[i] - first[B1[i]]) * E.npe, fc = solid ? E.faces[S1[i]] : null, m = fc ? fc.length : E.npe;
-      for (let j = 0; j < m; j++) r.nodes[8 * k + j] = q.conn[o + (fc ? fc[j] : j)]; r.nt[k] = m; r.nc[k] = fc ? (E.order === 2 ? m / 2 : m) : E.nc; r.e[k] = E1[i]; r.s[k] = S1[i];
-    }
-    r.find = (a, b, c, d) => { sort(a, b, c, d == null ? -1 : d); for (let j = start(); ; j = (j + 1) & mask) { const t = tab[j]; if (t < 0) return -1; const o = 4 * t; if (K[o] === k4[0] && K[o + 1] === k4[1] && K[o + 2] === k4[2] && K[o + 3] === k4[3]) return to[t]; } };
-    return r;
-  };
-
   function skinBody(b, bi, fem, sets, dim) {
-    const { X, blocks, nn } = fem, K = b.skin || TR.femSkin(blocks), nf = K.n, FN = K.nodes, seg = (a, c) => (a < c ? a * nn + c : c * nn + a);
-    const type = (i) => (dim === 3 ? TR.facetType(true, K.nt[i]) : SHELLOF[blockType(K.e[i])]), blockType = (e) => { let k = blocks.length - 1; while (k > 0 && e < blocks[k].e0) k--; return blocks[k].type; };
-    /* facets around every node */
-    const p0 = new Int32Array(nn + 1); for (let i = 0; i < nf; i++) for (let k = 0; k < K.nt[i]; k++) p0[FN[8 * i + k] + 1]++; for (let i = 0; i < nn; i++) p0[i + 1] += p0[i];
-    const at0 = new Int32Array(p0[nn]), fill = p0.slice(); for (let i = 0; i < nf; i++) for (let k = 0; k < K.nt[i]; k++) at0[fill[FN[8 * i + k]]++] = i;
+    const { X, blocks } = fem, F = []; // facets: {t, n:[nodes], e, s}
+    if (dim === 3) {
+      const seen = new Map();
+      for (const q of blocks) { const E = TR.ET[q.type]; for (let e = 0; e < q.ne; e++) for (let s = 0; s < E.faces.length; s++) { const fc = E.faces[s], ns = fc.map((k) => q.conn[e * E.npe + k]), nc = TR.ET[q.type].order === 2 ? fc.length / 2 : fc.length, key = ns.slice(0, nc).sort((x, y) => x - y).join(); if (seen.has(key)) seen.set(key, null); else seen.set(key, { t: TR.facetType(true, fc.length), n: ns, nc, e: q.e0 + e, s }); } }
+      for (const f of seen.values()) if (f) F.push(f);
+    } else for (const q of blocks) { const E = TR.ET[q.type]; for (let e = 0; e < q.ne; e++) F.push({ t: SHELLOF[q.type], n: Array.from(q.conn.subarray(e * E.npe, (e + 1) * E.npe)), nc: E.nc, e: q.e0 + e, s: 0 }); }
     /* which sets are made of whole facets; those borders have to become face borders */
-    const plan = []; let facetAt = null; const facetOf = (e, s) => { if (!facetAt) { facetAt = new Map(); for (let i = 0; i < nf; i++) facetAt.set(K.e[i] * 8 + K.s[i], i); } return facetAt.get(e * 8 + (dim === 3 ? s : 0)); };
-    for (const s of b.facetSets || []) plan.push({ s, kind: 'face', list: s.at ? [...new Set(s.at)] : s.list.map((p) => facetOf(p[0], p[1])).filter((i) => i != null) });
-    const rim = new Map(); // border segments of a sheet -> [corners.., mid]
-    if (dim === 2) for (let i = 0; i < nf; i++) { const n = K.nc[i], o = 8 * i; for (let k = 0; k < n; k++) { const a = FN[o + k], c = FN[o + ((k + 1) % n)], key = seg(a, c); if (rim.has(key)) rim.set(key, null); else rim.set(key, K.nt[i] > n ? [a, c, FN[o + n + k]] : [a, c]); } }
-    for (const s of b.edgeSets || []) { const l = s.segs.map((q) => rim.get(seg(q[0], q[1])) || null).filter(Boolean); if (l.length) plan.push({ s, kind: 'edge', segs: l }); }
-    const mk = new Int32Array(nn), mc = new Int32Array(nn), mf = new Int32Array(nf); let st = 0;
+    const mark = F.map(() => ''), byNode = new Map(); F.forEach((f, i) => f.n.forEach((k) => { let l = byNode.get(k); if (!l) byNode.set(k, (l = [])); l.push(i); }));
+    const plan = [];
+    const facetAt = new Map(F.map((f, i) => [f.e + ':' + f.s, i]));
+    for (const s of b.facetSets || []) { const list = s.list.map((p) => facetAt.get(p[0] + ':' + (dim === 3 ? p[1] : 0))).filter((i) => i != null); plan.push({ s, kind: 'face', list }); }
+    const rim = new Map(); // border segments of a sheet: 'a,b' -> [corners.., mid]
+    if (dim === 2) F.forEach((f) => { const n = f.nc; for (let i = 0; i < n; i++) { const a = f.n[i], c = f.n[(i + 1) % n], key = a < c ? a + ',' + c : c + ',' + a; if (rim.has(key)) rim.set(key, null); else rim.set(key, f.n.length > n ? [a, c, f.n[n + i]] : [a, c]); } });
     for (const s of b.nodeSets || []) {
-      st++; const N = []; for (const k of s.nodes) if (mk[k] !== st) { mk[k] = st; N.push(k); } if (!N.length) continue;
-      if (s.kind === 'vertex') { plan.push({ s, kind: 'vertex', nodes: N }); continue; }
-      let cov = 0; const hit = (k) => { if (mc[k] !== st) { mc[k] = st; cov++; } };
-      if (dim === 2 && !s.faces) { const l = []; for (const q of rim.values()) if (q && q.every((k) => mk[k] === st)) { l.push(q); q.forEach(hit); } if (l.length && cov === N.length) { plan.push({ s, kind: 'edge', segs: l }); continue; } for (const k of N) mc[k] = 0; cov = 0; }
-      const cand = []; for (const k of N) for (let j = p0[k]; j < p0[k + 1]; j++) { const i = at0[j]; if (mf[i] === st) continue; mf[i] = st; let all = true; for (let q = 0; q < K.nt[i] && all; q++) all = mk[FN[8 * i + q]] === st; if (all) { cand.push(i); for (let q = 0; q < K.nt[i]; q++) hit(FN[8 * i + q]); } }
-      if (cand.length && cov === N.length) plan.push({ s, kind: N.length === nn && dim === 2 ? 'body' : 'face', list: cand });
-      else if (s.split && cand.length) { plan.push({ s, kind: 'face', list: cand }); plan.push({ s, kind: 'auto', nodes: N.filter((k) => mc[k] !== st) }); } else plan.push({ s, kind: 'auto', nodes: N });
+      const N = new Set(s.nodes); if (!N.size) continue;
+      if (s.kind === 'vertex') { plan.push({ s, kind: 'vertex', nodes: [...N] }); continue; }
+      const cover = (l) => { const c = new Set(); for (const q of l) for (const k of q) c.add(k); return c.size === N.size; };
+      if (dim === 2) { const l = [...rim.values()].filter((q) => q && q.every((k) => N.has(k))); if (l.length && cover(l)) { plan.push({ s, kind: 'edge', segs: l }); continue; } }
+      const cand = new Set(); for (const k of N) for (const i of byNode.get(k) || []) if (!cand.has(i) && F[i].n.every((q) => N.has(q))) cand.add(i);
+      if (cand.size && cover([...cand].map((i) => F[i].n))) plan.push({ s, kind: N.size === X.length / 3 && dim === 2 ? 'body' : 'face', list: [...cand] }); else plan.push({ s, kind: 'vertex', nodes: [...N] });
     }
-    const mark = new Int32Array(nf), mix = new Map(); plan.forEach((p, i) => { if (p.kind === 'face') for (const k of p.list) { const key = mark[k] * 65536 + i; let v = mix.get(key); if (v === undefined) mix.set(key, (v = mix.size + 1)); mark[k] = v; } });
+    plan.forEach((p, i) => { if (p.kind === 'face') for (const k of p.list) mark[k] += i + ';'; });
     /* render points: only nodes on the skin */
-    let nt = 0, nv = 0; for (let i = 0; i < nf; i++) nt += SPLIT[type(i)].length / 3;
-    const vOf = new Int32Array(nn).fill(-1), Tu = new Uint32Array(3 * nt), cell = new Int32Array(nt), bk = new Int32Array(nn); { let q = 0, c = 0; for (let i = 0; i < nf; i++) { const sp = SPLIT[type(i)]; for (let k = 0; k < sp.length; k++) { const n = FN[8 * i + sp[k]]; if (vOf[n] < 0) { bk[nv] = n; vOf[n] = nv++; } Tu[q++] = vOf[n]; } for (let k = 0; k < sp.length; k += 3) cell[c++] = i; } }
-    const back = bk.slice(0, nv), V = new Float64Array(3 * nv); for (let i = 0; i < nv; i++) { const n = 3 * back[i]; V[3 * i] = X[n]; V[3 * i + 1] = X[n + 1]; V[3 * i + 2] = X[n + 2]; }
-    const sg = TR.geom.segment(V, Tu, { group: cell });
+    const vOf = new Map(), back = [], T = [], cell = [];
+    F.forEach((f, i) => { const sp = SPLIT[f.t]; for (const k of sp) { const n = f.n[k]; let v = vOf.get(n); if (v === undefined) { v = back.length; vOf.set(n, v); back.push(n); } T.push(v); } for (let k = 0; k < sp.length; k += 3) cell.push(i); });
+    const V = new Float64Array(3 * back.length); back.forEach((n, i) => { V[3 * i] = X[3 * n]; V[3 * i + 1] = X[3 * n + 1]; V[3 * i + 2] = X[3 * n + 2]; });
+    const Tu = Uint32Array.from(T), seg = TR.geom.segment(V, Tu, { group: Int32Array.from(cell) });
     /* one facet belongs to one face, and set borders split faces further */
-    const faceKey = new Map(), TF = new Int32Array(nt), faceOf = new Int32Array(nf), fits = [], many = mix.size + 1; let first = 0;
-    for (let i = 0; i < nf; i++) { const m = SPLIT[type(i)].length / 3, key = sg.TF[first] * many + mark[i]; let id = faceKey.get(key); if (id === undefined) { id = faceKey.size; faceKey.set(key, id); fits.push(sg.fits[sg.TF[first]] ? Object.assign({}, sg.fits[sg.TF[first]]) : null); } faceOf[i] = id; for (let k = 0; k < m; k++) TF[first + k] = id; first += m; }
-    const g = TR.geom.assemble(V, Tu, TF, { fits, tol: sg.noise, kind: dim === 3 ? 'solid' : 'surface' });
+    const faceKey = new Map(), TF = new Int32Array(cell.length), faceOf = new Int32Array(F.length), fits = []; let first = 0;
+    for (let i = 0; i < F.length; i++) { const nt = SPLIT[F[i].t].length / 3, key = seg.TF[first] + '|' + mark[i]; let id = faceKey.get(key); if (id === undefined) { id = faceKey.size; faceKey.set(key, id); fits.push(seg.fits[seg.TF[first]] ? Object.assign({}, seg.fits[seg.TF[first]]) : null); } faceOf[i] = id; for (let k = 0; k < nt; k++) TF[first + k] = id; first += nt; }
+    const g = TR.geom.assemble(V, Tu, TF, { fits, tol: seg.noise, kind: dim === 3 ? 'solid' : 'surface' });
     delete g.closed; if (dim === 3) g.closed = true;
-    const groups = new Map(); for (let i = 0; i < nf; i++) { const k = faceOf[i] + ':' + type(i); let q = groups.get(k); if (!q) groups.set(k, (q = [])); q.push(i); }
-    for (const [k, l] of groups) { const [f, t] = k.split(':'), m = K.nt[l[0]], conn = new Int32Array(m * l.length); l.forEach((i, j) => { for (let q = 0; q < m; q++) conn[m * j + q] = FN[8 * i + q]; }); (fem.facets[f] = fem.facets[f] || []).push({ type: t, n: l.length, conn, elem: Int32Array.from(l, (i) => K.e[i]), side: Uint8Array.from(l, (i) => K.s[i]) }); }
+    for (let i = 0; i < F.length; i++) { const f = F[i], l = (fem.facets[faceOf[i]] = fem.facets[faceOf[i]] || []); let q = l.find((x) => x.type === f.t); if (!q) l.push((q = { type: f.t, n: 0, conn: [], elem: [], side: [] })); q.n++; q.conn.push(...f.n); q.elem.push(f.e); q.side.push(f.s); }
+    for (const k in fem.facets) for (const q of fem.facets[k]) { q.conn = Int32Array.from(q.conn); q.elem = Int32Array.from(q.elem); q.side = Uint8Array.from(q.side); }
     /* edges are cut where a set of border segments starts or ends */
-    const want = new Set(), inSet = new Map();
-    plan.forEach((p, i) => { if (p.kind === 'edge') for (const q of p.segs) { const k = seg(q[0], q[1]); inSet.set(k, (inSet.get(k) || '') + i + ';'); } });
-    const midOf = new Map(), isMid = new Uint8Array(nn); for (let i = 0; i < nf; i++) { const c = K.nc[i], o = 8 * i; if (K.nt[i] > c) for (let k = 0; k < c; k++) { const m = FN[o + c + k]; isMid[m] = 1; midOf.set(seg(FN[o + k], FN[o + ((k + 1) % c)]), m); } }
-    const vertAt = new Map(g.verts.map((q) => [back[q.vi], q.id])), old = g.edges; g.edges = [];
-    const addVert = (n) => { let id = vertAt.get(n); if (id === undefined) { id = g.verts.length; g.verts.push({ id, p: at(X, n), vi: vOf[n] >= 0 ? vOf[n] : null }); vertAt.set(n, id); } return id; };
-    const newIds = new Map(), tag = (a, c) => inSet.get(seg(a, c)) || '';
+    const want = new Set(), segKey = (a, c) => (a < c ? a + ',' + c : c + ',' + a), inSet = new Map();
+    plan.forEach((p, i) => { if (p.kind === 'edge') for (const q of p.segs) { const k = segKey(q[0], q[1]); inSet.set(k, (inSet.get(k) || '') + i + ';'); } if (p.kind === 'vertex') p.nodes.forEach((n) => want.add(n)); });
+    const midOf = new Map(); F.forEach((f) => { if (f.n.length > f.nc) for (let i = 0; i < f.nc; i++) midOf.set(segKey(f.n[i], f.n[(i + 1) % f.nc]), f.n[f.nc + i]); });
+    const mids = new Set(midOf.values()), vertAt = new Map(g.verts.map((q) => [back[q.vi], q.id])), old = g.edges; g.edges = [];
+    const addVert = (n) => { let id = vertAt.get(n); if (id === undefined) { id = g.verts.length; g.verts.push({ id, p: at(X, n), vi: vOf.has(n) ? vOf.get(n) : null }); vertAt.set(n, id); } return id; };
+    const newIds = new Map();
     for (const e of old) {
-      const chain = Array.from(e.vi, (i) => back[i]), corner = chain.filter((n) => !isMid[n]); // corners in order; a closed edge repeats the first
+      const chain = Array.from(e.vi, (i) => back[i]), corner = chain.filter((n) => !mids.has(n)); // corners in order; a closed edge repeats the first
       if (corner.length < 2) { newIds.set(e.id, [g.edges.length]); g.edges.push(Object.assign({}, e, { id: g.edges.length })); continue; }
-      const cutAt = [0]; for (let i = 1; i < corner.length - 1; i++) if (tag(corner[i - 1], corner[i]) !== tag(corner[i], corner[i + 1])) cutAt.push(i);
-      let ring = corner; if (e.closed && cutAt.length > 1) { const k = cutAt[1]; ring = corner.slice(k).concat(corner.slice(1, k + 1)); const c2 = [0]; for (let i = 1; i < ring.length - 1; i++) if (tag(ring[i - 1], ring[i]) !== tag(ring[i], ring[i + 1])) c2.push(i); cutAt.splice(0, cutAt.length, ...c2); }
+      const cutAt = [0]; for (let i = 1; i < corner.length - 1; i++) { const s0 = inSet.get(segKey(corner[i - 1], corner[i])) || '', s1 = inSet.get(segKey(corner[i], corner[i + 1])) || ''; if (s0 !== s1) cutAt.push(i); }
+      let ring = corner; if (e.closed && cutAt.length > 1) { const k = cutAt[1]; ring = corner.slice(k).concat(corner.slice(1, k + 1)); const c2 = [0]; for (let i = 1; i < ring.length - 1; i++) { const s0 = inSet.get(segKey(ring[i - 1], ring[i])) || '', s1 = inSet.get(segKey(ring[i], ring[i + 1])) || ''; if (s0 !== s1) c2.push(i); } cutAt.splice(0, cutAt.length, ...c2); }
       cutAt.push(ring.length - 1); const ids = [];
       for (let k = 0; k + 1 < cutAt.length; k++) {
         const c = ring.slice(cutAt[k], cutAt[k + 1] + 1), whole = cutAt.length === 2, id = g.edges.length, full = [], conn = []; let quad = false;
-        for (let i = 0; i + 1 < c.length; i++) { const m = midOf.get(seg(c[i], c[i + 1])); full.push(c[i]); conn.push(c[i], c[i + 1]); if (m !== undefined) { full.push(m); conn.push(m); quad = true; } }
+        for (let i = 0; i + 1 < c.length; i++) { const m = midOf.get(segKey(c[i], c[i + 1])); full.push(c[i]); conn.push(c[i], c[i + 1]); if (m !== undefined) { full.push(m); conn.push(m); quad = true; } }
         full.push(c[c.length - 1]);
         const P = new Float64Array(3 * full.length); full.forEach((n, i) => P.set(at(X, n), 3 * i)); let len = 0; for (let i = 3; i < P.length; i += 3) len += Math.hypot(P[i] - P[i - 3], P[i + 1] - P[i - 2], P[i + 2] - P[i - 1]);
         const closed = whole && e.closed;
-        g.edges.push(Object.assign({}, e, { id, P, len, closed, vi: Uint32Array.from(full, (n) => vOf[n]), vs: closed ? [] : [addVert(c[0]), addVert(c[c.length - 1])] }));
+        g.edges.push(Object.assign({}, e, { id, P, len, closed, vi: Uint32Array.from(full, (n) => vOf.get(n)), vs: closed ? [] : [addVert(c[0]), addVert(c[c.length - 1])] }));
         fem.lines[id] = { npl: quad ? 3 : 2, n: c.length - 1, conn: Int32Array.from(conn) }; ids.push(id);
       }
       newIds.set(e.id, ids);
     }
     for (const f of g.faces) f.edges = f.edges.flatMap((e) => newIds.get(e) || []);
-    /* loose nodes that run along whole edges are those edges */
-    for (const p of plan.slice()) {
-      if (p.kind !== 'auto') continue; const N = p.nodes; p.kind = 'vertex'; if (N.length < 2) continue;
-      st++; for (const k of N) mk[k] = st; const ids = []; let cov = 0; for (const id in fem.lines) { const c = fem.lines[id].conn; let all = true; for (let i = 0; i < c.length && all; i++) all = mk[c[i]] === st; if (!all) continue; ids.push(+id); for (const k of c) if (mc[k] !== -st) { mc[k] = -st; cov++; } }
-      if (ids.length && cov === N.length) Object.assign(p, { kind: 'edge', ids }); else if (ids.length && p.s.split) { p.nodes = N.filter((k) => mc[k] !== -st); plan.push({ s: p.s, kind: 'edge', ids }); }
-    }
-    for (const p of plan) if (p.kind === 'vertex') p.nodes.forEach((n) => want.add(n));
     want.forEach(addVert);
     vertAt.forEach((id, n) => { fem.points[id] = n; });
-    const segEdge = new Map(); if (inSet.size) for (const id in fem.lines) { const l = fem.lines[id]; for (let i = 0; i < l.conn.length; i += l.npl) segEdge.set(seg(l.conn[i], l.conn[i + 1]), +id); }
-    for (const p of plan) sets.push({ name: p.s.name, body: bi, kind: p.kind, ids: p.kind === 'body' ? [0] : p.kind === 'face' ? [...new Set(p.list.map((i) => faceOf[i]))] : p.kind === 'edge' ? p.ids || [...new Set(p.segs.map((q) => segEdge.get(seg(q[0], q[1]))))].filter((x) => x !== undefined) : p.nodes.map((n) => vertAt.get(n)) });
+    const segEdge = new Map(); for (const id in fem.lines) { const l = fem.lines[id]; for (let i = 0; i < l.conn.length; i += l.npl) segEdge.set(segKey(l.conn[i], l.conn[i + 1]), +id); }
+    for (const p of plan) sets.push({ name: p.s.name, body: bi, kind: p.kind, ids: p.kind === 'body' ? [0] : p.kind === 'face' ? [...new Set(p.list.map((i) => faceOf[i]))] : p.kind === 'edge' ? [...new Set(p.segs.map((q) => segEdge.get(segKey(q[0], q[1]))))].filter((x) => x !== undefined) : p.nodes.map((n) => vertAt.get(n)) });
     return g;
   }
   /* beams: an edge runs between ends, forks, corners and named points */
@@ -137,9 +97,6 @@
     const X = fem.X, deg = new Map(), segs = [];
     for (const q of fem.blocks) for (let e = 0; e < q.ne; e++) { const a = q.conn[2 * e], c = q.conn[2 * e + 1]; segs.push([a, c, q.e0 + e]); for (const n of [a, c]) { let l = deg.get(n); if (!l) deg.set(n, (l = [])); l.push(segs.length - 1); } }
     const want = new Set(); for (const s of b.nodeSets || []) s.nodes.forEach((n) => want.add(n));
-    /* stretches that carry something of their own end at a corner */
-    const pair = (a, c) => (a < c ? a + ',' + c : c + ',' + a), stretch = (b.edgeSets || []).map((s) => ({ s, k: new Set(s.segs.map((q) => pair(q[0], q[1]))) }));
-    for (const { k } of stretch) for (const [n, l] of deg) { const c = l.filter((i) => k.has(pair(segs[i][0], segs[i][1]))).length; if (c && c < l.length) want.add(n); }
     const other = (s, n) => (segs[s][0] === n ? segs[s][1] : segs[s][0]);
     const bend = (n) => { const l = deg.get(n); if (l.length !== 2) return true; const u = v3.unit(v3.sub(at(X, n), at(X, other(l[0], n)))), w = v3.unit(v3.sub(at(X, other(l[1], n)), at(X, n))); return v3.dot(u, w) < 0.9998; };
     const verts = [], vertAt = new Map(), stop = (n) => want.has(n) || bend(n), add = (n) => { if (!vertAt.has(n)) { vertAt.set(n, verts.length); verts.push({ id: verts.length, p: at(X, n), vi: n }); } return vertAt.get(n); };
@@ -151,7 +108,6 @@
     for (const n of [...vertAt.keys()]) for (const s of deg.get(n) || []) if (!used[s]) put(walk(n, s));
     for (let s = 0; s < segs.length; s++) if (!used[s]) { add(segs[s][0]); put(walk(segs[s][0], s)); } // closed rings
     vertAt.forEach((id, n) => { fem.points[id] = n; });
-    for (const { s, k } of stretch) sets.push({ name: s.name, body: bi, kind: 'edge', ids: Object.keys(fem.lines).filter((id) => k.has(pair(fem.lines[id].conn[0], fem.lines[id].conn[1]))).map(Number) });
     const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity], c = [0, 0, 0]; let len = 0;
     for (let i = 0; i < X.length; i++) { const k = i % 3; if (X[i] < lo[k]) lo[k] = X[i]; if (X[i] > hi[k]) hi[k] = X[i]; }
     for (const e of edges) { len += e.len; for (let i = 0; i + 5 < e.P.length; i += 3) { const l = Math.hypot(e.P[i + 3] - e.P[i], e.P[i + 4] - e.P[i + 1], e.P[i + 5] - e.P[i + 2]); for (let k = 0; k < 3; k++) c[k] += (l * (e.P[i + k] + e.P[i + 3 + k])) / 2; } }
@@ -161,17 +117,14 @@
 
   TR.femMerge = function (doc, gparts) {
     const list = gparts.filter((g) => g.fem), key = new Map(), base = []; let nn = 0;
-    const XS = new Float64Array(3 * list.reduce((n, g) => n + g.fem.nn, 0));
-    list.forEach((g) => { // new number of every local node
-      const f = g.fem, X = f.X, m = new Int32Array(f.nn), p = g.place || { t: [0, 0, 0], r: [0, 0, 0] }, R = TR.rot(...p.r), T = p.t, ids = f.shared ? f.ids : null; let had = null; if (ids) { had = key.get(f.shared); if (!had) key.set(f.shared, (had = new Map())); }
-      for (let n = 0; n < f.nn; n++) {
-        const a = X[3 * n], b = X[3 * n + 1], c = X[3 * n + 2], x = R[0] * a + R[1] * b + R[2] * c + T[0], y = R[3] * a + R[4] * b + R[5] * c + T[1], z = R[6] * a + R[7] * b + R[8] * c + T[2];
-        if (had) { const q = had.get(ids[n]); if (q !== undefined && Math.hypot(XS[3 * q] - x, XS[3 * q + 1] - y, XS[3 * q + 2] - z) < 1e-9 + 1e-9 * Math.abs(x)) { m[n] = q; continue; } if (q === undefined) had.set(ids[n], nn); }
-        m[n] = nn; XS[3 * nn] = x; XS[3 * nn + 1] = y; XS[3 * nn + 2] = z; nn++;
-      }
+    const world = list.map((g) => { const p = g.place || { t: [0, 0, 0], r: [0, 0, 0] }, R = TR.rot(...p.r), X = g.fem.X, o = new Float64Array(X.length); for (let i = 0; i < X.length; i += 3) { const q = TR.mv(R, [X[i], X[i + 1], X[i + 2]]); o[i] = q[0] + p.t[0]; o[i + 1] = q[1] + p.t[1]; o[i + 2] = q[2] + p.t[2]; } return o; });
+    const XS = [];
+    list.forEach((g, i) => { // new number of every local node
+      const f = g.fem, m = new Int32Array(f.nn), W = world[i];
+      for (let n = 0; n < f.nn; n++) { const k = f.shared && f.ids ? f.shared + ':' + f.ids[n] : null, had = k != null ? key.get(k) : undefined; if (had !== undefined && Math.hypot(XS[3 * had] - W[3 * n], XS[3 * had + 1] - W[3 * n + 1], XS[3 * had + 2] - W[3 * n + 2]) < 1e-9 + 1e-9 * Math.abs(W[3 * n])) { m[n] = had; continue; } m[n] = nn; if (k != null && had === undefined) key.set(k, nn); XS.push(W[3 * n], W[3 * n + 1], W[3 * n + 2]); nn++; }
       base.push(m);
     });
-    const out = { nn, X: XS.slice(0, 3 * nn), blocks: [], facets: {}, lines: {}, points: {}, partNodes: {}, h: {}, warnings: [] }; let e0 = 0;
+    const out = { nn, X: Float64Array.from(XS), blocks: [], facets: {}, lines: {}, points: {}, partNodes: {}, h: {}, warnings: [] }; let e0 = 0;
     list.forEach((g, i) => {
       const f = g.fem, m = base[i], part = doc.parts.find((p) => p.id === g.id) || {}, start = e0, map = (c) => c.map((n) => m[n]); let size = 0, cnt = 0;
       for (const b of f.blocks) {

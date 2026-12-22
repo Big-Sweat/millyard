@@ -22,7 +22,8 @@
     const u8 = new Uint8Array(bytes), wait = ui.dialog({ title: 'Reading ' + name, body: h('p', { class: 'muted' }, ext === 'step' || ext === 'stp' || ext === 'iges' || ext === 'igs' ? 'The CAD reader loads the first time you open a CAD file, so this one takes a little longer.' : 'One moment.'), actions: [{ label: 'Stop', onClick: () => job.cancel() }] });
     const job = app.rpc('import', { doc: null, name, bytes: u8, opts: unit ? { unit } : {} }); let r;
     try { r = await job; } finally { wait.close(); }
-    F.accept(name, r); A.sw.arrived(name, r);
+    const shown = r.issues && r.issues.length ? { ...r, warnings: [], notes: [] } : r; // the list below says it better than a passing message
+    F.accept(name, shown); A.sw.arrived(name, r);
   };
   /* r: { doc?, assets?, parts?, mesh?, warnings? } as io.js returns it */
   F.accept = function (name, r) {
