@@ -415,7 +415,7 @@
   /* linear solver with a kept factorization */
   function Solver(H, ctx) {
     const s = H.an.set.solver || 'auto'; let F = null, As = null, iter = s === 'iterative', own = null; const card = TR.gpu ? new TR.gpu.Card(s, (t) => H.W.push(t)) : null;
-    const pick = () => { if (picked) return; picked = true; if (s !== 'auto' && s !== 'gpu') return; const est = TR.la.estimate ? TR.la.estimate(H.P) : null, bytes = est && (est.bytes || est.mem || (est.nnzL || est.nnz || 0) * 8); iter = bytes ? bytes > 1.6e9 : H.nn > 250000; }; let picked = false;
+    const pick = () => { if (picked) return; picked = true; if (s !== 'auto' && s !== 'gpu') return; iter = !TR.la.fits(H.P, { bytes: 1.6e9 }); }; let picked = false;
     return {
       get method() { return card && (card.on || card.used) ? 'graphics card' : iter ? 'iterative' : 'direct'; }, its: 0, facts: 0,
       async set(A, o) {
@@ -430,11 +430,12 @@
         for (let i = 0; i < r.length; i++) if (own[i]) r[i] = 0;
         if (card && card.on) { const n0 = card.iters, x = await card.solve(r, { tol: 1e-10, tick: ctx.tick }); this.its += card.iters - n0; if (x) return x; this.own(); }
         if (!iter) return F.solve(r);
-        const q = TR.la.pcg(As, r, { tol: 1e-10, maxIter: 5000, precond: 'ic' });
+        const q = TR.pace.pcg(As, r, { tol: 1e-10, maxIter: 5000, precond: 'ic', heat: true });
         this.its += q.iters || 0;
         if (!q.ok) TR.fail('The equation solver did not reach its tolerance.', 'Try the direct solver, or a mesh with better shaped elements.');
         return q.x;
       },
+      told: () => TR.pace.told(s, card, !iter),
       free() { if (F && F.free) F.free(); if (card) card.free(); }
     };
   }
@@ -514,7 +515,7 @@
     if (err > 0.01 * big) H.W.push('Heat in and heat out differ by ' + ((100 * err) / big).toFixed(1) + ' percent. Tighten the tolerance or refine the mesh.');
     const last = sets[sets.length - 1]; last.q = TH.flux(H.doc, H.mesh, last.T);
     st.sol.free();
-    return { analysis: an.id, type: an.type, ok: extra.ok, sets, warnings: H.W, log: extra.log, stats: { eqs: H.nn, nnz: H.P.idx.length, method: st.sol.method, iters: extra.iters, factors: st.sol.facts, time: time() - t0, balance: extra.balance }, conv };
+    return { analysis: an.id, type: an.type, ok: extra.ok, sets, warnings: H.W, log: extra.log, stats: { ...st.sol.told(), eqs: H.nn, nnz: H.P.idx.length, method: st.sol.method, iters: extra.iters, factors: st.sol.facts, time: time() - t0, balance: extra.balance }, conv };
   };
 
   /* ---------- steady state ---------- */

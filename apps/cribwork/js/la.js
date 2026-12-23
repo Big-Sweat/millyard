@@ -14,6 +14,7 @@
      (Read the other way round it is the upper triangle by rows.) Every equation has a diagonal, even if no element uses it. */
   la.pattern = function (n, blocks) {
     blocks = (blocks || []).map((b) => ({ ne: b.ne, m: b.m, eq: b.eq }));
+    if (nat && nat.layout && n > 3000 && blocks.every((b) => b.eq instanceof Int32Array)) { const r = nat.layout(n, blocks); if (r) return new Pattern(n, r.ptr, r.idx, blocks); } // the same on all cores
     let ng = 0;
     const off = [];
     for (const b of blocks) { off.push(ng); ng += b.ne; }
@@ -407,12 +408,11 @@
     return out;
   }
 
-  /* everything about the factor that depends on the pattern only. Cached on P. */
-  function symbolic(P) {
-    if (P._sym) return P._sym;
-    const t0 = now(), n = P.n, gs = groups(P), ng = gs.length - 1, { ptr, idx } = P, grp = new Int32Array(n), vw = new Float64Array(ng);
+  /* the vertex graph of a pattern: gs = first equation of each vertex, vw = its size, lp and li = lower part in the old numbering, xadj and adj = both directions */
+  function graphOf(P) {
+    if (P._graph) return P._graph;
+    const n = P.n, gs = groups(P), ng = gs.length - 1, { ptr, idx } = P, grp = new Int32Array(n), vw = new Float64Array(ng);
     for (let g = 0; g < ng; g++) { vw[g] = gs[g + 1] - gs[g]; grp.fill(g, gs[g], gs[g + 1]); }
-    // vertex graph: lower part in old numbering, then both directions
     const lp = new Int32Array(ng + 1);
     let m = 0;
     for (let g = 0; g < ng; g++) { const j = gs[g]; for (let p = ptr[j] + (gs[g + 1] - j), e = ptr[j + 1]; p < e; p += vw[grp[idx[p]]]) m++; lp[g + 1] = m; }
@@ -422,11 +422,10 @@
     for (let g = 0; g < ng; g++) xadj[g + 1] += xadj[g];
     const adj = new Int32Array(2 * m), nx = xadj.slice(0, ng);
     for (let g = 0; g < ng; g++) for (let p = lp[g]; p < lp[g + 1]; p++) { adj[nx[g]++] = li[p]; adj[nx[li[p]]++] = g; }
-    const t1 = now();
-    let ord = dissect(ng, xadj, adj, vw);
-    const t2 = now();
-
-    // elimination tree, then renumber to a postorder
+    return (P._graph = { ng, gs, vw, lp, li, xadj, adj });
+  }
+  /* elimination tree and factor size of a graph taken in the order ord: { ord, inv, par, cc }, renumbered so that children come first. cc = column counts */
+  function treeOf(ng, xadj, adj, vw, ord) {
     let inv = new Int32Array(ng);
     const par = new Int32Array(ng).fill(-1), anc = new Int32Array(ng).fill(-1);
     for (let i = 0; i < ng; i++) inv[ord[i]] = i;
@@ -453,6 +452,43 @@
       if (par[j] >= 0) up[j] = par[j];
     }
     for (let j = 0; j < ng; j++) if (par[j] >= 0) cc[par[j]] += cc[j];
+
+    return { ord, inv, par, cc };
+  }
+
+  /* a coarse picture of the matrix: neighbours join in groups of about eight, the groups are ordered as if they were vertices, and the size of that small
+     factor tells how big the full one will be. Takes about a tenth of the time of the full ordering */
+  function coarse(P) {
+    if (nat && nat.guess) return nat.guess(P.n, P.ptr, P.idx);
+    const { ng, xadj, adj, vw } = graphOf(P), grp = new Int32Array(ng).fill(-1), w = [], size = [], cap = 8;
+    let nc = 0;
+    for (let v = 0; v < ng; v++) {
+      if (grp[v] >= 0) continue;
+      let k = 1, b = -1;
+      grp[v] = nc; w.push(vw[v]);
+      for (let p = xadj[v], e = xadj[v + 1]; p < e && k < cap; p++) { const u = adj[p]; if (grp[u] < 0) { grp[u] = nc; w[nc] += vw[u]; k++; } }
+      // too small to stand alone: joins the smallest group next door
+      if (2 * k < cap) { for (let p = xadj[v], e = xadj[v + 1]; p < e; p++) { const g = grp[adj[p]]; if (g >= 0 && g !== nc && (b < 0 || size[g] < size[b])) b = g; } if (b >= 0 && size[b] < 2 * cap) { for (let p = xadj[v], e = xadj[v + 1]; p < e; p++) if (grp[adj[p]] === nc) grp[adj[p]] = b; grp[v] = b; w[b] += w[nc]; size[b] += k; w.pop(); continue; } }
+      size.push(k); nc++;
+    }
+    const head = new Int32Array(nc).fill(-1), next = new Int32Array(ng), at = new Int32Array(nc).fill(-1), cx = new Int32Array(nc + 1), ca = [];
+    for (let v = ng - 1; v >= 0; v--) { next[v] = head[grp[v]]; head[grp[v]] = v; }
+    for (let c = 0; c < nc; c++) { for (let v = head[c]; v >= 0; v = next[v]) for (let p = xadj[v], e = xadj[v + 1]; p < e; p++) { const g = grp[adj[p]]; if (g !== c && at[g] !== c) { at[g] = c; ca.push(g); } } cx[c + 1] = ca.length; }
+    const cw = Float64Array.from(w), ca2 = Int32Array.from(ca), T = treeOf(nc, cx, ca2, cw, dissect(nc, cx, ca2, cw));
+    let nnz = 0, flops = 0;
+    for (let i = 0; i < nc; i++) { const W = cw[T.ord[i]], h = T.cc[i]; nnz += tri(W, h); flops += (W * (W + 1) * (2 * W + 1)) / 6 + (h - W) * W * h; }
+    return { nnz, flops, ng, nc };
+  }
+
+  /* everything about the factor that depends on the pattern only. Cached on P. */
+  function symbolic(P) {
+    if (P._sym) return P._sym;
+    if (nat && nat.order) return (P._graph = null), (P._sym = nat.order(P.n, P.ptr, P.idx)); // the same steps on all cores
+    const t0 = now(), n = P.n, { ng, gs, vw, lp, li, xadj, adj } = graphOf(P), m = li.length;
+    const t1 = now();
+    let ord = dissect(ng, xadj, adj, vw);
+    const t2 = now(), T = treeOf(ng, xadj, adj, vw, ord), { inv, par, cc } = T;
+    ord = T.ord;
 
     // supernodes of the exact factor
     const sOf = new Int32Array(ng), s0 = [0];
@@ -530,6 +566,7 @@
     const perm = new Int32Array(n);
     for (let i = 0; i < ng; i++) for (let e = 0, o = gs[ord[i]]; e < vw[ord[i]]; e++) perm[eqAt[i] + e] = o + e;
     const t3 = now();
+    P._graph = null;
     return (P._sym = { n, ng, gs, vw, lp, li, bpos, inv, eqAt, snOf, ns: nS, fc: Int32Array.from(fc), rp, rows, px, size: px[nS], perm, spar, nnz, flops, maxW, maxB, time: { graph: t1 - t0, order: t2 - t1, rest: t3 - t2, total: t3 - t0 } });
   }
   const tri = (w, h) => w * h - (w * (w - 1)) / 2;
@@ -593,6 +630,25 @@
     const S = symbolic(P), bytes = footprint(S, 1);
     if (nat) return { n: P.n, nnz: S.nnz, bytes, flops: S.flops, ok: bytes < la.maxBytes, seconds: S.flops / (0.7 * spec.rate * nat.threads()) + S.nnz * 2e-9 };
     return { n: P.n, nnz: S.nnz, bytes, flops: S.flops, ok: bytes < la.maxBytes, seconds: S.flops / (la.backend === 'wasm' ? 9e9 : 1.2e9) + S.nnz * 4e-9 };
+  };
+  /* bytes and flops of a direct factor without the full ordering, which is as much work as many a solution. Checked against la.estimate on 104 patterns (bricks,
+     plates, bars, hollow sections, shells, meshed parts; linear and quadratic) of 20 thousand to 1.7 million equations: flops 0.5 to 1.95 times the true
+     number, bytes 0.7 to 1.45 times */
+  la.guess = function (P) {
+    const g = coarse(P), r = Math.log(g.ng / g.nc), nnz = Math.exp(0.05 - 0.191 * r) * Math.pow(g.nnz, 0.949);
+    return { bytes: 8.8 * nnz + (nat ? Math.max(60, 4 * (nat.threads() + 6)) * P.n + 1e6 * nat.threads() : 60 * P.n), flops: Math.exp(-0.75 - 0.287 * r) * Math.pow(g.flops, 0.967) };
+  };
+  /* Would a direct factor of this pattern stay below lim.bytes and lim.flops? Makes the full ordering only when the guess is too close to call */
+  la.fits = function (P, lim) {
+    const B = lim.bytes || Infinity, W = lim.flops || Infinity, n = P.n;
+    if (!P._sym) {
+      if (P.nnz < 150 * n && 570 * Math.pow(n, 4 / 3) < B && 100 * n * n < W) return true; // even a solid cube of quadratic bricks would fit
+      const g = la.guess(P);
+      if (g.bytes > 1.65 * B || g.flops > 2.4 * W) return false;
+      if (1.65 * g.bytes < B && 2.4 * g.flops < W) return true;
+    }
+    const e = la.estimate(P);
+    return e.bytes < B && e.flops < W;
   };
   const footprint = (S, z) => nat ? 8 * z * S.size + 4 * (6 * S.ns + 3 * S.rows.length + (nat.threads() + 6) * S.n) + 1e6 * nat.threads() : 8 * z * S.size + 4 * (6 * S.ns + 2 * S.rows.length + 2 * (S.n + S.maxB)) + 8 * z * 6 * S.n + 4e5;
 

@@ -5,6 +5,8 @@
    S = await TR.gpu.setup(A, {nodes, dirs, coords, scalar})    keeps everything on the card for more right-hand sides or new values:
      S.solve(b, o) , S.update(A2) (same pattern) , S.free()
    TR.gpu.shape(A.P, o) and TR.gpu.hierarchy(A, o) are the processor half on their own; TR.gpu.precond(H) runs the same cycle in plain JavaScript.
+   Every result says where the time went, in seconds: setup on the processor, upload, compile (waiting for shaders) and iterate. await TR.gpu.warm() compiles the shaders early.
+   With the desktop engine the set-up runs on all cores (desktop/native/src/mg.h); in a browser the same steps run here.
    TR.gpu.off = true turns it off. TR.gpu.minEq is the size from which 'auto' prefers the card. TR.gpu.wants(P, o) is that decision.
 
    nodes  Int32Array(n)   node of every equation (rising)          dirs    Uint8Array(n)  direction at that node, 0-2 moves, 3-5 turns
@@ -24,6 +26,8 @@
   const LANES = 32, clock = () => (globalThis.performance ? performance.now() : Date.now()) / 1000;
   const OPT = (G.opt = { theta: 0.08, thetaHeat: 0.03, degree: 2, ratio: 12, dense: 700, omega: 4 / 3, maxLevels: 10 });
   G.off = false; G.minEq = 100000;
+  /* the desktop app's engine does the set-up on all cores (desktop/native/src/mg.h); null in a browser, where the same steps run here */
+  const native = () => (TR.la && TR.la.backend === 'native' && TR.native && TR.native.mgShape ? TR.native : null);
 
   /* ================================================================ sliced-ELL storage
      Rows are grouped by 32; a slice is as wide as its longest row. Entry k of lane l sits at c = start + 32 k + l, its value m at (start + 32 k) bb + 32 m + l.
@@ -61,6 +65,10 @@
       nodes = new Int32Array(n); dirs = new Uint8Array(n); let run = 0, q = 0;
       for (let j = 1; j < n; j++) { const a = ptr[j - 1] + 1, L = ptr[j] - a; let same = run < 2 && L === ptr[j + 1] - ptr[j]; for (let k = 0; same && k < L; k++) if (idx[a + k] !== idx[ptr[j] + k]) same = false; if (same) run++; else { run = 0; q++; } nodes[j] = q; dirs[j] = run; }
       if (n > 6 && q + 1 > n / 1.8) return G.shape(P, { scalar: true });
+    }
+    const N = o.plain ? null : native(); if (N && (nodes === undefined || nodes === null || nodes instanceof Int32Array) && (bs === 1 || dirs instanceof Uint8Array) && (!o.coords || o.coords instanceof Float64Array)) {
+      const { nb, nu, n2, pos, ob, comp, at, first, len, wide, held, kind, node, back, rp, blk, src, odd } = N.mgShape(P, nodes || null, dirs || null, o.coords || null, bs) || {};
+      if (nb) return { n, nb, nu, n2, bs, pos, ob, comp, at, first: first || null, len, wide, held, kind, node, coords: o.coords || null, nk: bs === 1 ? 1 : o.coords ? 6 : 3, map: { first, back, rp, blk, src, odd } }; // map: where the numbers of A.a go, row by row
     }
     const ob = new Int32Array(n), comp = new Uint8Array(n), bf = [], unitB = [], rot = [], unitNode = [];
     if (bs === 1) { for (let i = 0; i < n; i++) ob[i] = i; } else for (let j = 0, node = -1, d0 = -1; j < n; j++) { const nd = nodes[j], d = dirs[j]; if (nd !== node || ((d / 3) | 0) !== ((d0 / 3) | 0) || d <= d0) { const paired = nd === node && d0 < 3 && d > 2 && bf.length - unitB[unitB.length - 1] === 1; if (!paired) { unitB.push(bf.length); unitNode.push(nd); } bf.push(j); rot.push(d > 2 ? 1 : 0); } node = nd; d0 = d; ob[j] = bf.length - 1; comp[j] = d % 3; }
@@ -153,10 +161,10 @@
     }
     return { sp, si, sw, lone };
   }
-  function aggregate(nu, { sp, si, sw, lone }) {
+  function aggregate(nu, { sp, si, sw, lone }) { // between equals the first one wins, and rounding doesn't get a say in who is equal
     const g = new Int32Array(nu).fill(-1); let na = 0;
     for (let u = 0; u < nu; u++) { if (g[u] >= 0 || lone[u]) continue; let free = true; for (let k = sp[u]; k < sp[u + 1]; k++) if (g[si[k]] >= 0) { free = false; break; } if (!free || sp[u] === sp[u + 1]) continue; g[u] = na; for (let k = sp[u]; k < sp[u + 1]; k++) g[si[k]] = na; na++; }
-    const h = g.slice(); for (let u = 0; u < nu; u++) if (h[u] < 0) { let b = -1, w = 0; for (let k = sp[u]; k < sp[u + 1]; k++) if (h[si[k]] >= 0 && sw[k] > w) { w = sw[k]; b = h[si[k]]; } if (b >= 0) g[u] = b; }
+    const h = g.slice(); for (let u = 0; u < nu; u++) if (h[u] < 0) { let b = -1, w = 0; for (let k = sp[u]; k < sp[u + 1]; k++) if (h[si[k]] >= 0 && sw[k] > w * 1.00001) { w = sw[k]; b = h[si[k]]; } if (b >= 0) g[u] = b; }
     for (let u = 0; u < nu; u++) { if (g[u] >= 0 || lone[u]) continue; g[u] = na; for (let k = sp[u]; k < sp[u + 1]; k++) if (g[si[k]] < 0) g[si[k]] = na; na++; }
     return { g, na };
   }
@@ -236,7 +244,8 @@
     const cb = nk / bs, cn = na * cb, len = new Int32Array(cn), bb = bs * bs; for (let s = 0; s < nnz; s++) for (let q = 0; q < cb; q++) { len[hi[s] * cb + q] += hi[s] === hj[s] ? cb - 1 : cb; if (hi[s] !== hj[s]) len[hj[s] * cb + q] += cb; }
     const C = { nb: cn, nu: na, n2: cb === 2 ? na : 0, bs, nk, B: R, A: new Sell(cn, bs, len, limit, Float64Array), D: new Float64Array(cn * bb), scale: 1 }, cnt = new Int32Array(cn);
     const put = (r, c, h, i0, j0, flip) => { const ch = C.A.chunks[C.A.chunkOf[r >> 5]], p = ch.sp[(r >> 5) - ch.s0] + LANES * cnt[r]++, l = r & 31; ch.cols[p + l] = c; for (let i = 0; i < bs; i++) for (let j = 0; j < bs; j++) ch.vals[p * bb + l + LANES * (bs * i + j)] = flip ? hv[h + (j0 + j) * nk + i0 + i] : hv[h + (i0 + i) * nk + j0 + j]; };
-    for (let s = 0; s < nnz; s++) { const a = hi[s], b = hj[s], h = s * kk; for (let x = 0; x < cb; x++) for (let y = 0; y < cb; y++) if (a === b && x === y) for (let i = 0; i < bs; i++) for (let j = 0; j < bs; j++) C.D[(a * cb + x) * bb + bs * i + j] = 0.5 * (hv[h + (bs * x + i) * nk + bs * x + j] + hv[h + (bs * x + j) * nk + bs * x + i]); else { put(a * cb + x, b * cb + y, h, bs * x, bs * y, false); if (a !== b) put(b * cb + y, a * cb + x, h, bs * y, bs * x, true); } }
+    const sorted = (from, key) => { const c = new Int32Array(na + 1), o = new Int32Array(nnz); for (let s = 0; s < nnz; s++) c[key[s] + 1]++; for (let a = 0; a < na; a++) c[a + 1] += c[a]; for (let i = 0; i < nnz; i++) { const s = from ? from[i] : i; o[c[key[s]]++] = s; } return o; }, ord = sorted(sorted(null, hj), hi); // so that every row ends up sorted by column
+    for (let i0 = 0; i0 < nnz; i0++) { const s = ord[i0], a = hi[s], b = hj[s], h = s * kk; for (let x = 0; x < cb; x++) for (let y = 0; y < cb; y++) if (a === b && x === y) for (let i = 0; i < bs; i++) for (let j = 0; j < bs; j++) C.D[(a * cb + x) * bb + bs * i + j] = 0.5 * (hv[h + (bs * x + i) * nk + bs * x + j] + hv[h + (bs * x + j) * nk + bs * x + i]); else { put(a * cb + x, b * cb + y, h, bs * x, bs * y, false); if (a !== b) put(b * cb + y, a * cb + x, h, bs * y, bs * x, true); } }
     C.held = new Uint8Array(cn * bs); for (let i = 0; i < cn * bs; i++) { const d = bb * ((i / bs) | 0) + (bs + 1) * (i % bs); if (!(C.D[d] > 1e-14)) { C.D[d] = 1; C.held[i] = 1; } } // modes an aggregate doesn't have
     return C;
   }
@@ -253,20 +262,50 @@
     const W = new Float64Array(n * n); for (let t = 0, s = 0; t < 8; t++, s = s ? s * 30 : 1e-10) { const N = M.slice(); if (s) for (let i = 0; i < n; i++) N[i * n + i] *= 1 + s; if (invert(N, n, W)) return Float32Array.from(N); W.fill(0); } return null;
   }
 
-  /* ================================================================ the whole hierarchy */
+  /* rigid moves and turns about the middle, in units of the model's size, as columns for every number of the finest level */
+  function modes(sh, nk) {
+    const { nb, nu, n2, bs } = sh, B = new Float64Array(nb * bs * nk); if (nk === 1) B.fill(1); else { const X = sh.coords, c = [0, 0, 0]; let s = 1; if (X) { for (let u = 0; u < nu; u++) for (let k = 0; k < 3; k++) c[k] += X[3 * sh.node[u] + k] / nu; s = 0; for (let u = 0; u < nu; u++) for (let k = 0; k < 3; k++) s = Math.max(s, Math.abs(X[3 * sh.node[u] + k] - c[k])); s = 1 / (s || 1); }
+      for (let r = 0; r < nb; r++) { const q = 3 * sh.node[r < 2 * n2 ? r >> 1 : r - n2], b = 3 * r * nk; if (sh.kind[r]) { if (nk === 6) for (let i = 0; i < 3; i++) B[b + i * 6 + 3 + i] = s; continue; } for (let i = 0; i < 3; i++) B[b + i * nk + i] = 1; if (nk === 6) { const x = (X[q] - c[0]) * s, y = (X[q + 1] - c[1]) * s, z = (X[q + 2] - c[2]) * s; B[b + 4] = z; B[b + 5] = -y; B[b + 9] = -z; B[b + 11] = x; B[b + 15] = y; B[b + 16] = -x; } } }
+    for (let i = 0; i < nb * bs; i++) if (sh.held[i]) for (let k = 0; k < nk; k++) B[i * nk + k] = 0; return B;
+  }
+  /* the largest eigenvalue, and who belongs to which aggregate: weaker ties count too when the level would hardly shrink */
+  function ties(L, theta, steps) { let ag = null; for (let t = 0; t < 3; t++) { ag = aggregate(L.nu, strong(L, theta)); if (ag.na < 0.5 * L.nu) break; theta *= 0.3; } return { top: topEig(L, steps), g: ag.g, na: ag.na, theta }; }
+
+  /* ================================================================ the whole hierarchy
+     Two sets of the same steps on the same arrays: in JavaScript, and on all cores by the desktop engine. */
+  const HAND = { fine, jacobi: blockJacobi, modes, top: topEig, ties, begin: (L, theta, steps) => () => ties(L, theta, steps), tentative: (L, t) => tentative(L, t.g, t.na), smooth: (L, t, Q, omega) => smoothP(L, t.g, t.na, Q, omega), galerkin, transfers, dense: denseInverse };
+  const CORES = {
+    fine(A, sh, L, limit) {
+      const m = sh.nb * sh.bs * sh.bs; if (!L.A) L.A = new Sell(sh.nb, sh.bs, sh.len, limit, Float32Array); if (!L.D) L.D = new Float64Array(m); if (!L.S) L.S = new Float32Array(m); L.nk = L.nk || 1;
+      L.scale = native().mgFine(A.P, A.a, sh, L); if (!L.scale) throw Error('empty matrix'); return L;
+    },
+    jacobi(L) { const m = L.nb * L.bs * L.bs * (L.dc = L.n2 ? 2 : 1); if (!L.I || L.I.length !== m) L.I = new Float32Array(m); native().mgJacobi(L); },
+    modes(sh, nk) { const B = new Float64Array(sh.nb * sh.bs * nk); native().mgModes(sh, sh.coords, nk, B); return B; },
+    top: (L, steps) => native().mgTop(L, steps),
+    ties: (L, theta, steps) => native().mgTiesEnd(native().mgTiesStart(L, theta, steps)),
+    begin(L, theta, steps) { const N = native(), t = N.mgTiesStart(L, theta, steps); return () => N.mgTiesEnd(t); }, // the engine's threads are at it while this one goes on
+    tentative(L, t) { const Q = new Float64Array(L.B.length), R = new Float64Array(t.na * L.nk * L.nk); native().mgTentative(L, t.na, t.ms, t.ls, Q, R); return { Q, R }; },
+    /* here P is made straight in the sliced form it travels in, and read back from that */
+    smooth(L, t, Q, omega, limit) { const len = new Int32Array(L.nb); native().mgReach(L, t.g, t.na, len); const P = new Sell(L.nb, L.bs, len, limit, Float32Array); native().mgSmooth(L, t.g, t.na, Q, -omega / L.top, P); return P; },
+    /* a coarse matrix stands in 32 bits, as the card gets it; the next product and the dense inverse take the exact numbers from the pairs it was made of */
+    galerkin(L, na, P, R, limit) {
+      const { bs, nk } = L, cb = nk / bs, cn = na * cb, m = cn * bs, pairs = native().mgTriple(L, na, P), C = { nb: cn, nu: na, n2: cb === 2 ? na : 0, bs, nk, B: R, A: new Sell(cn, bs, pairs.len, limit, Float32Array), pairs, D: new Float64Array(m * bs), S: new Float32Array(m * bs), held: new Uint8Array(m), scale: 1 }; native().mgCoarse(C); return C;
+    },
+    transfers(L, C, P, limit) { const cb = L.nk / L.bs, t = native().mgTurn(P, C.nu, cb), R = new Sell(C.nb, L.bs, t.lr, limit, Float32Array); native().mgTranspose(P, C.nu, cb, t, R); return { P, R }; },
+    dense(L) { const n = L.nb * L.bs, M = new Float32Array(n * n); return native().mgDense(L, M) ? M : null; }
+  };
+  const steps = (sh) => (native() && (!sh || sh.map) ? CORES : HAND);
+  G.parts = { hand: HAND, cores: CORES, strong, aggregate, rowSums, Sell }; // for the tests
+  /* o.ready(L, l, U) hears of every level above the dense one once its matrix, inverses and row sums stand (and of the level U before it once its transfers do), so that
+     they can travel to the card while the next one is made */
   G.hierarchy = function (A, o) {
-    o = Object.assign({}, OPT, o); const t0 = clock(), sh = o.shape || G.shape(A.P, o), { nb, nu, n2, bs, nk } = sh, limit = o.limit, levels = []; let L = { nb, nu, n2, bs, nk, held: sh.held }; fine(A, sh, L, limit); blockJacobi(L);
-    /* rigid moves and turns about the middle, in units of the model's size */
-    const B = (L.B = new Float64Array(nb * bs * nk)); if (nk === 1) B.fill(1); else { const X = sh.coords, c = [0, 0, 0]; let s = 1; if (X) { for (let u = 0; u < nu; u++) for (let k = 0; k < 3; k++) c[k] += X[3 * sh.node[u] + k] / nu; s = 0; for (let u = 0; u < nu; u++) for (let k = 0; k < 3; k++) s = Math.max(s, Math.abs(X[3 * sh.node[u] + k] - c[k])); s = 1 / (s || 1); }
-      for (let r = 0; r < nb; r++) { const q = 3 * sh.node[unitOf(L, r)], b = 3 * r * nk; if (sh.kind[r]) { if (nk === 6) for (let i = 0; i < 3; i++) B[b + i * 6 + 3 + i] = s; continue; } for (let i = 0; i < 3; i++) B[b + i * nk + i] = 1; if (nk === 6) { const x = (X[q] - c[0]) * s, y = (X[q + 1] - c[1]) * s, z = (X[q + 2] - c[2]) * s; B[b + 4] = z; B[b + 5] = -y; B[b + 9] = -z; B[b + 11] = x; B[b + 15] = y; B[b + 16] = -x; } } }
-    for (let i = 0; i < nb * bs; i++) if (sh.held[i]) for (let k = 0; k < nk; k++) B[i * nk + k] = 0;
+    o = Object.assign({}, OPT, o); const t0 = clock(), sh = o.shape || G.shape(A.P, o), { nb, nu, n2, bs, nk } = sh, limit = o.limit, levels = [], by = o.plain ? HAND : steps(sh); let L = { nb, nu, n2, bs, nk, held: sh.held }; by.fine(A, sh, L, limit); by.jacobi(L); L.B = by.modes(sh, nk);
     levels.push(L); let theta = bs === 1 ? o.thetaHeat : o.theta;
-    while (levels.length < o.maxLevels) {
-      L.top = 1.08 * topEig(L, levels.length > 1 ? 12 : 8); if (L.nb * bs <= o.dense) break;
-      let ag = null; for (let t = 0; t < 3; t++) { ag = aggregate(L.nu, strong(L, theta)); if (ag.na < 0.5 * L.nu) break; theta *= 0.3; } if (ag.na > 0.8 * L.nu) break; // it no longer shrinks
-      const { Q, R } = tentative(L, ag.g, ag.na), P = smoothP(L, ag.g, ag.na, Q, o.omega); L.B = null; const C = galerkin(L, ag.na, P, R, limit); blockJacobi(C); L.T = transfers(L, C, P, limit); levels.push(C); L = C; theta *= 0.5;
+    while (levels.length < o.maxLevels && L.nb * bs > o.dense) {
+      const l = levels.length - 1, end = by.begin(L, theta, l ? 12 : 8); let t; try { if (o.ready) o.ready(L, l, l ? levels[l - 1] : null); } finally { t = end(); } L.top = 1.08 * t.top; theta = t.theta; if (t.na > 0.8 * L.nu) break; // it no longer shrinks
+      const { Q, R } = by.tentative(L, t), P = by.smooth(L, t, Q, o.omega, limit); L.B = null; const C = by.galerkin(L, t.na, P, R, limit); by.jacobi(C); L.T = by.transfers(L, C, P, limit); levels.push(C); L = C; theta *= 0.5;
     }
-    L.B = null; if (L.nb * bs <= 1.5 * o.dense) L.inv = denseInverse(L); // else the last level is only smoothed
+    L.B = null; if (L.nb * bs <= 1.5 * o.dense) L.inv = by.dense(L); if (!L.inv && !L.top) L.top = 1.08 * by.top(L, 12); // no inverse: the last level is only smoothed
     const H = { shape: sh, levels, opt: o, scale: levels[0].scale, bytes: 0 }; H.bytes = bytesOf(H); H.time = clock() - t0; return H;
   };
   const bytesOf = (H) => { let s = 0; for (const L of H.levels) { s += L.A.bytes() + 2 * L.I.length * 4 + 4 * 5 * L.nb * L.bs; if (L.T) s += L.T.P.bytes() + L.T.R.bytes(); if (L.inv) s += 4 * L.inv.length; } return s + 5 * 4 * H.levels[0].nb * H.levels[0].bs; };
@@ -378,13 +417,23 @@ var<workgroup> t: array<vec2f, ${W}>;
 @group(0) @binding(3) var<storage, read_write> p: array<f32>;
 @compute @workgroup_size(${4 * W}) fn main(@builtin(global_invocation_id) g: vec3u) { let i = g.x; if (i >= u.x) { return; } p[i] = z[i]${start ? '; _ = s[0]' : ' + s[1] * p[i]'}; }`
   };
-  function pipe(kind, ...a) { const k = kind + a.join(); let p = dev.pipes.get(k); if (!p) { p = dev.d.createComputePipeline({ label: k, layout: 'auto', compute: { module: dev.d.createShaderModule({ label: k, code: CODE[kind](...a) }), entryPoint: 'main' } }); dev.pipes.set(k, p); } return p; }
+  const plan = (k, kind, a) => ({ label: k, layout: 'auto', compute: { module: dev.d.createShaderModule({ label: k, code: CODE[kind](...a) }), entryPoint: 'main' } });
+  function pipe(kind, ...a) { const k = kind + a.join(); let p = dev.pipes.get(k); if (!p) { p = dev.d.createComputePipeline(plan(k, kind, a)); dev.pipes.set(k, p); } return p; }
+  /* Compiles every shader ahead of time, side by side, without holding anything up. bs: 3 for stiffness, 1 for heat, both when left out. Call it early (it is cheap to
+     call again): the first solve then finds them ready. G.setup starts it by itself and builds the hierarchy meanwhile. Returns the seconds it took, 0 when all were there. */
+  G.warm = async function (bs) {
+    if (!(await G.ready()).ok) return 0; const D = dev, t = clock(), all = []; if (!D.coming) D.coming = new Map();
+    for (const b of bs ? [bs] : [3, 1]) for (const [kind, ...a] of [['mul', b, 'res', true], ['mul', b, 'set', true], ['mul', b, 'set', false], ['mul', b, 'add', false], ['smooth', b], ['dense'], ['dots'], ['scalar', 0], ['scalar', 1], ['step'], ['turn', 1], ['turn', 0]]) {
+      const k = kind + a.join(); if (D.pipes.has(k)) continue; let c = D.coming.get(k); if (!c) { c = D.d.createComputePipelineAsync(plan(k, kind, a)).then((p) => { if (!D.pipes.has(k)) D.pipes.set(k, p); }, () => {}).then(() => { D.coming.delete(k); }); D.coming.set(k, c); } all.push(c); // one that fails is tried again by pipe(), which says why
+    }
+    if (all.length) D.d.queue.submit([]); await Promise.all(all); return all.length ? clock() - t : 0; // the empty submit sends the orders off now rather than when this thread next rests
+  };
 
   /* ================================================================ a matrix on the card */
   class Lost extends Error {}
   const HIST = 64;
   class Session {
-    constructor(A, o) { this.o = o; this.dev = dev; this.d = dev.d; this.shape = o.shape || G.shape(A.P, o); this.limit = Math.min(o.limit || G.limit || Infinity, info.maxBinding, 1 << 30); this.A = A; this.all = []; this.bytes = 0; this.stale = false; this.base = 0; this.builds = 0; }
+    constructor(A, o) { const t = clock(); this.o = o; this.dev = dev; this.d = dev.d; this.warm = G.warm(o.scalar ? 1 : 3); this.shape = o.shape || G.shape(A.P, o); this.lead = clock() - t; this.limit = Math.min(o.limit || G.limit || Infinity, info.maxBinding, 1 << 30); this.A = A; this.all = []; this.bytes = 0; this.stale = false; this.base = 0; this.builds = 0; this.times = { setup: 0, upload: 0, compile: 0 }; }
     /* data on the card */
     buf(size, data, extra) {
       const b = this.d.createBuffer({ size: Math.max(16, Math.ceil(size / 4) * 4), usage: 128 | 8 | (extra || 0) }); this.all.push(b); this.bytes += b.size; if (data) this.put(b, data); return b; // storage + copy target
@@ -395,16 +444,29 @@ var<workgroup> t: array<vec2f, ${W}>;
     async guard(fn) { // runs fn; throws when the card ran out of memory or refused something
       const d = this.d; d.pushErrorScope('validation'); d.pushErrorScope('out-of-memory'); let bad = null; try { fn(); } catch (e) { bad = e; } const a = await d.popErrorScope(), b = await d.popErrorScope(); if (dev !== this.dev) throw new Lost('the graphics card was lost'); if (a) throw Error('the graphics card is out of memory'); if (bad) throw bad; if (b) throw Error(b.message);
     }
+    /* Sets up on the processor and sends every level off as soon as it stands: the card's own process stores one while the next is made. */
     async build(A) {
-      const H = G.hierarchy(A, Object.assign({}, this.o, { shape: this.shape, limit: this.limit })); this.free(); this.H = H; this.A = A; this.scale = H.scale; await this.guard(() => this.upload(H)); this.stale = false; this.base = 0; this.builds++; this.setup = H.time;
-      for (const L of H.levels) { L.size = L.A.blocks; L.A = L.D = L.I = L.inv = L.T = null; } return this; // the card has it now
+      const t0 = clock() - this.lead; this.lead = 0; this.free(); this.lv = []; let sent = 0, H = null; const ready = (L, l, U) => { const t = clock(); if (L.nb * this.shape.bs > 1.5 * (this.o.dense || OPT.dense)) this.place(L, l); if (U) this.pass(U, l - 1); this.d.queue.submit([]); sent += clock() - t; };
+      try { await this.guard(() => { H = G.hierarchy(A, Object.assign({}, this.o, { shape: this.shape, limit: this.limit, ready })); const t = clock(); H.levels.forEach((L, l) => { if (!this.lv[l]) this.place(L, l); if (L.T && !this.lv[l].P) this.pass(L, l); }); this.vectors(H); this.d.queue.submit([]); sent += clock() - t; }); } catch (e) { this.free(); throw e; }
+      this.H = H; this.A = A; this.scale = H.scale; this.stale = false; this.base = 0; this.builds++; const t1 = clock(); await this.warm; const t2 = clock(); await this.guard(() => this.link(H)); await this.d.queue.onSubmittedWorkDone();
+      this.times = { setup: t1 - t0 - sent, upload: sent + clock() - t2, compile: t2 - t1 }; this.setup = this.times.setup;
+      for (const L of H.levels) { L.size = L.A.blocks; L.A = L.D = L.I = L.S = L.inv = L.T = L.pairs = null; } return this; // the card has it now
     }
-    sell(S) { return S.chunks.map((c) => { const q = { rows: c.r1 - c.r0, u: this.uni([c.r0, c.r1 - c.r0]), sp: this.buf(c.sp.byteLength, c.sp), cols: this.buf(c.cols.byteLength, c.cols), vals: this.buf(c.vals.length * 4, c.vals instanceof Float32Array ? c.vals : Float32Array.from(c.vals)) }; c.vals = null; return q; }); }
+    floats(a) { if (a instanceof Float32Array) return a; const N = native(); if (!N) return new Float32Array(a); const f = new Float32Array(a.length); N.mgNarrow(a, f); return f; }
+    sell(S) { return S.chunks.map((c) => ({ rows: c.r1 - c.r0, u: this.uni([c.r0, c.r1 - c.r0]), sp: this.buf(c.sp.byteLength, c.sp), cols: this.buf(c.cols.byteLength, c.cols), vals: this.buf(c.vals.length * 4, this.floats(c.vals)) })); }
     muls(M, S, mode, x, y, b) { return M.map((c) => this.job(pipe('mul', this.shape.bs, mode, !!S), [c.u, c.sp, c.cols, c.vals, x, y, S || null, mode === 'res' ? b : null], Math.ceil(c.rows / W))); }
-    upload(H) {
-      const bs = this.shape.bs, n = H.levels[0].nb * bs, vec = (m, ex) => this.buf(4 * m, null, ex), np = Math.ceil(n / 2048), un = this.uni([n]), up = this.uni([np]); this.n = n;
+    /* one level's matrix with its row sums and block inverses, or the dense inverse */
+    place(L, l) { const bs = this.shape.bs, m = L.nb * bs; this.lv[l] = L.inv ? { m, inv: this.buf(4 * L.inv.length, L.inv), S: null, A: null, I: null, P: null, R: null } : { m, inv: null, P: null, R: null, S: this.buf(4 * bs * m, L.S || rowSums(L)), A: this.sell(L.A), I: this.buf(4 * L.I.length, L.I) }; }
+    pass(L, l) { this.lv[l].P = this.sell(L.T.P); this.lv[l].R = this.sell(L.T.R); } // its transfers
+    /* the vectors */
+    vectors(H) {
+      const n = H.levels[0].nb * this.shape.bs, vec = (m, ex) => this.buf(4 * m, null, ex), np = Math.ceil(n / 2048); this.n = n;
       const v = (this.v = { x: vec(n, 4), r: vec(n), z: vec(n), p: vec(n), q: vec(n), s: this.buf(4 * (4 + 2 * HIST), null, 4), part: this.buf(8 * np) }); this.read = this.d.createBuffer({ size: 4 * n, usage: 1 | 8 }); this.hist = this.d.createBuffer({ size: v.s.size, usage: 1 | 8 }); this.all.push(this.read, this.hist);
-      const lv = (this.lv = H.levels.map((L, l) => { const m = L.nb * bs, S = L.inv ? null : this.buf(4 * bs * m, rowSums(L)); return { m, S, A: L.inv ? null : this.sell(L.A), I: L.inv ? null : this.buf(4 * L.I.length, L.I), inv: L.inv ? this.buf(4 * L.inv.length, L.inv) : null, b: l ? vec(m) : v.r, x: l ? vec(m) : v.z, d: L.inv ? null : vec(m), t: L.inv ? null : vec(m), P: L.T ? this.sell(L.T.P) : null, R: L.T ? this.sell(L.T.R) : null }; }));
+      H.levels.forEach((L, l) => { const q = this.lv[l], m = q.m; Object.assign(q, { b: l ? vec(m) : v.r, x: l ? vec(m) : v.z, d: L.inv ? null : vec(m), t: L.inv ? null : vec(m) }); });
+    }
+    /* what to run in which order */
+    link(H) {
+      const bs = this.shape.bs, { n, v, lv } = this, np = Math.ceil(n / 2048), un = this.uni([n]), up = this.uni([np]);
       const cyc = [], down = (l) => {
         const L = H.levels[l], q = lv[l]; if (L.inv) { cyc.push(this.job(pipe('dense'), [this.uni([q.m]), q.inv, q.b, q.x], Math.ceil(q.m / W))); return; }
         const w = cheby(L, H.opt), ps = pipe('smooth', bs), sm = (k, first) => { const u = this.uni([L.nb, 2 * L.n2, L.dc, first ? 1 : 0, w[k][0], w[k][1]]); if (!l) this.cheb.push([u, k]); return this.job(ps, [u, q.I, first ? q.b : q.t, q.d, q.x], Math.ceil(L.nb / W)); };
@@ -418,8 +480,9 @@ var<workgroup> t: array<vec2f, ${W}>;
     }
     /* new values on the same pattern. The coarser levels are kept while they still do their job: only the finest matrix and its smoother are replaced. */
     async update(A) {
-      if (this.dev !== dev) throw new Lost('the graphics card was lost'); if (this.stale || !this.lv) return this.build(A); const L = { nb: this.shape.nb, nu: this.shape.nu, n2: this.shape.n2, bs: this.shape.bs, held: this.shape.held }; fine(A, this.shape, L, this.limit); blockJacobi(L); L.top = 1.08 * topEig(L, 6); const q = this.lv[0], w = cheby(L, this.H.opt); this.A = A; this.scale = L.scale;
-      await this.guard(() => { L.A.chunks.forEach((c, i) => this.put(q.A[i].vals, c.vals)); this.put(q.S, rowSums(L)); this.put(q.I, L.I); for (const [u, k] of this.cheb) this.d.queue.writeBuffer(u, 16, Float32Array.from(w[k])); }); return this;
+      if (this.dev !== dev) throw new Lost('the graphics card was lost'); if (this.stale || !this.lv) return this.build(A);
+      const t0 = clock(), sh = this.shape, by = steps(sh), L = this.spare || { nb: sh.nb, nu: sh.nu, n2: sh.n2, bs: sh.bs, nk: sh.nk, held: sh.held }; this.spare = L; by.fine(A, sh, L, this.limit); by.jacobi(L); L.top = 1.08 * by.top(L, 6); const q = this.lv[0], w = cheby(L, this.H.opt), t1 = clock(); this.A = A; this.scale = L.scale; // the arrays are kept for the next time
+      await this.guard(() => { L.A.chunks.forEach((c, i) => this.put(q.A[i].vals, c.vals)); this.put(q.S, L.S || rowSums(L)); this.put(q.I, L.I); for (const [u, k] of this.cheb) this.d.queue.writeBuffer(u, 16, Float32Array.from(w[k])); }); await this.d.queue.onSubmittedWorkDone(); this.times = { setup: t1 - t0, upload: clock() - t1, compile: 0 }; return this;
     }
     send(enc, jobs, times) { const c = enc.beginComputePass(); for (let t = 0; t < times; t++) for (const j of jobs) { c.setPipeline(j.p); c.setBindGroup(0, j.g); c.dispatchWorkgroups(j.n); } c.end(); }
     async fetch(from, to) { const e = this.d.createCommandEncoder(); e.copyBufferToBuffer(from, 0, to, 0, to.size); this.d.queue.submit([e.finish()]); return this.map(to); }
@@ -429,35 +492,41 @@ var<workgroup> t: array<vec2f, ${W}>;
     floor(x, b, w) { const { ptr, idx } = this.A.P, a = this.A.a, n = x.length; w.fill(0); for (let j = 0; j < n; j++) for (let p = ptr[j]; p < ptr[j + 1]; p++) { const i = idx[p], v = Math.abs(a[p]); w[i] += v * Math.abs(x[j]); if (i !== j) w[j] += v * Math.abs(x[i]); } let s = 0, t = 0; for (let i = 0; i < n; i++) { s += w[i] * w[i]; t += b[i] * b[i]; } return 5e-16 * Math.sqrt(s / t); }
     /* A x = b to o.tol in 64 bits */
     async solve(b, o) {
-      o = o || {}; const t0 = clock(), { pos } = this.shape, A = this.A, n = b.length, tol = o.tol || 1e-8, most = o.maxIter || 2000, x = o.x0 ? Float64Array.from(o.x0) : new Float64Array(n), nrm = (v) => { let s = 0; for (let i = 0; i < n; i++) s += v[i] * v[i]; return Math.sqrt(s); }, bn = nrm(b), out = { x, iters: 0, res: 0, ok: true, why: '', updates: 0, rounds: [], bytes: this.bytes, levels: this.H.levels.length };
+      o = o || {}; const t0 = clock(), { pos } = this.shape, A = this.A, n = b.length, tol = o.tol || 1e-8, most = o.maxIter || 2000, x = o.x0 ? Float64Array.from(o.x0) : new Float64Array(n), N = native(); if (!(b instanceof Float64Array)) b = Float64Array.from(b);
+      const dot = N ? N.dot : (a, b) => { let s = 0; for (let i = 0; i < n; i++) s += a[i] * b[i]; return s; }, bn = Math.sqrt(dot(b, b)), out = { x, iters: 0, res: 0, ok: true, why: '', updates: 0, rounds: [], bytes: this.bytes, levels: this.H.levels.length };
       if (this.dev !== dev) throw new Lost('the graphics card was lost'); if (!bn) { x.fill(0); return out; }
-      const r = new Float64Array(n), q = new Float64Array(n), p = new Float64Array(n), z = new Float64Array(n), f = new Float32Array(this.n), residual = () => { TR.la.mul(A, x, q); for (let i = 0; i < n; i++) r[i] = b[i] - q[i]; return nrm(r) / bn; };
+      const r = new Float64Array(n), q = new Float64Array(n), p = new Float64Array(n), z = new Float64Array(n), f = new Float32Array(this.n);
+      /* the processor's share of a round, on all cores when the engine is there. less: r = b - q; load: the residual to the card; take: its correction back; aim: p = z + be p; move: along p. */
+      const { less, load1, take, aim, move } = N ? { less: () => N.mgLess(b, q, r), load1: (g) => N.mgLoad(r, pos, g, f), take: (d, s) => N.mgTake(d, pos, s, z, q), aim: (be) => N.mgAim(z, be, p, r), move: (a) => N.mgMove(a, p, q, x, r) } : {
+        less() { let s = 0; for (let i = 0; i < n; i++) { const v = (r[i] = b[i] - q[i]); s += v * v; } return s; }, load1(g) { for (let i = 0; i < n; i++) f[pos[i]] = r[i] / g; },
+        take(d, s) { let t = 0; for (let i = 0; i < n; i++) { z[i] = s * d[pos[i]]; t += z[i] * q[i]; } return t; }, aim(be) { let a = 0; for (let i = 0; i < n; i++) { p[i] = z[i] + be * p[i]; a += p[i] * r[i]; } return a; }, move(a) { let s = 0; for (let i = 0; i < n; i++) { x[i] += a * p[i]; const v = (r[i] -= a * q[i]); s += v * v; } return s; }
+      }, residual = () => { TR.la.mul(A, x, q); return Math.sqrt(less()) / bn; };
       let res = o.x0 ? residual() : (r.set(b), 1); if (o.x0 && res > 1) { x.fill(0); r.set(b); res = 1; } // a guess worse than none
-      const from = res, g = res * bn, zero = new Float32Array(this.n), { v } = this, load = () => { for (let i = 0; i < n; i++) f[pos[i]] = r[i] / g; this.put(v.r, f); this.put(v.x, zero); };
-      let fresh = true, drop = 1e-3, sec = 0, rate = 0.3, slips = 0, deads = 0, its = 0, best = res, last = 0; out.res = res; load();
+      const from = res, g = res * bn, { v } = this, load = () => { load1(g); this.put(v.r, f); const e = this.d.createCommandEncoder(); e.clearBuffer(v.x); this.d.queue.submit([e.finish()]); };
+      let fresh = true, drop = 1e-3, sec = 0, rate = this.base ? Math.min(2, 2.3 / this.base) : 1.2, /* how much of the logarithm of the residual one iteration takes off: too high only costs a look, too low costs iterations */ slips = 0, deads = 0, its = 0, best = res, last = 0; out.res = res; load();
       while (res > tol) {
         const goal = Math.max(0.6 * tol, drop * res); let now = res, dead = false, seen = [];
         while (now > goal && its < most) {
-          const want = Math.ceil(Math.log(now / goal) / rate), cap = sec ? Math.max(1, Math.floor(0.15 / sec)) : 2, k = Math.max(1, Math.min(want, cap, HIST, most - its)), t = clock(); // short bursts: a driver kills work that runs for seconds
+          const want = Math.ceil(Math.log(now / goal) / rate), per = sec || (dev.pace || 0) * this.bytes, cap = per ? Math.max(1, Math.floor(0.15 / per)) : 2, k = Math.max(1, Math.min(want, cap, HIST, most - its, this.base ? HIST : Math.max(6, its))), t = clock(); // short bursts: a driver kills work that runs for seconds. How fast this card is comes from the last burst, of an earlier model if need be. The first few iterations are slow ones, so until a solve has been through once no burst is longer than all before it
           this.d.queue.writeBuffer(v.s, 12, new Float32Array(1)); const e = this.d.createCommandEncoder(); if (fresh) this.send(e, this.begin, 1); fresh = false; this.send(e, this.iter, k); e.copyBufferToBuffer(v.s, 0, this.hist, 0, this.hist.size); this.d.queue.submit([e.finish()]);
-          const h = await this.map(this.hist); if (this.dev !== dev) throw new Lost('the graphics card was lost'); sec = (clock() - t) / k; const n0 = now;
+          const h = await this.map(this.hist); if (this.dev !== dev) throw new Lost('the graphics card was lost'); sec = (clock() - t) / k; dev.pace = sec / this.bytes; const n0 = now;
           for (let i = 0; i < k; i++) { const rr = h[4 + 2 * i], pq = h[5 + 2 * i]; if (!(pq > 0) || !(rr >= 0) || rr > 1e30) { dead = true; break; } its++; now = (Math.sqrt(rr) * g) / bn; seen.push(now); if (o.onIter && o.onIter(its, now) === false) { out.why = 'stopped'; break; } }
           rate = Math.max(0.02, Math.min(2, Math.log(n0 / now) / k || 0.02)); if (dead || out.why) break; if (o.tick) await o.tick(); if (o.signal && o.signal.aborted) { out.why = 'stopped'; break; }
           if (seen.length > 40 && now > 0.9 * Math.min(...seen.slice(0, -20))) break; // 32 bits can't take it further from here
         }
         /* The processor takes the card's correction as one direction of its own flexible conjugate gradients in 64 bits. On a well-shaped part the step is 1 and this is
            plain iterative refinement. On a slender one the rounded matrix bends a little differently from the real one, and the step length and weight make up for it. */
-        const d = await this.fetch(v.x, this.read); let zq = 0, a = 0, pq = 0; for (let i = 0; i < n; i++) { z[i] = g * this.scale * d[pos[i]]; zq += z[i] * q[i]; } const be = last ? -zq / last : 0; for (let i = 0; i < n; i++) { p[i] = z[i] + be * p[i]; a += p[i] * r[i]; } TR.la.mul(A, p, q); for (let i = 0; i < n; i++) pq += p[i] * q[i];
-        if (!(pq > 0) || !isFinite(a)) { out.why = 'not positive definite'; break; } last = pq; a /= pq; for (let i = 0; i < n; i++) { x[i] += a * p[i]; r[i] -= a * q[i]; } out.updates++; res = nrm(r) / bn; if (res <= tol) { res = residual(); last = 0; if (res > tol) { const f = this.floor(x, b, q); if (res <= f) out.floor = f; } }
+        const d = await this.fetch(v.x, this.read); const zq = take(d, g * this.scale); let a = aim(last ? -zq / last : 0); TR.la.mul(A, p, q); const pq = dot(p, q);
+        if (!(pq > 0) || !isFinite(a)) { out.why = 'not positive definite'; break; } last = pq; a /= pq; res = Math.sqrt(move(a)) / bn; out.updates++; if (res <= tol) { res = residual(); last = 0; if (res > tol) { const f = this.floor(x, b, q); if (res <= f) out.floor = f; } }
         out.rounds.push([its, now, res]); // iterations so far, what the card thought was left, what is
         if (res < 0.7 * best) slips = 0; else slips++; best = Math.min(best, res); if (res <= tol || out.floor || out.why || its >= most) break; if (slips > 7) { out.why = 'stalled'; break; }
         if (dead) { fresh = true; if (++deads > 2) { out.why = 'not positive definite'; break; } } drop = Math.max(1e-5, Math.min(0.03, res > 3 * now ? drop * 10 : drop * 0.3)); load();
       }
       if (res > tol && !out.floor) { const f = this.floor(x, b, q); if (res <= f) { out.floor = f; out.why = ''; } } // as good as 64-bit numbers allow
-      out.res = res; out.ok = res <= tol || !!out.floor; out.iters = its; if (!out.ok && !out.why) out.why = 'too many iterations'; out.time = clock() - t0;
+      out.res = res; out.ok = res <= tol || !!out.floor; out.iters = its; if (!out.ok && !out.why) out.why = 'too many iterations'; out.iterate = out.time = clock() - t0; Object.assign(out, this.times); // where the time went: setup, upload, compile, iterate
       const pace = its / Math.max(1, Math.log10(from / Math.max(res, 1e-16))); if (out.ok) { if (!this.base) this.base = pace; else if (pace > 1.6 * this.base + 0.5) this.stale = true; } else if (this.base) this.stale = true; return out; // iterations per digit: when they creep up, the next update sets up afresh
     }
-    free() { for (const b of this.all) b.destroy(); this.all = []; this.bytes = 0; this.lv = null; }
+    free() { for (const b of this.all) b.destroy(); this.all = []; this.bytes = 0; this.lv = this.spare = null; }
   }
   /* sum of every row of blocks, diagonal included */
   function rowSums(L) { const { A, D, nb, bs } = L, bb = bs * bs, S = Float64Array.from(D); for (const c of A.chunks) for (let r = c.r0; r < c.r1; r++) { const l = r & 31, d = bb * r; for (let k = 0, p = c.sp[(r >> 5) - c.s0]; k < A.len[r]; k++, p += LANES) for (let m = 0; m < bb; m++) S[d + m] += c.vals[p * bb + l + LANES * m]; } return Float32Array.from(S); }
@@ -470,11 +539,14 @@ var<workgroup> t: array<vec2f, ${W}>;
   };
   /* memory on the card, from the size of the pattern (fitted to measured set-ups, good to about 15%) */
   G.estimate = (P, o) => (o && o.scalar ? 1.1 * (2 * P.nnz - P.n) * 8 + 180 * P.n : 1.55 * ((2 * P.nnz - P.n) / 9) * 41 + 640 * P.n);
-  /* should this matrix go to the card? o.want is the solver setting. 'auto' says yes only where the card should win: from G.minEq equations up (three times that when the
-     desktop engine has all cores to work with), on real hardware, and not for models made mostly of shells or beams, which a direct solver handles better. */
+  /* should this matrix go to the card? o.want is the solver setting. 'gpu' is always obeyed. 'auto' goes by what earlier solves took on this computer (js/pace.js), on real hardware
+     only, never below G.minEq equations, and not for models made mostly of shells or beams, which a direct solver handles better. The answer and the reason stay in o.choice,
+     and the same o gets the same answer, so a run of many solves doesn't change engines half way. */
   G.wants = async function (P, o) {
-    const w = (o && o.want) || 'auto'; if (G.off || (w !== 'gpu' && w !== 'auto') || P.n < 300) return false; if (w === 'auto' && (P.n < G.minEq * (TR.la.backend === 'native' ? 3 : 1) || (o && o.turning > 0.3))) return false;
-    const i = await G.ready(); return i.ok && !(w === 'auto' && i.software);
+    o = o || {}; const w = o.want || 'auto', T = TR.pace; if (G.off || (w !== 'gpu' && w !== 'auto') || P.n < 300) return false; if (w === 'gpu') return (await G.ready()).ok;
+    if (!T) return P.n >= G.minEq * (TR.la.backend === 'native' ? 3 : 1) && !(o.turning > 0.3) && (await G.ready()).ok && !info.software;
+    if (!o.choice) { const ask = P.n >= G.minEq && !(o.turning > 0.3) && (TR.la.backend !== 'native' || P.n >= 3 * G.minEq || T.now.runs.some((r) => r.e === 'card')); o.choice = T.choose({ n: P.n, nz: P.nnz, turning: o.turning, heat: o.heat, least: G.minEq, card: ask ? await G.ready() : null }); } // opening the card takes a moment too
+    return o.choice.card && (await G.ready()).ok;
   };
   /* The card as a stand-in for a factorisation, with the processor behind it. Every solver keeps one:
        if (await C.take(A, map)) x = await C.solve(b, o)          both answer false or null when the processor has to do it; C.why then says why in plain words */
@@ -484,19 +556,21 @@ var<workgroup> t: array<vec2f, ${W}>;
     get used() { return this.iters > 0 && !this.gone; } // for the report
     async take(A, map) {
       this.on = false; if (this.gone) return false;
-      if (!(await G.wants(A.P, { want: this.want, turning: map && map.turning }))) { if (this.want === 'gpu' && A.P.n >= 300) { this.gone = true; const i = G.info(); this.say(`The graphics card can’t be used here (${(i && i.why) || 'turned off'}), so the processor did the work.`); } return false; }
-      try { if (this.S && this.P === A.P) await this.S.update(A); else { this.free(); if (holder) holder.free(); holder = this; this.S = await G.setup(A, map); this.P = A.P; } return (this.on = true); } catch (e) { return this.drop(e); }
+      if (!this.q || this.q.P !== A.P) this.q = { P: A.P, want: this.want, turning: map && map.turning, heat: !!(map && map.scalar) };
+      if (!(await G.wants(A.P, this.q))) { if (this.want === 'gpu' && A.P.n >= 300) { this.gone = true; const i = G.info(); this.say(`The graphics card can’t be used here (${(i && i.why) || 'turned off'}), so the processor did the work.`); } return false; }
+      try { if (this.S && this.P === A.P) await this.S.update(A); else { this.free(); if (holder) holder.free(); holder = this; const t = clock(); this.S = await G.setup(A, map); this.P = A.P; this.prep = clock() - t; } this.A = A; return (this.on = true); } catch (e) { return this.drop(e); }
     }
     async solve(b, o) {
       if (!this.on) return null; let R; try { R = await this.S.solve(b, o); if (!R.ok && this.S.stale && !/positive|stopped/.test(R.why)) { await this.S.build(this.S.A); const Q = await this.S.solve(b, Object.assign({}, o, { x0: R.res < 1 ? R.x : undefined })); Q.iters += R.iters; R = Q; } } catch (e) { if (e.cancelled) { this.free(); throw e; } this.drop(e); return null; }
+      if (TR.pace) TR.pace.card(this.A, R, { prep: this.prep, tol: o && o.tol, x0: o && o.x0, heat: this.q && this.q.heat }); this.prep = null; // for the next choice
       this.iters += R.iters; if (R.ok || R.res < 1e-6) { this.odd = 0; return R.x; } this.on = false;
       if (/positive/.test(R.why)) { if (++this.odd > 2) this.gone = true; return null; } // an unstable tangent, which is no fault of the card: the direct solver takes this one
       this.gone = true; this.say(`The graphics card stopped at a relative error of ${R.res.toExponential(1)}, so the processor took over.`); return null;
     }
     drop(e) { this.on = false; this.gone = true; this.free(); this.say(e instanceof Lost || !dev ? 'The graphics card stopped responding, so the processor took over.' : `The graphics card couldn’t take this model (${e.message}), so the processor did the work.`); return false; }
-    free() { if (this.S) this.S.free(); this.S = null; this.P = null; this.on = false; if (holder === this) holder = null; }
+    free() { if (this.S) this.S.free(); this.S = null; this.P = null; this.A = null; this.on = false; if (holder === this) holder = null; }
   };
 
   G.setup = async function (A, o) { const i = await G.ready(); if (!i.ok) throw Error(i.why); const S = new Session(A, o || {}); try { return await S.build(A); } catch (e) { S.free(); throw e; } };
-  G.pcg = async function (A, b, o) { const t = clock(), S = await G.setup(A, o); try { const r = await S.solve(b, o); r.time = clock() - t; r.setup = S.setup; return r; } finally { S.free(); } };
+  G.pcg = async function (A, b, o) { const t = clock(), S = await G.setup(A, o); try { const r = await S.solve(b, o); r.time = clock() - t; return r; } finally { S.free(); } };
 })();

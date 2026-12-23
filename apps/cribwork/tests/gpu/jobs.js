@@ -22,6 +22,17 @@
       }
       let e = 0, m = 0; for (let i = 0; i < said[0].length; i++) { e = Math.max(e, Math.abs(said[0][i] - said[1][i])); m = Math.max(m, Math.abs(said[0][i])); } out.off = e / m; return out;
     },
+    /* Automatic with made-up measurements: a quick card is used and its solve written down, a slow one is left alone. The software stand-in plays the real card here */
+    async auto() {
+      await TR.la.ready(); const i = await TR.gpu.ready(), P = TR.pace, S = self.TRSamples, Sc = TR.schema, face = (f) => ({ kind: 'face', items: [['p1', f]] }), L = (kind, o) => Sc.newLoad(kind, Object.assign({ id: kind }, o)), box = S.box('p1', 'tet10', [10, 4, 4], [0.1, 0.04, 0.04]), out = {}, keep = [i.software, TR.gpu.minEq, P.least]; i.software = false; TR.gpu.minEq = P.least = 300;
+      try {
+        for (const [name, step] of [['quick', 1e-4], ['slow', 1]]) {
+          const doc = S.doc(['p1']), a = Sc.newAnalysis('static', { id: 'a', loads: [L('fixed', { scope: face(0) }), L('force', { scope: face(1), mag: 1000 })] }), run = (e, step) => ({ e, n: 5000, nz: 2e5, its: 20, prep: 0.01, step, at: Date.now(), test: 1 }); doc.analyses.push(a);
+          P.use({ v: 1, ...P.hardware(), runs: [run('one', 0.01), run('card', step)] }); P.take(); const r = await TR.solve(doc, null, box, 'a', { results: {}, assets: {}, progress() {}, async tick() {} }); out[name] = { engine: r.stats.engine, why: r.stats.why, method: r.stats.method, iters: r.stats.iters, got: P.take() };
+        }
+        const rows = await TR.speedTest(null, { tests: ['iterative'], mid: [16, 6, 6], large: [24, 6, 6], software: false }); out.speed = rows.map((r) => [r.engine, r.eqs, r.ok, r.seconds, r.prep, r.iters]); out.learnt = P.take();
+      } finally { [i.software, TR.gpu.minEq, P.least] = keep; } return out;
+    },
     /* the card disappears between two solves */
     async loss() {
       await TR.la.ready(); const c = TR.gpuCases.list['hex8 block'](0.6), said = [], C = new TR.gpu.Card('gpu', (t) => said.push(t)), a = await C.take(c.A, c.o), x = a && (await C.solve(c.b, {})); TR.gpu.close(); const b = await C.take(c.A, c.o), y = b && (await C.solve(c.b, {})), D = new TR.gpu.Card('gpu', (t) => said.push(t)), again = await D.take(c.A, c.o); D.free(); return { before: !!x, after: !!y, said, again };

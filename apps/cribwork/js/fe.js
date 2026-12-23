@@ -998,8 +998,26 @@
     return out;
   }
 
+  /* ==================================================================== whole blocks at once
+     The desktop engine makes and adds the matrices of linear solids and shells on all cores (desktop/native/src/elem.cpp). Everything else, and every browser, goes
+     through the loops over elements below. */
+  const STIFF = 0, MASS = 1, LUMPED = 2, crew = () => (TR.la.backend === 'native' && TR.native && TR.native.elemAdd ? TR.native : null);
+  /* the tables for a block, or null when it has to go one element at a time */
+  const packed = (b, T, what) => { if (b.ne < 32 || !crew() || !TR.el.pack) return null; const o = b.o, t = o.T; o.T = b.Tref; const E = TR.el.pack(b.type, b.mat, o, !!T, what || 'K'); o.T = t; return E; };
+  const packedNL = (b, T, large) => { if (b.ne < 32 || !crew() || !TR.native.elemNl || b.nd !== 3) return null; const o = b.o, t = [o.T, o.Tref, o.large]; o.T = o.Tref = b.Tref; o.large = large; const E = TR.el.packNL(b.type, b.mat, o, !!T); o.T = t[0]; o.Tref = t[1]; o.large = t[2]; return E; };
+  /* an element is folded: the ordinary code says so in its own words */
+  const folded = (sys, b, e) => { TR.el.K(b.type, gather(sys.X, b, e, new Float64Array(3 * b.npe)), b.mat, sys.elemO(b, e, null), new Float64Array(b.m * b.m)); TR.fail('Part of the mesh is folded: an element is turned inside out.'); };
+  FE.packed = packed; FE.packedNL = packedNL; FE.folded = folded; FE.crew = crew;
+
   /* ==================================================================== methods */
   const proto = {
+    /* adds f * the matrices of block b (set k) to A. false = not possible here. one(e) makes the matrix of element e, for the few with constrained nodes */
+    addBlock(A, k, b, kind, T, scale, f, one) {
+      const E = packed(b, T, kind === STIFF ? 'K' : 'M'), asm = this.asm; if (!E) return false;
+      const w = scale ? Float64Array.from(scale.subarray ? scale.subarray(b.e0, b.e0 + b.ne) : scale.slice(b.e0, b.e0 + b.ne)) : null, bad = TR.native.elemAdd(E, kind, this.X, b.conn, A.P.blocks[k].eq, A.P.ptr, A.P.idx, A.a, w, f); if (bad >= 0) folded(this, b, bad);
+      const sup = asm.sup && asm.sup[k]; if (sup) for (let e = 0; e < b.ne; e++) if (sup[e]) asm.add(A, k, e, one(e), w ? f * w[e] : f);
+      return true;
+    },
     eq(node, dof) { return dof < this.nd[node] ? this.eqOf[this.off[node] + dof] : -1; },
     /* element sets in assembly order: blocks, extras grouped by size, linear contact */
     baseSets() {
@@ -1020,7 +1038,7 @@
     Kmat(opts) {
       opts = opts || {}; const asm = this.assembler(), A = asm.matrix(), T = this.matTemp(opts.t), X = this.X; this._tK = opts.t;
       asm.sets.forEach((s, k) => {
-        if (s.block) { const b = s.block; if (b.rigid || (opts.skip && opts.skip(b))) return; const xe = new Float64Array(3 * b.npe), Ke = new Float64Array(b.m * b.m); for (let e = 0; e < b.ne; e++) { gather(X, b, e, xe); TR.el.K(b.type, xe, b.mat, this.elemO(b, e, T), Ke); asm.add(A, k, e, Ke, opts.scale ? opts.scale[b.e0 + e] : 1); } }
+        if (s.block) { const b = s.block; if (b.rigid || (opts.skip && opts.skip(b))) return; const xe = new Float64Array(3 * b.npe), Ke = new Float64Array(b.m * b.m), one = (e) => { gather(X, b, e, xe); TR.el.K(b.type, xe, b.mat, this.elemO(b, e, T), Ke); return Ke; }; if (this.addBlock(A, k, b, STIFF, T, opts.scale, 1, one)) return; for (let e = 0; e < b.ne; e++) asm.add(A, k, e, one(e), opts.scale ? opts.scale[b.e0 + e] : 1); }
         else if (s.extras) s.extras.forEach((x, e) => { if (x.K && !(opts.nl && x.nl)) asm.add(A, k, e, x.K, 1); });
         else if (s.contact && !opts.noContact) { const Ke = new Float64Array(s.m * s.m); for (let e = 0; e < s.ne; e++) asm.add(A, k, e, s.C.linKe(s.contact, e, Ke), 1); }
       });
@@ -1034,7 +1052,7 @@
     Mmat(opts) {
       opts = opts || {}; const asm = this.assembler(), A = asm.matrix(), X = this.X;
       asm.sets.forEach((s, k) => {
-        if (s.block) { const b = s.block, xe = new Float64Array(3 * b.npe), Me = new Float64Array(b.m * b.m); for (let e = 0; e < b.ne; e++) { gather(X, b, e, xe); TR.el.M(b.type, xe, b.mat, this.elemO(b, e, null), Me, !!opts.lumped); asm.add(A, k, e, Me, opts.scale ? opts.scale[b.e0 + e] : 1); } }
+        if (s.block) { const b = s.block, xe = new Float64Array(3 * b.npe), Me = new Float64Array(b.m * b.m), one = (e) => { gather(X, b, e, xe); TR.el.M(b.type, xe, b.mat, this.elemO(b, e, null), Me, !!opts.lumped); return Me; }; if (this.addBlock(A, k, b, opts.lumped ? LUMPED : MASS, null, opts.scale, 1, one)) return; for (let e = 0; e < b.ne; e++) asm.add(A, k, e, one(e), opts.scale ? opts.scale[b.e0 + e] : 1); }
         else if (s.extras) s.extras.forEach((x, e) => { if (x.M) asm.add(A, k, e, x.M, 1); });
       });
       return asm.flush(A);
@@ -1044,7 +1062,7 @@
       const w = opts && opts.omega, dash = this.extras.some((x) => x.C), md = w > 0 && this.blocks.some((b) => b.mat.zetaM > 0); if (!dash && !md) return null;
       const asm = this.assembler(), A = asm.matrix(), X = this.X, T = this.matTemp();
       asm.sets.forEach((s, k) => {
-        if (s.block && md && s.block.mat.zetaM > 0 && !s.block.rigid) { const b = s.block, xe = new Float64Array(3 * b.npe), Ke = new Float64Array(b.m * b.m); for (let e = 0; e < b.ne; e++) { gather(X, b, e, xe); TR.el.K(b.type, xe, b.mat, this.elemO(b, e, T), Ke); asm.add(A, k, e, Ke, (2 * b.mat.zetaM) / w); } }
+        if (s.block && md && s.block.mat.zetaM > 0 && !s.block.rigid) { const b = s.block, xe = new Float64Array(3 * b.npe), Ke = new Float64Array(b.m * b.m), one = (e) => { gather(X, b, e, xe); TR.el.K(b.type, xe, b.mat, this.elemO(b, e, T), Ke); return Ke; }; if (this.addBlock(A, k, b, STIFF, T, null, (2 * b.mat.zetaM) / w, one)) return; for (let e = 0; e < b.ne; e++) asm.add(A, k, e, one(e), (2 * b.mat.zetaM) / w); }
         else if (s.extras) s.extras.forEach((x, e) => { if (x.C) asm.add(A, k, e, x.C, 1); });
       });
       return asm.flush(A);
@@ -1062,7 +1080,7 @@
     mul(kind, v, opts) {
       const out = new Float64Array(this.nf), X = this.X, T = kind === 'K' ? this.matTemp(this._tK) : null; opts = opts || {};
       for (const b of this.blocks) {
-        if ((kind === 'K' && b.rigid) || kind === 'C' || (opts.skip && opts.skip(b))) continue; const m = b.m, xe = new Float64Array(3 * b.npe), Ke = new Float64Array(m * m), ve = new Float64Array(m);
+        if ((kind === 'K' && b.rigid) || kind === 'C' || (opts.skip && opts.skip(b))) continue; const E = packed(b, T, kind); if (E) { const bad = TR.native.elemMul(E, kind === 'K' ? STIFF : MASS, X, b.conn, b.dofs, v, out); if (bad >= 0) folded(this, b, bad); continue; } const m = b.m, xe = new Float64Array(3 * b.npe), Ke = new Float64Array(m * m), ve = new Float64Array(m);
         for (let e = 0; e < b.ne; e++) { let any = false; for (let i = 0; i < m; i++) if ((ve[i] = v[b.dofs[e * m + i]])) any = true; if (!any) continue; gather(X, b, e, xe); if (kind === 'K') TR.el.K(b.type, xe, b.mat, this.elemO(b, e, T), Ke); else TR.el.M(b.type, xe, b.mat, this.elemO(b, e, null), Ke, false); for (let i = 0; i < m; i++) { let s = 0; for (let j = 0; j < m; j++) s += Ke[i * m + j] * ve[j]; out[b.dofs[e * m + i]] += s; } }
       }
       const dense = (K, d, m) => { for (let i = 0; i < m; i++) if (d[i] >= 0) { let s = 0; for (let j = 0; j < m; j++) if (d[j] >= 0) s += K[i * m + j] * v[d[j]]; out[d[i]] += s; } };

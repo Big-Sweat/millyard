@@ -242,7 +242,10 @@
     try {
       const r = await app.run(id), bad = r.ok === false;
       const n = A.primary(); if (!n || n.analysis !== undefined || n.group === 'group') { const first = a.results.find((x) => !x.off && !S.result[x.kind].chart) || a.results.find((x) => !x.off); if (!n || n.group !== 'result' || n.analysis.id !== id) A.select(first ? first.id : 'sol:' + id); }
-      if (bad) app.say('The solution stopped before the end. ' + (app.failure(id) || {}).text, 'bad'); else if (!silent) app.say(a.name + ' solved in ' + app.num(r.wall || r.stats.time, 3) + ' s.', 'ok');
+      if (bad) app.say('The solution stopped before the end. ' + (app.failure(id) || {}).text, 'bad'); else if (!silent) {
+        const e = r.stats.engine || '', text = a.name + ' solved in ' + app.num(r.wall || r.stats.time, 3) + ' s' + (/^(All|Both)/.test(e) ? ' on ' + e.toLowerCase() : /^Graphics/.test(e) ? ' on the graphics card' : '') + '.';
+        if (r.stats.untimed && r.wall > 5 && !app.pref('askedSpeed')) { app.pref('askedSpeed', true); app.say(text + ' A speed test would show whether the graphics card is quicker.', 'ok', { action: 'Speed test', onAction: () => A.sw.speed(), time: 15000 }); } else app.say(text, 'ok'); // asked once, not after every solve
+      }
       return r;
     } catch (e) { if (!e.cancelled) A.select('sol:' + id); app.error(e); return null; }
   };

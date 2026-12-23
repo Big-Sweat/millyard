@@ -1,8 +1,10 @@
 #include "iter.h"
 #include "ldl.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <memory>
 namespace cw {
 double vdot(i64 n, const double *a, const double *b) {
   const i64 g = 1 << 14, m = (n + g - 1) / g; if (m < 2) return kern().dot(n, a, b);
@@ -69,16 +71,19 @@ void Cg::structure(const Pattern &P) {
   /* blocks: runs of up to three equations that belong together. A thermal model has one per node and stays scalar */
   std::vector<int> gs, gof(n); i64 twos = 0;
   auto same = [&](i64 j) { return P.run[j] > 1; };
-  std::vector<unsigned char> brk(n + 1, 0); brk[0] = brk[n] = 1;
-  for (i64 j = 0; j + 1 < n; j++) if (!same(j)) brk[j + 1] = 1;
-  for (i64 j = 0; j < n; j++) { i64 prev = j - 1; for (int p = Pp[j]; p < Pp[j + 1]; p++) { const int i = Pi[p]; if (i != prev + 1) { if (p > Pp[j]) brk[prev + 1] = 1; brk[i] = 1; } prev = i; } brk[prev + 1] = 1; }
-  for (i64 j = 0, k = 0; j < n; j++) { if (brk[j] || j - k == 3) { k = j; gs.push_back((int)j); } gof[j] = (int)gs.size() - 1; if (j > k) twos++; }
+  std::unique_ptr<std::atomic<unsigned char>[]> brk(new std::atomic<unsigned char>[n + 1]); auto cutAt = [&](i64 i) { brk[i].store(1, std::memory_order_relaxed); };
+  chunks(n + 1, 8192, [&](i64 u, i64 e) { for (i64 j = u; j < e; j++) brk[j].store(0, std::memory_order_relaxed); }); cutAt(0); cutAt(n);
+  chunks(n, 2048, [&](i64 u, i64 e) { for (i64 j = u; j < e; j++) { if (j + 1 < n && !same(j)) cutAt(j + 1); if (j > 0 && same(j - 1)) continue; /* a column equal to the last one cuts nothing new */ i64 prev = j - 1; for (int p = Pp[j]; p < Pp[j + 1]; p++) { const int i = Pi[p]; if (i != prev + 1) { if (p > Pp[j]) cutAt(prev + 1); cutAt(i); } prev = i; } cutAt(prev + 1); } });
+  for (i64 j = 0, k = 0; j < n; j++) { if (brk[j].load(std::memory_order_relaxed) || j - k == 3) { k = j; gs.push_back((int)j); } gof[j] = (int)gs.size() - 1; if (j > k) twos++; }
   b = twos * 3 > n ? 3 : 1;
   if (b == 1) { gs.resize(n); for (i64 j = 0; j < n; j++) gs[j] = gof[j] = (int)j; }
   nb = (i64)gs.size(); gs.push_back((int)n);
   /* block graph */
   std::vector<i64> deg(nb + 1, 0); std::vector<i64> lp(nb + 1, 0); std::vector<int> li;
-  for (i64 g = 0; g < nb; g++) { int last = -1; const i64 j = gs[g]; for (int p = Pp[j]; p < Pp[j + 1]; p++) { const int h = gof[Pi[p]]; if (h != last && h != g) { li.push_back(h); deg[g + 1]++; deg[h + 1]++; } last = h; } lp[g + 1] = (i64)li.size(); }
+  auto below = [&](i64 g, int *out) { int last = -1, c = 0; const i64 j = gs[g]; for (int p = Pp[j]; p < Pp[j + 1]; p++) { const int h = gof[Pi[p]]; if (h != last && h != g) { if (out) out[c] = h; c++; } last = h; } return c; };
+  chunks(nb, 1024, [&](i64 u, i64 e) { for (i64 g = u; g < e; g++) lp[g + 1] = below(g, nullptr); }); for (i64 g = 0; g < nb; g++) lp[g + 1] += lp[g];
+  li.resize((size_t)lp[nb]); chunks(nb, 1024, [&](i64 u, i64 e) { for (i64 g = u; g < e; g++) below(g, li.data() + lp[g]); });
+  for (i64 g = 0; g < nb; g++) { deg[g + 1] += lp[g + 1] - lp[g]; for (i64 p = lp[g]; p < lp[g + 1]; p++) deg[li[p] + 1]++; }
   for (i64 g = 0; g < nb; g++) deg[g + 1] += deg[g];
   std::vector<int> adj((size_t)deg[nb]); { std::vector<i64> at(deg.begin(), deg.end() - 1); for (i64 g = 0; g < nb; g++) for (i64 p = lp[g]; p < lp[g + 1]; p++) { adj[at[g]++] = li[p]; adj[at[li[p]]++] = (int)g; } }
   /* breadth-first order from a far end: neighbours stay close, regions become slices */

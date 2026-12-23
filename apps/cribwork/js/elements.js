@@ -990,6 +990,15 @@
   const kind = (type) => (type === 'beam2' ? 2 : ET[type].shell ? 1 : 0);
   EL.K = (type, xe, mat, o, Ke) => { const k = kind(type); return (k === 0 ? solidK : k === 1 ? shellK : beamK)(type, xe, mat, o || NONE, Ke); };
   EL.M = (type, xe, mat, o, Me, lumped) => { const k = kind(type); return (k === 0 ? solidM : k === 1 ? shellM : beamM)(type, xe, mat, o || NONE, Me, lumped); };
+  /* what desktop/native/src/elem.cpp needs to make K, M and the stress of a whole block at once. null: this element, material or matrix is done here only.
+     hot = the elements have different temperatures, what: 'K', 'M' or 'S' */
+  EL.pack = function (type, mat, o, hot, what) {
+    const c = MT.prep(mat), g = CFG[type], sh = kind(type) === 1, T = tempOf(o); if (kind(type) === 2 || isFlat(type) || (c.tdep && hot) || turns(type, mat, o)) return null;
+    const p = MT.at(mat, T);
+    if (sh) { const arm = shellArm(o); return what === 'S' || (what === 'M' && arm) ? null : { npe: NPE[type], nd: 6, im: 0, vol: 0, keep: 0, rho: p.rho || 0, D: MT.D(mat, T, 'pstress'), ortho: c.model === 'ortho' ? 1 : 0, g1: c.model === 'ortho' ? c.or[8] : p.G, g2: c.model === 'ortho' ? c.or[7] : p.G, th: o.th || 1, arm, m: table(type, g.m) }; }
+    const vol = useVol(type, c, p.nu);
+    return { npe: NPE[type], nd: 3, im: g.im, vol, keep: vol ? STAB(type) : 0, rho: p.rho || 0, D: MT.D(mat, T, null), k: table(type, g.k), c: g.im ? table(type, 'hex8c') : null, full: type === 'hex20' ? table(type, 'hex27') : null, m: table(type, g.m), s: table(type, g.s), fit: fit(type, g.s) };
+  };
   EL.thermal = (type, xe, mat, Te, Tref, o, fe) => { const k = kind(type); return (k === 0 ? solidThermal : k === 1 ? shellThermal : beamThermal)(type, xe, mat, Te, Tref, o || NONE, fe); };
   EL.stress = (type, xe, ue, mat, o, sig, eps) => { const k = kind(type); return (k === 0 ? solidStress : k === 1 ? shellStress : beamStress)(type, xe, ue, mat, o || NONE, sig, eps); };
   EL.geo = (type, xe, ue, mat, o, Kg) => { const k = kind(type); return (k === 0 ? solidGeo : k === 1 ? shellGeo : beamGeo)(type, xe, ue, mat, o || NONE, Kg); };
@@ -1922,6 +1931,15 @@
   }
   EL.nl = function (type, xe, ue, s0, s1, mat, o, fe, Ke) { const k = kind(type); return (k === 0 ? solidNL : k === 1 ? shellNL : beamNL)(type, xe, ue, s0, s1, mat, o || NONE, fe, Ke); };
   EL.stressNL = function (type, xe, ue, s, mat, o, sig, eps, epeq) { const k = kind(type); return (k === 0 ? solidStressNL : k === 1 ? shellStressNL : beamStressNL)(type, xe, ue, s, mat, o || NONE, sig, eps, epeq); };
+
+  /* the same for the nonlinear solids: what elemNl in desktop/native/src/elem.cpp needs */
+  EL.packNL = function (type, mat, o, hot) {
+    if (kind(type) !== 0 || isFlat(type) || MT.prep(mat).tdep || turns(type, mat, o)) return null;
+    const c = MT.prep(mat), g = CFG[type], P = EL.pack(type, mat, o, hot, 'K'), im = c.model === 'hyper' ? 0 : g.im; let vol = volPlan(type, c, o), keep = 0; if (!P) return null;
+    if (vol && type === 'tet10') { keep = Math.min(1, sqrt(((c.model === 'plastic' ? KEEPP : STAB(type)) * 2 * c.p.G) / (3 * c.p.K))); if (keep >= 1) vol = 0; }
+    return Object.assign(P, { im, vol, keep, c: im ? P.c : null, model: { plastic: 1, ortho: 2, hyper: 3 }[c.model] || 0, G: c.p.G, K: c.p.K, pe: c.pe, ps: c.ps, ph: c.ph, kin: +!!c.kin, soft: +!!c.soft, ogden: +!!c.ogden, Kb: c.Kb || 0, a1: c.a1 || 0, mu1: c.mu1 || 0, C30: c.C30 || 0, C: c.C,
+      large: +(!!o.large || c.model === 'hyper'), at: ALPHA[type], ns: NS[type], alpha: c.p.alpha || 0, Tref: o.Tref != null ? o.Tref : c.p.Tref, fitK: fit(type, g.k), near: Int32Array.from(nearest(type, g.k).flatMap((q) => [q[0], q[q.length - 1]])) });
+  };
 
   /* ================= materials that turn with their part =================
      An orthotropic material with `rot` has its axes along the part's own axes. The element is worked out in those axes and the answer is turned back,

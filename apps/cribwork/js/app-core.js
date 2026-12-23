@@ -28,6 +28,7 @@
      app.check(obj, group, analysis) -> [problem text...]   what still needs input, [] when ready
    Worker
      app.rpc(cmd, args, onProgress) -> Promise with .cancel()      `doc: app.doc` is added to args when missing.
+     app.aside(cmd, args, onProgress)    the same in a worker of its own, without the document: cancel() stops it at once and leaves results alone
          Built-in commands are listed at the top of worker.js. Two ways to run your own code there without touching worker.js:
          1. app.rpc('call', { fn:'quick.solve', args:[...] })   runs TR.quick.solve(...args, ctx)
          2. in your solver file:  (TR.jobs = TR.jobs || {})['im.run'] = async (args, ctx) => ({ out, transfer:[buffers] })
@@ -315,14 +316,17 @@
     if (m.boot) { app.worker = m.boot; app.emit('worker', m.boot); return; }
     if (!j) return;
     if (m.prog) { if (j.onProgress) j.onProgress(m.prog); app.emit('progress', { cmd: j.cmd, args: j.args, ...m.prog }); return; }
-    jobs.delete(m.id);
+    jobs.delete(m.id); learn(m.out);
     if (m.err) { const er = m.err.cancelled ? new Cancelled() : Object.assign(Error(m.err.text), { plain: m.err.plain, hint: m.err.hint, detail: m.err.detail }); j.reject(er); } else j.resolve(m.out);
   }
+  /* solves and speed tests bring back how long the equations took (js/pace.js). Read and written in one go, since another window may have learned something too */
+  const learn = (out) => { if (out && out.pace && TR.pace) app.pref('pace', TR.pace.merge(app.pref('pace'), out.pace)); };
+  const blobWorker = () => new Worker(URL.createObjectURL(new Blob(['self.TR_BASE=' + JSON.stringify(base) + ';importScripts(' + JSON.stringify(base + 'worker.js') + ');'], { type: 'text/javascript' })));
   function start() {
     if (ready) return ready;
     ready = new Promise((resolve, reject) => {
       const viaBlob = () => { // some hosts refuse a worker by address but allow one made here
-        try { const w = new Worker(URL.createObjectURL(new Blob(['self.TR_BASE=' + JSON.stringify(base) + ';importScripts(' + JSON.stringify(base + 'worker.js') + ');'], { type: 'text/javascript' }))); hook(w, () => reject(Error('The solver couldn’t start in this browser.'))); } catch (e) { reject(e); }
+        try { hook(blobWorker(), () => reject(Error('The solver couldn’t start in this browser.'))); } catch (e) { reject(e); }
       };
       const hook = (w, onFail) => {
         let up = false;
@@ -367,6 +371,18 @@
     return p;
   };
 
+  /* the same for one job in a worker of its own. cancel() ends it on the spot, and what the main worker holds (meshes, results) isn't touched */
+  app.aside = function (cmd, args, onProgress) {
+    let w = null, stop; const p = new Promise((resolve, reject) => {
+      const over = (f, v) => { if (w) w.terminate(); w = null; stop = () => {}; f(v); }; stop = () => over(reject, new Cancelled());
+      const go = (make, next) => {
+        let up = false; try { w = make(); } catch (e) { return next(e); } const me = w;
+        w.onmessage = ({ data: m }) => { if (me !== w) return; if (!up) { up = true; w.postMessage({ id: 1, cmd, args: args || {} }); } if (m.id !== 1) return; if (m.prog) { if (onProgress) onProgress(m.prog); return; } if (m.err) over(reject, m.err.cancelled ? new Cancelled() : Object.assign(Error(m.err.text), { plain: m.err.plain, hint: m.err.hint })); else { learn(m.out); over(resolve, m.out); } };
+        w.onerror = (e) => { if (e.preventDefault) e.preventDefault(); if (me !== w) return; w.terminate(); w = null; next(Error(up ? 'The solver stopped unexpectedly.' + (/memory/i.test(e.message || '') ? ' It ran out of memory.' : '') : 'The solver couldn’t start in this browser.'), up); };
+      }; go(() => new Worker(base + 'worker.js'), (e, up) => (up ? over(reject, e) : go(blobWorker, (e2) => over(reject, e2))));
+    }); p.cancel = () => stop(); return p;
+  };
+
   /* ---------- geometry, mesh, solve ---------- */
   let geom = null, mesh = null, failed = {}, building = null, solvingId = null, current = null;
   app.geom = () => geom;
@@ -407,7 +423,7 @@
     const job = { kind: 'solve', id, text: 'Setting up', pct: 0, series: {}, t0: performance.now() };
     setJob(job);
     try {
-      const r = await track(app.rpc('solve', { id }, (g) => { if (g.series) for (const k in g.series) job.series[k] = g.series[k]; if (g.text) job.text = g.text; if (g.pct != null) job.pct = g.pct; setJob(job); }));
+      const r = await track(app.rpc('solve', { id, pace: app.pref('pace') }, (g) => { if (g.series) for (const k in g.series) job.series[k] = g.series[k]; if (g.text) job.text = g.text; if (g.pct != null) job.pct = g.pct; setJob(job); }));
       r.sig = sig; r.mesh = mesh; r.conv = r.conv || null; r.series = job.series; r.wall = (performance.now() - job.t0) / 1000;
       app.results[id] = r;
       if (r.ok === false) failed[id] = { text: (r.warnings && r.warnings[r.warnings.length - 1]) || 'The solution didn’t converge.', sig };

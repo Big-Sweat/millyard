@@ -30,6 +30,8 @@ if (info.native && fs.existsSync(native)) process.env.SHELL_NATIVE = native; // 
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, codeCache: true } }]);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
 
+/* No spelling help here, and without this the first start fetches a dictionary from Google. Port 9 of this computer answers nobody. */
+app.on('session-created', (s) => { try { s.setSpellCheckerDictionaryDownloadURL('http://127.0.0.1:9/'); s.setSpellCheckerEnabled(false); } catch (e) { /* macOS uses its own */ } });
 if (!app.requestSingleInstanceLock()) app.exit(0);
 let win = null, waiting = [], programs = null;
 const wanted = (args) => args.filter((a) => !a.startsWith('--') && (info.open || []).includes(path.extname(a).slice(1).toLowerCase()) && fs.existsSync(a));
@@ -47,7 +49,6 @@ let early = null;
 function hand(args) { if (!programs) return false; let did = false; for (const f of args) if (!f.startsWith('--') && fs.existsSync(f) && fs.statSync(f).isFile()) { const id = programs.taker(f); if (id) did = programs.open(id, { files: [path.resolve(f)] }) || did; } return did; }
 
 app.whenReady().then(() => {
-  electron.session.defaultSession.setSpellCheckerEnabled(false); // or it fetches a dictionary
   protocol.handle('app', async (req) => {
     const p = decodeURIComponent(new URL(req.url).pathname), file = path.normalize(path.join(root, p === '/' ? 'index.html' : p));
     if (!file.startsWith(root + path.sep)) return new Response('Not allowed', { status: 403 });

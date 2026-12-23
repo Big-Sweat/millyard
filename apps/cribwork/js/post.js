@@ -260,6 +260,7 @@
     return o;
   }
   const wantHeat = (C, s) => s.T && s.u && ['static', 'transient', 'explicit'].includes(C.result.type);
+  const f64 = (a) => (a instanceof Float64Array ? a : Float64Array.from(a));
   /* {sig, eps} from displacements, 6 per element node; strain only when asked, it doubles the memory. layer matters to shells only; im: the imaginary part of a harmonic set */
   function fromU(C, s, layer, im, strain) {
     if (!TR.el || !TR.el.stress) TR.fail('Stress can’t be worked out because the element library didn’t load.', 'Reload the page.');
@@ -271,6 +272,10 @@
       if (layer !== 1 && !b.shell) continue;
       const n = b.npe, nd = b.flat ? 2 : b.shell || b.beam ? 6 : 3, xe = new Float64Array(3 * n), ue = new Float64Array(nd * n), S = new Float64Array(6 * n), E = new Float64Array(6 * n), o = elemOpts(C, b, layer), mat = C.parts[b.pi].mat;
       if (heat) o.Te = new Float64Array(n);
+      if (!heat && b.solid && b.ne > 31 && TR.fe && TR.fe.crew && TR.fe.crew()) { // whole blocks at once in the desktop engine
+        const P = TR.el.pack(b.type, mat, o, false, 'S'), z = 6 * b.en0, y = z + 6 * b.ne * n;
+        if (P && TR.fe.crew().elemStress(P, f64(X), b.conn, f64(u), sig.subarray(z, y), eps ? eps.subarray(z, y) : null) < 0) continue;
+      }
       for (let e = 0, k = 0, w = 6 * b.en0; e < b.ne; e++, k += n) {
         let Tm = 0;
         for (let a = 0; a < n; a++) {

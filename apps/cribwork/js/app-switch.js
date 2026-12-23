@@ -231,7 +231,7 @@
     ['act.units', 'Units', 'The project’s own units', 'unit system, metric, imperial, inches, UNITS, change units, psi', 'gear', () => sw.prefs('units')],
     ['act.new', 'New project', 'Start from nothing', 'new model, new file, clear, start over', 'file', () => A.files.fresh()],
     ['act.warnings', 'Check the setup', 'What still needs input before solving', 'data check, check model, missing input, model check, validate', 'info', () => { const a = A.current(), p = a ? A.problems(a) : []; if (!a) return app.say('Add an analysis first.'); if (p.length) { A.select(p[0].id); app.say(p[0].text, 'bad'); } else app.say(a.name + ' has everything it needs.', 'ok'); }],
-    ...(TR.speedTest ? [['act.speed', 'Speed test', 'One core, all cores and the graphics card', 'benchmark, cores, GPU, processors, parallel, distributed', 'chart', () => sw.prefs('speed')]] : [])
+    ...(TR.speedTest ? [['act.speed', 'Speed test', 'One core, all cores and the graphics card', 'benchmark, cores, GPU, processors, parallel, distributed', 'chart', () => sw.speed()]] : [])
   ].map(([id, label, d, words, icon, fn]) => ({ id, label, d, words, icon, fn, w: 'Action' }));
   /* a later analysis that takes something from an earlier one; makes it when it isn't there */
   sw.linkTo = function (type, from) {
@@ -288,10 +288,10 @@
         sec('panels', 'Panels, units and hints', h('div', { class: 'fields' }, row('Settings panel', ui.segmented({ label: 'Settings panel', options: [['under', 'Under the outline'], ['right', 'On the right']], value: c.side, onChange: (v) => sw.set('side', v) })), row('Panel sizes', ui.button({ label: 'Back to normal', onClick: () => A.resetPanels() })), row('Units, also for new projects', unitPick()),
           row('Show the names I know', ui.select({ label: 'Names from', options: [['', 'Off'], ...Object.entries(PRESETS).filter(([id]) => NAMES[id]).map(([id, p]) => [id, p.label])], value: c.hints ? c.words : '', onChange: (v) => { sw.cfg.hints = !!v; sw.set('words', v); } })))),
         sec('keys', 'Keys', h('p', { class: 'muted' }, 'Click a key, then press the new one. ' + (Object.values(c.keys).flat().some((k) => /^Ctrl\+\d$/.test(k)) ? 'In a browser tab, Ctrl with a digit may stay with the browser.' : '')), keyTable(paint), h('div', { class: 'row', style: 'margin-top:10px' }, ui.button({ label: 'Set all keys back', onClick: () => { sw.set('keys', c.from ? clone(PRESETS[c.from].keys || {}) : {}); paint(); } }))));
-      if (TR.speedTest) box.append(sec('speed', 'Speed of this computer', (speed = speed || speedBox())));
+      if (TR.speedTest) box.append(sec('speed', 'Speed of this computer', (speed = speed || speedBox()).el));
       if (box.parentElement) box.parentElement.scrollTop = top;
     };
-    paint(); ui.dialog({ title: 'Preferences', body: box, actions: [{ label: 'Done', kind: 'primary' }] }); const s = at && box.querySelector('[data-sec="' + ({ units: 'panels' }[at] || at) + '"]'); if (s) s.scrollIntoView();
+    paint(); ui.dialog({ title: 'Preferences', body: box, actions: [{ label: 'Done', kind: 'primary' }], onClose: () => speed && speed.stop() }); const s = at && box.querySelector('[data-sec="' + ({ units: 'panels' }[at] || at) + '"]'); if (s) s.scrollIntoView();
   };
   function keyTable(redraw) {
     const groups = {}; for (const a of ACTIONS) (groups[a.group] = groups[a.group] || []).push(a);
@@ -307,23 +307,43 @@
     };
     addEventListener('keydown', on, true); setTimeout(() => addEventListener('pointerdown', end, true));
   }
-  /* The test itself runs in the worker (js/speed.js). Shown: how many equations a second each engine gets through on the larger block. */
-  if (!TR.speedTest) TR.speedTest = async (o) => {
-    const { rows, card } = await app.rpc('speed', { opts: { tests: ['iterative'] } }, o && o.progress), big = rows.filter((r) => r.model === 'large' && r.seconds), at = (e) => { const r = big.find((x) => x.engine === e); return r ? { value: r.eqs / r.seconds / 1000, cores: r.engine === 'native' ? r.threads : 0 } : null; };
-    const g = at('gpu'); if (g && card && card.name) g.name = card.vendor && !card.name.toLowerCase().includes(card.vendor.toLowerCase()) ? card.vendor + ' ' + card.name : card.name; // laptops have two graphics chips: this says which one answered
-    return { one: at('wasm'), all: at('native'), gpu: g, unit: 'thousand equations/s' };
-  };
-  /* js/speed.js gives {one, all, gpu} or a list; each entry a number or {value, unit, label, cores, name} */
+  /* The test itself is js/speed.js, run in a worker of its own so that Stop is instant and solved results stay. It uses the block of the old test and bigger ones, to show where the card starts to win */
+  if (!TR.speedTest) TR.speedTest = (progress) => app.aside('speed', { opts: { tests: ['iterative'], mid: null, big: true, huge: true, software: false } }, progress);
+  /* {el, stop()}: a button, then the bars as they come in. The last result is kept and shown again with its date */
   function speedBox() {
-    const out = h('div', { class: 'speed' }), go = ui.button({ label: 'Test the speed', icon: 'play', onClick: async () => {
-      go.disabled = true; const bar = ui.progress(); out.replaceChildren(bar, h('p', { class: 'muted' }, 'This takes a few seconds.'));
-      try { const r = await TR.speedTest({ progress: (p) => bar.set(typeof p === 'number' ? p : (p && p.pct) || 0) }); out.replaceChildren(speedBars(r)); out.scrollIntoView({ block: 'nearest' }); } catch (e) { out.replaceChildren(h('p', { class: 'err' }, e.message)); } go.disabled = false;
-    } }); return h('div', null, h('div', { class: 'row' }, go), out);
+    const out = h('div', { class: 'speed' }), say = h('span', { class: 'muted', role: 'status' }), bar = ui.progress(); let job = null, rows = [], gone = false;
+    const show = (r, o) => out.replaceChildren(speedBars(r, o)), idle = () => { job = null; go.hidden = false; stop.hidden = bar.hidden = true; say.textContent = ''; };
+    const go = ui.button({ label: 'Test the speed', icon: 'play', kind: 'primary', onClick: async () => {
+      if (app.job) { say.textContent = 'A solve is running. Wait for it or stop it first, so both get a fair time.'; return; }
+      go.hidden = true; stop.hidden = bar.hidden = false; rows = []; bar.set(0); say.textContent = 'Starting'; out.replaceChildren(); stop.focus({ preventScroll: true }); el.scrollIntoView({ block: 'start' });
+      try {
+        job = TR.speedTest((p) => { bar.set(p.pct); if (p.text) say.textContent = p.text; if (p.rows && p.rows.length !== rows.length) { const first = !rows.length; rows = p.rows; show({ rows }, { live: true }); if (first) el.scrollIntoView({ block: 'start' }); } });
+        const r = await job, keep = { rows: r.rows, card: r.card, info: r.info, at: Date.now() }; app.pref('speed', keep); show(keep);
+      } catch (e) { if (gone) return; if (e.cancelled) { if (rows.length) show({ rows }, { stopped: true }); else out.replaceChildren(h('p', { class: 'muted' }, 'Stopped.')); } else out.replaceChildren(h('p', { class: 'err' }, e.message)); }
+      const had = document.activeElement === stop; idle(); if (had) go.focus({ preventScroll: true });
+    } }), stop = ui.button({ label: 'Stop', icon: 'stop', onClick: () => job && job.cancel && job.cancel() });
+    idle(); const old = app.pref('speed'); if (old && Array.isArray(old.rows)) try { show(old); } catch (e) { /* kept by another version */ }
+    const el = h('div', null, h('p', { class: 'muted' }, 'Solves the same block with every engine this computer has, small to large, and Automatic learns from the times. It takes about a minute and keeps the computer busy.'), h('div', { class: 'speed-go' }, go, stop, say), bar, out); return { el, stop() { gone = true; if (job && job.cancel) job.cancel(); } };
   }
-  const speedBars = (sw.speedBars = function (r) {
-    const val = (x) => (x == null ? null : typeof x === 'number' ? { value: x } : x), rows = Array.isArray(r) ? r.map(val) : [['one', 'One core'], ['all', 'All cores'], ['gpu', 'Graphics card']].map(([k, label]) => ({ label, ...(val(r[k]) || { value: null }) }));
-    const max = Math.max(...rows.map((x) => x.value || 0)) || 1, base = (rows[0] && rows[0].value) || 0, unit = (r && r.unit) || '';
-    return h('div', null, rows.map((x) => h('div', { class: 'speed-row' }, h('span', null, x.label + (x.cores ? ', ' + x.cores : ''), x.name ? h('span', { class: 'faint' }, ' ' + x.name) : null), h('span', { class: 'speed-bar' }, h('i', { style: 'width:' + (100 * (x.value || 0)) / max + '%' })), h('b', null, x.value ? app.num(x.value, 3) + ' ' + (x.unit || unit) : 'not available', base && x.value && x.value !== base ? h('span', { class: 'faint' }, ' ' + app.num(x.value / base, 2) + ' times') : null))));
+  sw.speed = function () { if (document.querySelector('.speed')) return; const b = speedBox(); ui.dialog({ title: 'Speed of this computer', body: b.el, actions: [{ label: 'Done' }], onClose: b.stop }); };
+  /* one group of bars for each size; seconds, so shorter is quicker. r = what js/speed.js gives, o = {live, stopped} while there is no full result */
+  const speedBars = (sw.speedBars = function (r, o) {
+    o = o || {}; const T = TR.pace, card = r.card || {}, native = r.rows.some((x) => x.engine === 'native'), sizes = [...new Set(r.rows.map((x) => x.eqs))], secs = (v) => v.toFixed(v < 10 ? 2 : 1) + ' s', brief = (t) => (/memory|too large|binding/i.test(t) ? 'didn’t fit' : 'didn’t finish');
+    const label = (x) => ({ wasm: 'One core', native: x.threads > 2 ? 'All ' + x.threads + ' cores' : x.threads === 2 ? 'Both cores' : 'Desktop engine, one core', gpu: 'Graphics card' })[x.engine], split = (x) => x.engine === 'gpu' && x.seconds && x.prep > 0.02 * x.seconds;
+    const line = (x, most) => {
+      const w = (v) => 'width:' + Math.max(0.6, (100 * v) / most) + '%', k = x.speedup, note = !x.seconds ? x.note : k && x.engine !== 'wasm' ? (k >= 1.05 ? T.times(k) + ' faster than one core' : k > 0.95 ? 'as fast as one core' : T.times(1 / k) + ' slower than one core') : '';
+      return h('div', { class: 'speed-row', title: x.seconds ? label(x) + ': ' + secs(x.seconds) + (x.iters ? ', ' + x.iters + ' iterations' : '') : x.note }, h('span', null, label(x)),
+        h('span', { class: 'speed-bar' }, !x.seconds ? null : split(x) ? [h('i', { class: 'prep', style: w(x.prep) }), h('i', { style: w(x.seconds - x.prep) })] : h('i', { style: w(x.seconds) })), h('b', null, x.seconds ? secs(x.seconds) : x.skipped ? 'left out' : brief(x.note)),
+        note || split(x) ? h('span', { class: 'speed-note' }, x.seconds && !x.ok ? 'The answer was off, so don’t rely on this one. ' : null, note, split(x) ? h('span', { class: 'speed-split' }, h('span', { class: 'prep' }, secs(x.prep) + ' preparing'), h('span', null, secs(x.seconds - x.prep) + ' solving')) : null) : null);
+    };
+    const groups = sizes.map((n) => { const l = r.rows.filter((x) => x.eqs === n && x.test === 'iterative'), most = Math.max(...l.map((x) => x.seconds || 0)) || 1; return h('section', { class: 'speed-size' }, h('h4', null, n.toLocaleString('en-US') + ' equations'), l.map((x) => line(x, most))); });
+    if (o.live || o.stopped) return h('div', null, groups, o.stopped ? h('p', { class: 'muted' }, 'Stopped before the end. Automatic didn’t learn from this run.') : null);
+    const has = !!card.ok && !card.software, say = T.verdict(app.pref('pace'), { native, card: has }), win = /Win/.test(navigator.platform || '');
+    return h('div', null, h('p', { class: 'faint' }, 'Seconds for one load. A shorter bar is quicker.' + (r.at ? ' Tested ' + new Date(r.at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) + '.' : '')), groups,
+      say ? h('p', { class: 'speed-say' }, say) : null,
+      has ? h('p', { class: 'muted' }, 'The graphics card that answered: ' + T.cardName(card) + '.') : h('p', { class: 'muted' }, card.software ? 'No graphics card answered, only a software stand-in, which was left out.' : 'No graphics card answered.' + (native ? '' : ' Some browsers don’t let web pages use it for calculations.')),
+      has && T.builtIn(card) ? h('div', { class: 'note warn' }, 'This looks like the chip built into the processor, not a separate card. If this computer has one, ' + (win ? 'open Windows Settings, System, Display, Graphics, choose this program, and set it to High performance. Then start it again.' : 'choose it for this program in the system’s graphics settings and start it again.')) : null,
+      h('p', { class: 'faint' }, (has ? 'The graphics card ran a small model first, so the one-time building of its programs isn’t counted. ' : '') + (native ? '' : 'The desktop app uses every core; a browser page gets one.')));
   });
 
   /* =====================================================================================

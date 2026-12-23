@@ -618,7 +618,7 @@
     }
     if (stop) { if (sets.length < 2) TR.fail('The run didn’t get past its first step: ' + stop + '.', 'Use a shorter time step, or check the supports and contacts.'); sys.warn('Stopped at ' + fmt(t) + ' s: ' + stop + '. Results up to there are kept. Try a shorter time step.'); }
     log.push(steps + ' steps, ' + total + ' iterations' + (cuts ? ', ' + cuts + ' steps split' : '')); if (base.length) log.push('Movement is relative to the shaken base; acceleration includes the base');
-    const method = 'Newton-Raphson in time, ' + (M.S.method || 'direct'); M.free(); const r = done(sys, an, sets, { ok: !stop, log, iters: total, method, stats: { steps, cuts, energy: { strain: eInt, kinetic: kin[kin.length - 1][1] } } }, t0); r.conv = conv; r.curve = { kinetic: kin, strain: inner, peak: big }; ctx.progress({ phase: 'Done', pct: 1 });
+    const method = 'Newton-Raphson in time, ' + (M.S.method || 'direct'); M.free(); const r = done(sys, an, sets, { ok: !stop, log, iters: total, method, stats: { ...M.S.told(), steps, cuts, energy: { strain: eInt, kinetic: kin[kin.length - 1][1] } } }, t0); r.conv = conv; r.curve = { kinetic: kin, strain: inner, peak: big }; ctx.progress({ phase: 'Done', pct: 1 });
     return r;
   }
 

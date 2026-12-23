@@ -9,7 +9,7 @@
      export {what, id, res, opts}           text or bytes of a file built from the model or a result
      geom   {}                              -> Geom
      mesh   {}                              -> {X, groups, stats, warnings, h, types, quality}
-     solve  {id}                            -> result without its big arrays
+     solve  {id, pace}                      -> result without its big arrays; .pace = what the equations took this time, for js/pace.js on the page
      field  {id, res | name, set, scope, avg, cs}   -> {kind, v, vec, min, max, minAt, maxAt, low, name}
      deform {id, set}                       -> {u, ui, scale: size of the largest move, diag}
      post   {fn, id, args:[...]}            -> TR.post[fn](doc, geom, mesh, result, ...args)
@@ -22,14 +22,14 @@
 (function () {
   'use strict';
   const here = self.TR_BASE || self.location.href.replace(/[^/]*$/, '');
-  const files = 'base schema la-wasm la gpu elements materials fe statics contact dynamics thermal topo explicit-wasm explicit post fatigue geom step fem-asset io deck-k deck-apdl mesh-surf mesh-tet mesh-map mesh quick-wasm quick script speed'.split(' ');
+  const files = 'base schema la-wasm la pace gpu elements materials fe statics contact dynamics thermal topo explicit-wasm explicit post fatigue geom step fem-asset io deck-k deck-apdl mesh-surf mesh-tet mesh-map mesh quick-wasm quick script speed'.split(' ');
   const missing = [];
   /* in the desktop app the shell says where the multi-core engine is; js/la.js picks it up from here */
   if (typeof process === 'object' && process.env && process.env.SHELL_NATIVE) self.CRIBWORK_NATIVE = process.env.SHELL_NATIVE;
   self.TR_JS = here; // files that load more of their own (the CAD reader) look here
   for (const f of files) try { importScripts(here + f + '.js'); } catch (e) { missing.push(f); if (!/failed to load|NetworkError/i.test(String(e))) console.warn('worker: ' + f + '.js: ' + e); }
   const TR = self.TR;
-  (TR.jobs = TR.jobs || {}).speed = async (args, ctx) => ({ out: { rows: await TR.speedTest(async (p) => { ctx.progress(p); await ctx.tick(); }, args.opts), info: TR.la.info ? TR.la.info() : null, card: TR.gpu && TR.gpu.info ? TR.gpu.info() : null } });
+  (TR.jobs = TR.jobs || {}).speed = async (args, ctx) => ({ out: { rows: await TR.speedTest(async (p) => { ctx.progress(p); await ctx.tick(); }, args.opts), info: TR.la.info ? TR.la.info() : null, card: TR.gpu && TR.gpu.info ? TR.gpu.info() : null, pace: TR.pace ? TR.pace.take() : null } });
 
   /* ---------- what is being held ---------- */
   const K = { assets: {}, geom: null, geomKey: '', mesh: null, meshKey: '', results: {} };
@@ -149,15 +149,15 @@
     },
     async geom({ doc }) { return { out: await getGeom(doc) }; },
     async mesh({ doc }, ctx) { const m = await getMesh(doc, ctx); return { out: view(doc, m) }; },
-    async solve({ doc, id }, ctx) {
-      need(TR.solve, 'solver');
+    async solve({ doc, id, pace }, ctx) {
+      need(TR.solve, 'solver'); if (TR.pace) TR.pace.use(pace); // what earlier solves took on this computer
       const geom = await getGeom(doc), mesh = await getMesh(doc, ctx);
       ctx.results = { ...K.results };
       const t0 = performance.now(), r = await TR.solve(doc, geom, mesh, id, ctx);
       r._mesh = mesh; r._geom = geom; view(doc, mesh);
       r.stats = r.stats || {}; if (r.stats.time == null) r.stats.time = (performance.now() - t0) / 1000;
-      K.results[id] = r;
-      return { out: light(r) };
+      K.results[id] = r; const out = light(r), news = TR.pace && TR.pace.take(); if (news) out.pace = news;
+      return { out };
     },
     async field({ doc, id, res, name, set, scope, avg, cs }) {
       need(TR.post && TR.post.field, 'result reader');

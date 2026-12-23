@@ -23,6 +23,9 @@
 #endif
 namespace cw {
 napi_value newQuick(napi_env, napi_callback_info); napi_value newQuickAvx2(napi_env, napi_callback_info); napi_value newExplicit(napi_env, napi_callback_info);
+void mgExports(napi_env, napi_value); /* mg_bind.cpp: the processor half of the graphics-card solver */
+napi_value orderFn(napi_env, napi_callback_info); napi_value guessFn(napi_env, napi_callback_info); napi_value layoutFn(napi_env, napi_callback_info);  /* order.cpp */
+void elemEntries(napi_env, napi_value);            /* elem.cpp */
 namespace {
 double machineMemory() {
 #if defined(_WIN32)
@@ -150,6 +153,8 @@ NAPI_MODULE_INIT() {
     {"info", safe<info>}, {"threads", safe<threadsFn>}, {"simd", safe<simd>}, {"symbolic", safe<symbolicFn>}, {"ldl", safe<ldl>}, {"ldlLoad", safe<ldlLoad>}, {"ldlStart", safe<ldlStart>}, {"ldlWait", safe<ldlWait>}, {"ldlCancel", safe<ldlCancel>},
     {"ldlFree", safe<ldlFree>}, {"ldlResult", safe<ldlResult>}, {"ldlSuspects", safe<ldlSuspects>}, {"ldlAgain", safe<ldlAgain>}, {"ldlSolve", safe<ldlSolve>}, {"ldlSolveZ", safe<ldlSolveZ>}, {"pattern", safe<pattern>}, {"mul", safe<mulFn>},
     {"cgStart", safe<cgStart>}, {"cgRun", safe<cgRun>}, {"cgAnswer", safe<cgAnswer>}, {"dot", safe<dotFn>}, {"mdot", safe<mdotFn>}, {"maxpy", safe<maxpyFn>}, {"comb", safe<combFn>}, {"quick", quick}, {"explicit", newExplicit}};
+  { napi_value f; napi_create_function(env, "order", NAPI_AUTO_LENGTH, orderFn, nullptr, &f); napi_set_named_property(env, exports, "order", f); napi_create_function(env, "guess", NAPI_AUTO_LENGTH, guessFn, nullptr, &f); napi_set_named_property(env, exports, "guess", f); napi_create_function(env, "layout", NAPI_AUTO_LENGTH, layoutFn, nullptr, &f); napi_set_named_property(env, exports, "layout", f); elemEntries(env, exports); }
   for (const auto &e : all) { napi_value f; napi_create_function(env, e.n, NAPI_AUTO_LENGTH, e.f, nullptr, &f); napi_set_named_property(env, exports, e.n, f); }
+  mgExports(env, exports);
   return exports;
 }

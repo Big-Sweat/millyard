@@ -25,6 +25,12 @@
       "conditions": [["target_arch=='x64'", { "cflags_cc": ["-mavx2", "-mfma", "-mavx512f", "-mavx512dq", "-mavx512vl"], "xcode_settings": { "OTHER_CFLAGS": ["-mavx2", "-mfma", "-mavx512f", "-mavx512dq", "-mavx512vl"] }, "msvs_settings": { "VCCLCompilerTool": { "AdditionalOptions": ["/arch:AVX512"] } } }]]
     },
     {
+      "target_name": "mg_avx2", "type": "static_library",
+      "sources": ["src/mg_avx2.cpp"],
+      "xcode_settings": { "GCC_ENABLE_CPP_EXCEPTIONS": "YES", "GCC_OPTIMIZATION_LEVEL": "3", "CLANG_CXX_LANGUAGE_STANDARD": "c++17", "MACOSX_DEPLOYMENT_TARGET": "11.0" }, "msvs_settings": { "VCCLCompilerTool": { "ExceptionHandling": 1 } },
+      "conditions": [["target_arch=='x64'", { "cflags_cc": ["-mavx2", "-mfma"], "xcode_settings": { "OTHER_CFLAGS": ["-mavx2", "-mfma"] }, "msvs_settings": { "VCCLCompilerTool": { "EnableEnhancedInstructionSet": 5 } } }]]
+    },
+    {
       "target_name": "quick", "type": "static_library",
       "sources": ["src/quick.cpp"],
       "cflags_cc": ["-ffast-math"], "xcode_settings": { "GCC_ENABLE_CPP_EXCEPTIONS": "YES", "GCC_OPTIMIZATION_LEVEL": "3", "CLANG_CXX_LANGUAGE_STANDARD": "c++17", "MACOSX_DEPLOYMENT_TARGET": "11.0", "OTHER_CFLAGS": ["-ffast-math"] }, "msvs_settings": { "VCCLCompilerTool": { "ExceptionHandling": 1, "FloatingPointModel": 2 } }
@@ -36,9 +42,16 @@
       "conditions": [["target_arch=='x64'", { "cflags_cc": ["-mavx2", "-mfma"], "xcode_settings": { "OTHER_CFLAGS": ["-mavx2", "-mfma"] }, "msvs_settings": { "VCCLCompilerTool": { "EnableEnhancedInstructionSet": 5 } } }]]
     },
     {
+      "target_name": "elem_avx2", "type": "static_library",
+      "sources": ["src/elem_avx2.cpp"],
+      "cflags_cc": ["-ffp-contract=off"], "xcode_settings": { "GCC_ENABLE_CPP_EXCEPTIONS": "YES", "GCC_OPTIMIZATION_LEVEL": "3", "CLANG_CXX_LANGUAGE_STANDARD": "c++17", "MACOSX_DEPLOYMENT_TARGET": "11.0", "OTHER_CFLAGS": ["-ffp-contract=off"] }, "msvs_settings": { "VCCLCompilerTool": { "ExceptionHandling": 1 } },
+      "conditions": [["target_arch=='x64'", { "cflags_cc": ["-mavx2"], "xcode_settings": { "OTHER_CFLAGS": ["-mavx2"] }, "msvs_settings": { "VCCLCompilerTool": { "EnableEnhancedInstructionSet": 5 } } }]]
+    },
+    {
       "target_name": "cribwork",
-      "sources": ["src/addon.cpp", "src/pool.cpp", "src/ldl.cpp", "src/iter.cpp", "src/kern_base.cpp", "src/explicit.cpp"],
-      "dependencies": ["kern_avx2", "kern_avx512", "quick", "quick_avx2"],
+      "sources": ["src/addon.cpp", "src/pool.cpp", "src/ldl.cpp", "src/iter.cpp", "src/kern_base.cpp", "src/explicit.cpp",
+        "src/mg.cpp", "src/mg_bind.cpp", "src/order.cpp", "src/elem.cpp"],
+      "dependencies": ["kern_avx2", "kern_avx512", "quick", "quick_avx2", "mg_avx2", "elem_avx2"],
       "cflags_cc": ["-ffp-contract=off"], "xcode_settings": { "GCC_ENABLE_CPP_EXCEPTIONS": "YES", "GCC_OPTIMIZATION_LEVEL": "3", "CLANG_CXX_LANGUAGE_STANDARD": "c++17", "MACOSX_DEPLOYMENT_TARGET": "11.0", "OTHER_CFLAGS": ["-ffp-contract=off"] }, "msvs_settings": { "VCCLCompilerTool": { "ExceptionHandling": 1 } },
       "conditions": [["OS=='linux'", { "libraries": ["-lpthread"], "ldflags": ["-Wl,--exclude-libs,ALL"] }]]
     }

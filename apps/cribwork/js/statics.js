@@ -28,34 +28,41 @@
   class Solver {
     constructor(want, log) { this.want = want || 'auto'; this.log = log; this.F = null; this.P = null; this.iters = 0; this.nnz = 0; }
     pick(A) {
-      if (A.P === this.P) return; if (this.F) { this.F.free(); this.F = null; } this.P = A.P; const e = TR.la.estimate(A.P), lim = limits(); this.est = e; this.nnz = A.P.nnz;
-      this.direct = this.want === 'direct' || (this.want !== 'iterative' && (A.P.n < 60000 || (e.bytes < lim.bytes && e.flops < lim.flops)));
-      if (this.want === 'direct' && e.bytes > lim.hard) TR.fail(`The direct solver would need about ${(e.bytes / 1e9).toFixed(1)} GB for this model.`, 'Use the iterative solver, a coarser mesh, or linear elements.');
+      if (A.P === this.P) return; if (this.F) { this.F.free(); this.F = null; } this.P = A.P; const lim = limits(); this.nnz = A.P.nnz;
+      this.direct = this.want === 'direct' || (this.want !== 'iterative' && (A.P.n < 60000 || TR.la.fits(A.P, lim)));
+      if (this.want === 'direct' && this.est.bytes > lim.hard) TR.fail(`The direct solver would need about ${(this.est.bytes / 1e9).toFixed(1)} GB for this model.`, 'Use the iterative solver, a coarser mesh, or linear elements.');
       this.method = this.direct ? 'direct (sparse)' : 'iterative (conjugate gradients)';
     }
+    /* what a direct factor of this matrix takes. Worked out when it is asked for, because it needs the full ordering (kept with the pattern) */
+    get est() { return TR.la.estimate(this.P); }
     /* set and solve with the graphics card in front: it is asked first, and whatever it can't or shouldn't do goes the usual way. sys names the node behind each equation. */
     async load(A, sys, o) {
-      this.A = A; this.sys = sys; if (TR.gpu && !this.card) this.card = new TR.gpu.Card(this.want, (t) => (sys.warn ? sys.warn(t) : this.log && this.log.push(t)));
+      this.A = A; this.sys = sys; if (A.P !== this.P) this.quick = this.want === 'auto' && TR.pace.iterates({ n: A.P.n, nz: A.P.nnz, turning: TR.gpu ? TR.gpu.map(sys).turning : 0 }); if (TR.gpu && !this.card) this.card = new TR.gpu.Card(this.want, (t) => (sys.warn ? sys.warn(t) : this.log && this.log.push(t)));
       if (this.card && (await this.card.take(A, TR.gpu.map(sys)))) { this.nnz = A.P.nnz; this.direct = false; this.method = 'graphics card (multigrid conjugate gradients)'; return this; } if (this.method && this.method[0] === 'g') this.P = null; return this.set(A, o);
     }
     async run(b, o) {
-      if (this.card && this.card.on) { const n0 = this.card.iters, x = await this.card.solve(b, Object.assign({ tol: 1e-8 }, o)); this.iters += this.card.iters - n0; if (x) return x; this.P = null; this.set(this.A); } return this.solve(b, o);
+      if (this.card && this.card.on) { const n0 = this.card.iters, x = await this.card.solve(b, Object.assign({ tol: 1e-8 }, o)); this.iters += this.card.iters - n0; if (x) return x; if (this.card.odd) this.quick = false; this.P = null; this.set(this.A); } return this.solve(b, o);
     }
     /* which node every equation belongs to: with it the grouped preconditioners carry turning as well as shifting, which halves the iterations */
     where(n) { const m = this.sys && TR.gpu && TR.gpu.map(this.sys); return m && m.nodes.length === n ? { nodes: m.nodes, dirs: m.dirs, coords: m.coords } : null; }
-    set(A, o) { this.pick(A); this.A = A; if (this.direct) { this.pc = null; if (this.F) this.F.refactor(A); else this.F = TR.la.factor(A, o); } return this; }
+    set(A, o) { const t = now(); if (!this.quick) this.pick(A); else if (A.P !== this.P) { if (this.F) this.F.free(); this.F = null; this.P = A.P; this.nnz = A.P.nnz; this.direct = false; this.method = 'iterative (conjugate gradients)'; } // no need to work out what a factor would cost
+      this.A = A; this.turns = 0; if (this.direct) { this.pc = null; if (this.F) this.F.refactor(A); else { this.F = TR.la.factor(A, o); this.took = now() - t; } } return this; }
+    /* Automatic tries the iterative solver first on large solids (js/pace.js). It is left for the usual choice when it settles slowly, when friction needs many solves at once, or when one matrix serves many loads */
+    settle(why) { this.quick = false; this.P = null; this.set(this.A); if (this.direct) this.slow = why; }
+    told() { return TR.pace.told(this.want, this.card, this.direct, this.slow); }
     solve(b, o) {
-      o = o || {}; const n = b.length;
+      o = o || {}; const n = b.length; if (this.quick && (o.anti || ++this.turns > 8)) this.settle(o.anti ? 'friction needs many solves of the same equations' : 'many loads share the same equations');
       if (o.anti) { // unsymmetric tangent: the symmetric half makes a very good preconditioner
         const A = this.A, mul = (x, y) => { TR.la.mul(A, x, y); o.anti(x, y); return y; };
         const pre = this.direct ? (r, z) => { z.set(this.F.solve(r)); } : (r, z) => { z.set(TR.la.pcg(A, r, { tol: 1e-3, maxIter: 400, ...this.where(r.length) }).x); };
         let R = TR.la.gmres(mul, b, { tol: o.tol || 1e-8, maxIter: 80, precond: pre, restart: 40 }); if (!R.ok && R.res > 1e-3) R = TR.la.bicgstab(mul, b, { tol: 1e-6, maxIter: 80, precond: pre, x0: R.x }); this.iters += R.iters; if (R.ok || R.res < 1e-2) return R.x; // else fall back on the symmetric half
       }
-      if (this.direct) return this.F.solve(b);
+      if (this.direct) { if (!this.took) return this.F.solve(b); const t = now(), x = this.F.solve(b); TR.pace.direct(this.A, this.took, now() - t); this.took = 0; return x; }
       if (!n || !norm(b)) return new Float64Array(n);
-      let R = TR.la.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'ic', x0: o.x0, onIter: o.onIter, ...this.where(n) }); this.iters += R.iters; if (R.ok) return R.x;
+      let R = TR.pace.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'ic', x0: o.x0, onIter: o.onIter, hurry: this.quick, ...this.where(n) }); this.iters += R.iters; if (R.ok) return R.x;
+      if (R.gave) { this.settle('the iterative one was slow to settle on this model'); return this.solve(b, Object.assign({}, o, { x0: R.res < 1 ? R.x : undefined })); }
       R = TR.la.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'amg', x0: R.res < 1 ? R.x : undefined, onIter: o.onIter, ...this.where(n) }); this.iters += R.iters; if (R.ok || R.res < 1e-6) return R.x;
-      if (this.est.bytes < limits().spare) { if (this.log) this.log.push(`The iterative solver stalled at ${R.res.toExponential(1)}, so the direct solver took over.`); this.direct = true; this.method = 'direct (sparse)'; this.set(this.A); return this.F.solve(b); }
+      if (this.est.bytes < limits().spare) { if (this.log) this.log.push(`The iterative solver stalled at ${R.res.toExponential(1)}, so the direct solver took over.`); this.direct = true; this.quick = false; this.method = 'direct (sparse)'; this.set(this.A); return this.F.solve(b); }
       TR.fail(`The iterative solver stopped at a relative error of ${R.res.toExponential(1)}.`, 'Badly shaped elements, very thin parts or a part that is barely held slow it down. Refine the mesh there or switch to the direct solver.');
     }
     free() { if (this.F) this.F.free(); this.F = null; if (this.card) this.card.free(); }
@@ -83,8 +90,12 @@
   function stresses(sys, u, hist, T) {
     const at = offsets(sys.mesh), n = at.total, shell = sys.blocks.some((b) => b.E.shell), out = { sig: new Float64Array(6 * n), eps: new Float64Array(6 * n), epeq: null }; if (shell) for (const k of ['sigBot', 'epsBot', 'sigMid', 'epsMid']) out[k] = new Float64Array(6 * n);
     if (hist && sys.blocks.some((b) => plastic(b.mat))) out.epeq = new Float64Array(n);
+    let un = null; // movement three numbers a node, for the blocks the desktop engine does whole
     sys.blocks.forEach((b, bi) => {
-      if (b.rigid) return; const N = b.npe, xe = new Float64Array(3 * N), ue = new Float64Array(b.m), Te = new Float64Array(N), s = new Float64Array(6 * N), e6 = new Float64Array(6 * N), ep = new Float64Array(N), H = hist && hist[bi], ns = H ? H.length / b.ne : 0, o0 = at.get(b.e0);
+      if (b.rigid) return; const s0 = 6 * at.get(b.e0), s1 = s0 + 6 * b.ne * b.npe, Q = hist && hist[bi] ? FE.packedNL(b, T, sys.large) : null, P = hist && hist[bi] || T ? null : FE.packed(b, null, 'S');
+      if (Q && TR.native.elemNlStress(Q, sys.X, b.conn, b.dofs, u, hist[bi], T ? Model.prototype.nodeT.call({ T, sys }) : null, out.sig.subarray(s0, s1), out.eps.subarray(s0, s1), out.epeq ? out.epeq.subarray(s0 / 6, s1 / 6) : null) < 0) return;
+      if (P) { if (!un) { un = new Float64Array(3 * sys.nx); for (let i = 0; i < sys.nx; i++) for (let k = 0; k < Math.min(3, sys.nd[i]); k++) un[3 * i + k] = u[sys.off[i] + k]; } const e = TR.native.elemStress(P, sys.X, b.conn, un, out.sig.subarray(s0, s1), out.eps.subarray(s0, s1)); if (e >= 0) FE.folded(sys, b, e); return; }
+      const N = b.npe, xe = new Float64Array(3 * N), ue = new Float64Array(b.m), Te = new Float64Array(N), s = new Float64Array(6 * N), e6 = new Float64Array(6 * N), ep = new Float64Array(N), H = hist && hist[bi], ns = H ? H.length / b.ne : 0, o0 = at.get(b.e0);
       for (let e = 0; e < b.ne; e++) {
         FE.gather(sys.X, b, e, xe); for (let i = 0; i < b.m; i++) ue[i] = u[b.dofs[e * b.m + i]]; const o = sys.elemO(b, e, T); if (T) { for (let i = 0; i < N; i++) { const q = b.conn[e * N + i]; Te[i] = T[q < sys.nn ? q : sys.twinOf(q)]; } o.Te = Te; o.Tref = b.Tref; } else o.Te = undefined; o.large = sys.large;
         for (const [layer, A, B] of b.E.shell ? [[1, 'sig', 'eps'], [0, 'sigMid', 'epsMid'], [-1, 'sigBot', 'epsBot']] : [[0, 'sig', 'eps']]) {
@@ -146,7 +157,7 @@
       res.sets.push(R); ctx.progress({ phase: 'steps', pct: 0.75 + (0.2 * (k * nsub + j)) / (ends.length * nsub), text: `Load at ${say(t)}` }); void gmax;
     }
     const big = amax(res.sets[res.sets.length - 1].u), size = bbox(sys); if (big > 0.1 * size) sys.warn(`Deformation is ${(100 * big / size).toFixed(0)}% of the size of the model. Turn on large deflection for a trustworthy answer.`);
-    Object.assign(res.stats, { eqs: sys.n, nnz: S.nnz, method: S.method, iters: S.iters, energy, balance: bal, residual: worst }); S.free(); return res;
+    Object.assign(res.stats, { eqs: sys.n, nnz: S.nnz, method: S.method, iters: S.iters, energy, balance: bal, residual: worst }, S.told()); S.free(); return res;
   }
   const iterTalk = (ctx) => { const h = []; return (it, r) => { if (it % 20 === 0) { h.push([it, r]); ctx.progress({ phase: 'iterate', pct: 0.6, text: `Iteration ${it}, error ${r.toExponential(1)}`, series: { residual: h } }); } }; };
   const bbox = (sys) => { const lo = [1e99, 1e99, 1e99], hi = [-1e99, -1e99, -1e99]; for (let i = 0; i < sys.nn; i++) if (sys.nd[i]) for (let k = 0; k < 3; k++) { const v = sys.X[3 * i + k]; if (v < lo[k]) lo[k] = v; if (v > hi[k]) hi[k] = v; } return Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1; };
@@ -190,10 +201,16 @@
       for (let k = 0; k < asm.sets.length && ok; k++) {
         const s = asm.sets[k];
         if (s.block) {
-          const bi = sys.blocks.indexOf(s.block), b = s.block; if (!this.nlb[bi]) continue; const N = b.npe, m = b.m, xe = new Float64Array(3 * N), ue = new Float64Array(m), Te = new Float64Array(N), fe = new Float64Array(m), Ke = want ? new Float64Array(m * m) : null, ns = this.h0[bi].length / b.ne, T = this.T, big = large;
+          const bi = sys.blocks.indexOf(s.block), b = s.block; if (!this.nlb[bi]) continue; const all = FE.packedNL(b, this.T, large);
+          if (all) { // the desktop engine takes the whole block; only the tangents of elements with constrained nodes are made here, by the loop below
+            const e = TR.native.elemNl(all, sys.X, b.conn, b.dofs, u, this.h0[bi], this.h1[bi], this.nodeT(), f, ...(want ? [A.P.blocks[k].eq, A.P.ptr, A.P.idx, A.a, push, kg] : [])); if (e >= 0) { ok = false; this.badElem = [b, e]; break; } if (!want || !asm.sup[k]) continue;
+          }
+          const N = b.npe, m = b.m, xe = new Float64Array(3 * N), ue = new Float64Array(m), Te = new Float64Array(N), fe = new Float64Array(m), Ke = want ? new Float64Array(m * m) : null, ns = this.h0[bi].length / b.ne, T = this.T, big = large;
           for (let e = 0; e < b.ne; e++) {
+            if (all && !asm.sup[k][e]) continue;
             FE.gather(sys.X, b, e, xe); for (let i = 0; i < m; i++) ue[i] = u[b.dofs[e * m + i]]; const eo = sys.elemO(b, e, T); eo.large = big; if (T) { for (let i = 0; i < N; i++) { const q = b.conn[e * N + i]; Te[i] = T[q < sys.nn ? q : sys.twinOf(q)]; } eo.Te = Te; eo.Tref = b.Tref; } else eo.Te = undefined;
             if (TR.el.nl(b.type, xe, ue, this.h0[bi].subarray(e * ns, e * ns + ns), this.h1[bi].subarray(e * ns, e * ns + ns), b.mat, eo, fe, Ke) === false) { ok = false; this.badElem = [b, e]; break; }
+            if (all) { asm.add(A, k, e, Ke, 1); continue; }
             for (let i = 0; i < m; i++) f[b.dofs[e * m + i]] += fe[i]; if (want) { asm.add(A, k, e, Ke, 1); if (push && touches(b.dofs, e * m, m)) times(Ke, b.dofs, e * m, m); }
           }
           b.o.Te = undefined; b.o.large = undefined;
@@ -217,6 +234,8 @@
       if (push) { this.rhs = Float64Array.from(r); const k1 = sys.reduce(kg); for (let i = 0; i < r.length; i++) this.rhs[i] -= k1[i]; } else this.rhs = r;
       this.miss = push ? amax(gd) : 0; for (let i = 0; i < r.length; i++) if (!isFinite(r[i])) return false; return true;
     }
+    /* temperature at every node, copies at a bolt's cut included; null without heat */
+    nodeT() { const T = this.T, sys = this.sys; if (!T) return null; const o = new Float64Array(sys.nx); for (let i = 0; i < o.length; i++) o[i] = T[i < sys.nn ? i : sys.twinOf(i)]; return o; }
     transEq() { const sys = this.sys; if (this._tr && this._trV === sys.version) return this._tr; const t = new Uint8Array(sys.n); for (let d = 0; d < sys.off[sys.nn]; d++) { const e = sys.eqOf[d]; if (e >= 0 && d - sys.off[sys.dofNode[d]] < 3) t[e] = 1; } this._tr = t; this._trV = sys.version; return t; }
     press(asm, A, k, s, u, f, want, times) {
       const sys = this.sys, n = s.n, m = s.m, T = FE.ftable[s.type], x = new Float64Array(3 * n), X0 = sys.X, fe = new Float64Array(m), Ke = want ? new Float64Array(m * m) : null, line = s.type[0] === 'l';
@@ -323,7 +342,7 @@
     if (M.wkF && lastBal) { const app = V.len(lastBal.applied); if (M.wkF > 0.02 * app && app > 0) sys.warn('Tiny helper springs carry a noticeable part of the load. A part isn’t held properly, so check supports and contact.'); }
     if (eStab && eStab > 0.05 * Math.abs(eStrain)) sys.warn(`Stabilization absorbed ${((100 * eStab) / (Math.abs(eStrain) || 1)).toFixed(0)}% of the strain energy. Lower it and compare.`);
     if (!sys.large) { const big = amax(res.sets[res.sets.length - 1].u); if (big > 0.1 * size) sys.warn(`Deformation is ${((100 * big) / size).toFixed(0)}% of the size of the model. Turn on large deflection for a trustworthy answer.`); }
-    Object.assign(res.stats, { eqs: sys.n, nnz: M.S.nnz, method: `Newton-Raphson, ${M.S.method}`, iters: total, substeps: sub, cuts, energy: { strain: eStrain, stabil: eStab, friction: eFric }, balance: lastBal, weakForce: M.wkF || 0 }); M.free(); return res;
+    Object.assign(res.stats, { eqs: sys.n, nnz: M.S.nnz, method: `Newton-Raphson, ${M.S.method}`, iters: total, substeps: sub, cuts, energy: { strain: eStrain, stabil: eStab, friction: eFric }, balance: lastBal, weakForce: M.wkF || 0 }, M.S.told()); M.free(); return res;
   }
   /* pressure that turned with the surface counts as applied load */
   function addPressure(sys, M, u, bal, react) {
