@@ -22,8 +22,9 @@
 namespace cw {
 namespace {
 struct Job { std::atomic<i64> next; i64 n; void (*fn)(void *, i64); void *ctx; };
-/* a job may only go away once nobody is inside its slot */
-struct alignas(64) Slot { std::atomic<Job *> job{nullptr}; std::atomic<int> users{0}; };
+/* A job may only go away once nobody is inside its slot, and until then nobody else may have the slot (taken). Without that a job inside the job
+   could be handed the same slot, and each would wait for the other to leave. */
+struct alignas(64) Slot { std::atomic<Job *> job{nullptr}; std::atomic<int> users{0}; std::atomic<bool> taken{false}; };
 const int SLOTS = 64;
 
 struct Pool {
@@ -83,12 +84,13 @@ struct Pool {
   void run(i64 n, void (*fn)(void *, i64), void *ctx) {
     Job j; j.next.store(0, std::memory_order_relaxed); j.n = n; j.fn = fn; j.ctx = ctx;
     int s = 0;
-    for (; s < SLOTS; s++) { Job *none = nullptr; if (!slot[s].job.load(std::memory_order_relaxed) && slot[s].job.compare_exchange_strong(none, &j)) break; }
+    for (; s < SLOTS; s++) if (!slot[s].taken.load(std::memory_order_relaxed) && !slot[s].taken.exchange(true)) { slot[s].job.store(&j); break; }
     if (s < SLOTS) { gen.fetch_add(1); if (sleepers.load() > 0) { { std::lock_guard<std::mutex> lk(mu); } cv.notify_all(); } }
     work(&j);
     if (s == SLOTS) return;
     slot[s].job.store(nullptr);
     for (int k = 0; slot[s].users.load() > 0; k++) { if (k < 4000) relax(); else std::this_thread::yield(); }
+    slot[s].taken.store(false);
   }
 };
 /* never destroyed: the process may exit while workers sleep */

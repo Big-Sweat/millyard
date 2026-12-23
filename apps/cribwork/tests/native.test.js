@@ -39,6 +39,10 @@ const seeded = (n, s) => { const v = new Float64Array(n); for (let i = 0; i < n;
   { // the same answer on any number of threads
     const run = (t) => { la.threads(t); const F = la.factor(B.K), x = F.solveMany(rhs); F.free(); return x; }, a = run(1), b = run(2), c = run(5); la.threads(T);
     ok(a.every((v, i) => diff(b[i], v) < 1e-13 && diff(c[i], v) < 1e-13), 'one, two and five threads agree, ' + Math.max(...a.map((v, i) => diff(c[i], v))).toExponential(1)); }
+  { // many more threads than cores, over and over: a hang here means threads are waiting for each other
+    const { Worker } = require('worker_threads'), dog = new Worker("setTimeout(() => { require('fs').writeSync(1, 'FAIL the engine stopped responding\\n'); process.kill(process.pid, 'SIGKILL'); }, 120000)", { eval: true }); dog.unref();
+    let worst = 0; const x0 = la.factor(B.K).solve(B.b); for (let k = 0; k < 24; k++) { la.threads([5, 8, 3, 12][k & 3]); const F = la.factor(B.K); worst = Math.max(worst, diff(F.solve(B.b), x0)); F.free(); } la.threads(T); await dog.terminate();
+    ok(worst < 1e-13, '24 solves with up to 12 threads, largest difference ' + worst.toExponential(1)); }
   { // conjugate gradients
     for (const precond of ['ic', 'jacobi']) { const [w, x] = both(() => { let seen = 0; const r = la.pcg(B.K, B.b, { tol: 1e-9, precond, onIter: () => { seen++; } }); r.seen = seen; return r; }); ok(x.ok && diff(x.x, w.x) < 1e-6 && x.seen === x.iters && x.iters < 2 * w.iters, 'conjugate gradients, ' + precond + ': ' + x.iters + ' steps (browser ' + w.iters + '), difference ' + diff(x.x, w.x).toExponential(1)); }
     const H = la.matrix(la.pattern(6000, [{ ne: 5999, m: 2, eq: Int32Array.from({ length: 11998 }, (_, i) => (i + 1) >> 1) }])); for (let e = 0; e < 5999; e++) H.addElem(0, e, [1, -1, -1, 1]); for (let i = 0; i < 6000; i++) H.addDiag(i, 0.001);
