@@ -84,7 +84,8 @@ jobs:
       - name: Make the release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          (cd files && sha256sum * > SHA256SUMS.txt)
+          mkdir all && find files -type f -exec mv -t all {} + && mv all/* files/ && find files -mindepth 1 -type d -empty -delete  # they come in a folder per app
+          (cd files && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           # a release made on the website already exists by now, and only needs its files
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --title "Millyard ${GITHUB_REF_NAME#v}" --prerelease --notes ''
           gh release upload "$GITHUB_REF_NAME" files/* --clobber
