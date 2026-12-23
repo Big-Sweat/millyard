@@ -44,7 +44,7 @@ const icon = path.join(__dirname, 'icons', id + '.png'); if (fs.existsSync(icon)
 
 const name = info.name + '-${version}-${os}-${arch}.${ext}';
 fs.writeFileSync(path.join(__dirname, 'builder.json'), JSON.stringify({
-  appId: info.appId, productName: info.name, executableName: id, copyright: 'Copyright © 2026 the Millyard contributors', artifactName: name, asar: true, npmRebuild: false,
+  appId: info.appId, productName: info.name, executableName: id, copyright: 'Copyright © 2026 the Millyard contributors', artifactName: name, asar: true, npmRebuild: false, publish: null,
   extraMetadata: { name: id, productName: info.name, description: info.about, homepage: 'https://github.com/Big-Sweat/millyard', desktopName: id + '.desktop' },
   directories: { output: 'out/' + id, buildResources: 'icons' }, files: ['main.js', 'preload.js', 'icon.png', 'app/**/*', '!app/native/**'],
   extraResources: has ? [{ from: 'native', to: 'native' }] : [], fileAssociations: info.files.map((f) => ({ ext: f.ext, name: f.name, role: f.role })),
