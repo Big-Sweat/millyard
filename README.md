@@ -55,6 +55,20 @@ Every change is checked against published benchmarks and hand solutions. A few o
 
 The FV52 gap comes from how the edges are held. The rest are in [`apps/cribwork/tests/verify`](apps/cribwork/tests/verify), with sources.
 
+### How fast is it?
+
+The desktop app solves on every core, and on the graphics card when the model is large enough to gain from it. The browser version has one core, plus the graphics card where the browser allows it.
+
+One load on a solid block with 174,960 equations, iterative solver, measured on GitHub's Apple silicon test machine (3 cores and a virtual graphics chip):
+
+| Solving on | Time |
+|---|---|
+| One core, as in a browser | 10.7 s |
+| Graphics chip | 4.5 s |
+| All 3 cores, desktop app | 0.85 s |
+
+**Test the speed** in Preferences runs the same comparison on your computer.
+
 ### What it can't do yet
 
 No layered composites, creep, crack growth, acoustics, electromagnetics, cyclic symmetry or submodels. It doesn't read native CAD files or other programs' project files. Triangle shells are weak on thin curved parts, so prefer quads.
