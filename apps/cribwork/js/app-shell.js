@@ -76,8 +76,10 @@
     const hot = window.claude && window.claude.hot && window.claude.hot.data, kept = (await app.restore()) || (hot && hot.doc ? { doc: hot.doc, assets: {} } : null);
     try { if (window.claude && window.claude.hot && window.claude.hot.snapshot) window.claude.hot.snapshot(() => ({ doc: app.doc })); } catch (e) { /* not hosted */ }
     app.go('analyze');
+    /* index.html#start=quick opens in that workspace, now or later: the launcher starts them this way */
+    const start = () => { const m = /[#&]start=([a-z-]+)/.exec(location.hash); if (!m) return; history.replaceState(null, '', location.pathname + location.search); if (m[1] !== app.ws) app.go(m[1]); }; addEventListener('hashchange', start);
     if (kept) { app.load(kept.doc, { assets: kept.assets }); A.select(app.doc.analyses[0] ? app.doc.analyses[0].id : 'g:geometry'); }
     else if (TR.examples && TR.examples.length) A.files.example(TR.examples[0], true);
-    app.emit('ready');
+    start(); app.emit('ready');
   };
 })();

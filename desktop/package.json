@@ -8,13 +8,16 @@
   "homepage": "https://github.com/Big-Sweat/millyard",
   "main": "main.js",
   "scripts": {
+    "start": "node build.js millyard && electron .",
     "prepare-app": "node build.js",
-    "start": "node build.js && electron .",
-    "dist": "node build.js && electron-builder --config builder.json --publish never"
+    "pack": "node pack.js",
+    "dist": "node build.js millyard && electron-builder --config builder.json --publish never"
   },
   "devDependencies": {
     "@fontsource/barlow": "^5.2.0",
     "@fontsource/barlow-semi-condensed": "^5.2.0",
+    "@fontsource/big-shoulders": "^5.2.0",
+    "@fontsource/ibm-plex-mono": "^5.2.0",
     "electron": "^45.8.0",
     "electron-builder": "^26.18.0"
   }

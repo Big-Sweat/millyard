@@ -8,3 +8,4 @@ desktop/icon.png
 **/dist/
 *.log
 .DS_Store
+desktop/prebuilds/

@@ -14,8 +14,10 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - name: Every script parses
-        run: find apps -name '*.js' -not -path '*/node_modules/*' -print0 | xargs -0 -n1 node --check
+        run: find apps desktop -name '*.js' -not -path '*/node_modules/*' -print0 | xargs -0 -n1 node --check
       - name: Module tests
         run: node apps/cribwork/tests/all.js
+      - name: The launcher, without a window
+        run: node desktop/test.js
       - name: Benchmarks
         run: node apps/cribwork/tests/verify/run.js

@@ -1,13 +1,29 @@
 {
+  "millyard": {
+    "name": "Millyard", "appId": "org.millyard.launcher", "native": false, "launcher": true,
+    "about": "Gets, updates and starts the Millyard programs",
+    "open": ["cribwork", "step", "stp", "stl", "3mf", "inp", "cdb", "dat", "bdf", "k", "msh"],
+    "files": [{ "ext": "cribwork", "name": "Cribwork project", "role": "Editor" }]
+  },
   "cribwork": {
     "name": "Cribwork", "appId": "org.millyard.cribwork", "native": true,
+    "question": "Will it hold?",
     "about": "Stress, vibration, heat, buckling and impact analysis",
+    "color": "#a63a24",
+    "tools": [
+      { "id": "analyze", "name": "Analyze", "about": "The full tool, step by step" },
+      { "id": "quick", "name": "Quick", "about": "Push and pull a shape and watch the stress change" },
+      { "id": "impact", "name": "Impact", "about": "Drops, crashes and projectiles" },
+      { "id": "commands", "name": "Commands", "about": "Typed commands and scripts" }
+    ],
     "open": ["cribwork", "step", "stp", "stl", "3mf", "inp", "cdb", "dat", "bdf", "k"],
     "files": [{ "ext": "cribwork", "name": "Cribwork project", "role": "Editor" }]
   },
   "rillwork": {
     "name": "Rillwork", "appId": "org.millyard.rillwork", "native": false,
-    "about": "Flow and heat simulation",
+    "question": "How does it flow?",
+    "about": "Air and liquid flow, with heat",
+    "color": "#175e69",
     "open": ["msh", "stl"], "files": []
   }
 }

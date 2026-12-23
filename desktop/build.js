@@ -1,9 +1,9 @@
 /* Puts one app from ../apps into ./app with everything it needs to run offline, and writes the installer settings.
-   node build.js [cribwork|rillwork]     or set APP=... */
+   node build.js [cribwork|rillwork|millyard]     or set APP=...     millyard is the launcher */
 const fs = require('fs'), path = require('path');
 const id = process.argv[2] || process.env.APP || 'cribwork', all = JSON.parse(fs.readFileSync(path.join(__dirname, 'apps.json'), 'utf8')), info = all[id];
 if (!info) { console.error('No app called ' + id + '. Choose from: ' + Object.keys(all).join(', ')); process.exit(1); }
-const src = path.join(__dirname, '..', 'apps', id), out = path.join(__dirname, 'app');
+const src = info.launcher ? path.join(__dirname, 'launcher') : path.join(__dirname, '..', 'apps', id), out = path.join(__dirname, 'app');
 fs.rmSync(out, { recursive: true, force: true }); fs.mkdirSync(out, { recursive: true });
 
 /* the app's own files: everything the page loads, nothing used only for development */
@@ -27,9 +27,10 @@ for (const [family, weights] of want) {
 fs.writeFileSync(path.join(out, 'fonts', 'fonts.css'), css);
 html = html.replace(/<link[^>]+fonts\.(googleapis|gstatic)\.com[^>]*>\s*/g, '').replace('</head>', '<link rel="stylesheet" href="fonts/fonts.css">\n</head>');
 /* files double-clicked in the file manager arrive as if they had been dropped on the page */
-html = html.replace('</body>', `<script>if (window.shellApp) window.shellApp.onOpen((name, bytes) => { const d = new DataTransfer(); d.items.add(new File([bytes], name)); window.dispatchEvent(new DragEvent('drop', { dataTransfer: d, bubbles: true, cancelable: true })); });</script>\n</body>`);
+if (!info.launcher) html = html.replace('</body>', `<script>if (window.shellApp) window.shellApp.onOpen((name, bytes) => { const d = new DataTransfer(); d.items.add(new File([bytes], name)); window.dispatchEvent(new DragEvent('drop', { dataTransfer: d, bubbles: true, cancelable: true })); });</script>\n</body>`);
 fs.writeFileSync(path.join(out, 'index.html'), html);
-fs.writeFileSync(path.join(out, 'shell.json'), JSON.stringify({ id, name: info.name, native: info.native, open: info.open }, null, 1));
+fs.writeFileSync(path.join(out, 'shell.json'), JSON.stringify({ id, name: info.name, about: info.about, appId: info.appId, native: info.native, launcher: !!info.launcher, open: info.open, tools: info.tools }, null, 1));
+if (info.launcher) { fs.copyFileSync(path.join(__dirname, 'apps.json'), path.join(out, 'apps.json')); copy(path.join(__dirname, 'icons'), path.join(out, 'icons')); }
 
 /* the multi-core engine, built beforehand in the app's own folder */
 const native = path.join(src, 'desktop', 'native'), built = path.join(native, 'build', 'Release'); let has = false;
@@ -40,16 +41,16 @@ if (info.native && fs.existsSync(built)) {
   copy(to, path.join(out, 'native')); // for `npm start`
 }
 if (info.native && !has) console.warn('The multi-core engine isn’t built, so this copy runs on one core. See apps/' + id + '/desktop/native.');
-const icon = path.join(__dirname, 'icons', id + '.png'); if (fs.existsSync(icon)) fs.copyFileSync(icon, path.join(__dirname, 'icon.png'));
+const icon = path.join(__dirname, 'icons', id + '.png'); if (fs.existsSync(icon)) { fs.copyFileSync(icon, path.join(__dirname, 'icon.png')); fs.copyFileSync(icon, path.join(out, 'icon.png')); }
 
 const name = info.name + '-${version}-${os}-${arch}.${ext}';
 fs.writeFileSync(path.join(__dirname, 'builder.json'), JSON.stringify({
   appId: info.appId, productName: info.name, executableName: id, copyright: 'Copyright © 2026 the Millyard contributors', artifactName: name, asar: true, npmRebuild: false, publish: null,
   extraMetadata: { name: id, productName: info.name, description: info.about, homepage: 'https://github.com/Big-Sweat/millyard', desktopName: id + '.desktop' },
-  directories: { output: 'out/' + id, buildResources: 'icons' }, files: ['main.js', 'preload.js', 'icon.png', 'app/**/*', '!app/native/**'],
+  directories: { output: 'out/' + id, buildResources: 'icons' }, files: ['main.js', 'programs.js', 'zip.js', 'preload.js', 'icon.png', ...(info.launcher ? ['preload-launcher.js', 'launcher-test.js'] : []), 'app/**/*', '!app/native/**'],
   extraResources: has ? [{ from: 'native', to: 'native' }] : [], fileAssociations: info.files.map((f) => ({ ext: f.ext, name: f.name, role: f.role })),
-  win: { target: ['nsis', 'zip'], icon: 'icons/' + id + '.png' }, nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true, shortcutName: info.name },
-  mac: { target: ['dmg', 'zip'], category: 'public.app-category.developer-tools', icon: 'icons/' + id + '.png', identity: '-', hardenedRuntime: false, gatekeeperAssess: false }, // '-' signs it for this machine only: Apple silicon refuses to start anything without a signature
-  linux: { target: ['AppImage', 'deb'], syncDesktopName: true, category: 'Science', icon: 'icons/' + id + '.png', maintainer: 'Millyard contributors <noreply@users.noreply.github.com>', synopsis: info.about }
+  win: { target: ['nsis'], icon: 'icons/' + id + '.png' }, nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true, shortcutName: info.name },
+  mac: { target: ['dmg'], category: 'public.app-category.developer-tools', icon: 'icons/' + id + '.png', identity: '-', hardenedRuntime: false, gatekeeperAssess: false }, // '-' signs it for this machine only: Apple silicon refuses to start anything without a signature
+  linux: { target: info.launcher ? ['AppImage', 'deb'] : ['AppImage'], syncDesktopName: true, category: 'Science', icon: 'icons/' + id + '.png', maintainer: 'Millyard contributors <noreply@users.noreply.github.com>', synopsis: info.about }
 }, null, 2));
 console.log(info.name + ' is ready in desktop/app' + (has ? ', with the multi-core engine.' : '.'));

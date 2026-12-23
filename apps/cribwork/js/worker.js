@@ -29,7 +29,7 @@
   self.TR_JS = here; // files that load more of their own (the CAD reader) look here
   for (const f of files) try { importScripts(here + f + '.js'); } catch (e) { missing.push(f); if (!/failed to load|NetworkError/i.test(String(e))) console.warn('worker: ' + f + '.js: ' + e); }
   const TR = self.TR;
-  (TR.jobs = TR.jobs || {}).speed = async (args, ctx) => ({ out: { rows: await TR.speedTest(async (p) => { ctx.progress(p); await ctx.tick(); }, args.opts), info: TR.la.info ? TR.la.info() : null } });
+  (TR.jobs = TR.jobs || {}).speed = async (args, ctx) => ({ out: { rows: await TR.speedTest(async (p) => { ctx.progress(p); await ctx.tick(); }, args.opts), info: TR.la.info ? TR.la.info() : null, card: TR.gpu && TR.gpu.info ? TR.gpu.info() : null } });
 
   /* ---------- what is being held ---------- */
   const K = { assets: {}, geom: null, geomKey: '', mesh: null, meshKey: '', results: {} };

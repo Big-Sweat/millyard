@@ -11,5 +11,7 @@ These parts come from other people and keep their own licenses:
   apps/rillwork/delaunator.min.js         Delaunator by Mapbox. ISC License.
                                           Source: https://github.com/mapbox/delaunator
   Barlow fonts (desktop builds only)      The Barlow Project Authors. SIL Open Font License 1.1.
+  Big Shoulders font (desktop builds)     The Big Shoulders Project Authors. SIL Open Font License 1.1.
+  IBM Plex Mono font (desktop builds)     IBM Corp. SIL Open Font License 1.1.
 
 Product names mentioned for file compatibility belong to their owners. Millyard is not affiliated with or endorsed by any of them.

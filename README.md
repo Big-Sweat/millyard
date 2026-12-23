@@ -11,7 +11,9 @@ Engineering simulation that runs on your own computer, free and open source.
 
 ## Get it
 
-**[Download for Windows, Mac or Linux](https://github.com/Big-Sweat/millyard/releases)**. There's a separate Mac build for Apple silicon. The first start shows a security warning because the builds aren't signed yet. The release page says how to get past it.
+**[Download Millyard for Windows, Mac or Linux](https://github.com/Big-Sweat/millyard/releases)**. It's a small launcher that installs, updates and opens the programs. There's a separate Mac build for Apple silicon. The first start shows a security warning because it isn't signed yet. The release page says how to get past it.
+
+![The Millyard launcher with Cribwork and Rillwork installed](docs/images/millyard.png)
 
 **Or run it in a browser**, with nothing to install except [Node](https://nodejs.org):
 

@@ -17,7 +17,7 @@ jobs:
           - { os: ubuntu-22.04, label: linux-x64, flags: --linux --x64 }
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     defaults: { run: { shell: bash } }
     env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
     steps:
@@ -36,6 +36,22 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         working-directory: desktop
         run: npm version --no-git-tag-version --allow-same-version "${GITHUB_REF_NAME#v}"
+      - name: Build the launcher and the program packages
+        working-directory: desktop
+        run: |
+          TAG=$(node -p 'process.platform + "-" + process.arch'); mkdir -p "prebuilds/$TAG" && cp ../apps/cribwork/desktop/native/build/Release/cribwork.node "prebuilds/$TAG/"
+          node test.js && node pack.js "$RUNNER_TEMP/packages"
+          node build.js millyard && npx electron-builder --config builder.json --publish never ${{ matrix.flags }}
+      - name: Install both programs with the launcher, open them, remove one
+        working-directory: desktop/out/millyard
+        run: |
+          case "${{ runner.os }}" in
+            Windows) T=$(cygpath -m "$RUNNER_TEMP"); ./win-unpacked/millyard.exe --self-test "--source=$T/packages" "--home=$T/yard" > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+            macOS) "$(ls -d mac*/Millyard.app | head -1)/Contents/MacOS/millyard" --self-test "--source=$RUNNER_TEMP/packages" "--home=$RUNNER_TEMP/yard" > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+            Linux) sudo apt-get install -y xvfb > /dev/null; xvfb-run -a ./linux-unpacked/millyard --no-sandbox --self-test "--source=$RUNNER_TEMP/packages" "--home=$RUNNER_TEMP/yard" > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+          esac
+          grep SELF-TEST "$RUNNER_TEMP/self.log" || { tail -40 "$RUNNER_TEMP/self.log"; exit 1; }
+          grep -q 'SELF-TEST {"ok":true' "$RUNNER_TEMP/self.log"
       - name: Build Cribwork
         working-directory: desktop
         run: node build.js cribwork && npx electron-builder --config builder.json --publish never ${{ matrix.flags }}
@@ -45,10 +61,10 @@ jobs:
           case "${{ runner.os }}" in
             Windows) ./win-unpacked/cribwork.exe --self-test --speed > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
             macOS) "$(ls -d mac*/Cribwork.app | head -1)/Contents/MacOS/cribwork" --self-test --speed > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
-            Linux) sudo apt-get install -y xvfb > /dev/null; xvfb-run -a ./linux-unpacked/cribwork --no-sandbox --self-test --speed > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+            Linux) xvfb-run -a ./linux-unpacked/cribwork --no-sandbox --self-test --speed > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
           esac
           grep SELF-TEST "$RUNNER_TEMP/self.log" || { tail -40 "$RUNNER_TEMP/self.log"; exit 1; }
-          grep -q '"ok":true' "$RUNNER_TEMP/self.log"
+          grep -q 'SELF-TEST {"ok":true' "$RUNNER_TEMP/self.log"
       - name: Build Rillwork
         working-directory: desktop
         run: node build.js rillwork && npx electron-builder --config builder.json --publish never ${{ matrix.flags }}
@@ -61,17 +77,18 @@ jobs:
             Linux) xvfb-run -a ./linux-unpacked/rillwork --no-sandbox --self-test > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
           esac
           grep SELF-TEST "$RUNNER_TEMP/self.log" || { tail -40 "$RUNNER_TEMP/self.log"; exit 1; }
-          grep -q '"ok":true' "$RUNNER_TEMP/self.log"
+          grep -q 'SELF-TEST {"ok":true' "$RUNNER_TEMP/self.log"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.label }}
+          name: installers-${{ matrix.label }}
           path: |
             desktop/out/*/*.exe
             desktop/out/*/*.dmg
-            desktop/out/*/*.zip
             desktop/out/*/*.AppImage
             desktop/out/*/*.deb
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with: { name: "engine-${{ matrix.label }}", path: desktop/prebuilds, if-no-files-found: error }
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -79,14 +96,21 @@ jobs:
     permissions: { contents: write }
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
       - uses: actions/download-artifact@v4
-        with: { path: files, merge-multiple: true }
+        with: { path: files, pattern: installers-*, merge-multiple: true }
+      - uses: actions/download-artifact@v4
+        with: { path: desktop/prebuilds, pattern: engine-*, merge-multiple: true }
+      - name: Make the program packages, with every system's engine in them
+        working-directory: desktop
+        run: npm install --no-audit --no-fund --ignore-scripts && node pack.js ../packages "$GITHUB_REF_NAME" && ls prebuilds/*
       - name: Make the release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          mkdir all && find files -type f -exec mv -t all {} + && mv all/* files/ && find files -mindepth 1 -type d -empty -delete  # they come in a folder per app
-          (cd files && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          # a release made on the website already exists by now, and only needs its files
+          mkdir all && find files -type f -exec mv -t all {} + && mv packages/* all/  # the installers come in a folder per app
+          (cd all && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          # a release made on the website already exists by now, and only needs its files. The catalog goes last: launchers look for it.
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --title "Millyard ${GITHUB_REF_NAME#v}" --prerelease --notes ''
-          gh release upload "$GITHUB_REF_NAME" files/* --clobber
+          mv all/catalog.json . && gh release upload "$GITHUB_REF_NAME" all/* --clobber && gh release upload "$GITHUB_REF_NAME" catalog.json --clobber
           gh release edit "$GITHUB_REF_NAME" --title "Millyard ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md --prerelease

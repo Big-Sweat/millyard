@@ -21,13 +21,17 @@ cd apps/cribwork/desktop/native && npm install && npx node-gyp rebuild   # the m
 cd ../../../../desktop && npm install && npm start
 ```
 
+That opens the launcher. To run a program from your copy instead: `node build.js cribwork && npx electron .`
+
+**Adding a program:** put it in `apps/<name>` as plain web files with an `index.html`, describe it in `desktop/apps.json`, and add an icon to `desktop/icons`. The launcher offers it from the next release on.
+
 ## Where things are
 
 | Folder | What's in it |
 |---|---|
 | `apps/cribwork` | Stress, vibration, heat, buckling and impact. `CONTRACT.md` explains how its parts fit together: read it before changing the solver. |
 | `apps/rillwork` | Flow and heat transfer |
-| `desktop` | The shell that turns either app into a desktop program, and the installer settings |
+| `desktop` | The launcher, the shell the programs run in, and the installer settings |
 
 ## Before you open a pull request
 

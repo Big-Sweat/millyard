@@ -309,8 +309,9 @@
   }
   /* The test itself runs in the worker (js/speed.js). Shown: how many equations a second each engine gets through on the larger block. */
   if (!TR.speedTest) TR.speedTest = async (o) => {
-    const { rows } = await app.rpc('speed', { opts: { tests: ['iterative'] } }, o && o.progress), big = rows.filter((r) => r.model === 'large' && r.seconds), at = (e) => { const r = big.find((x) => x.engine === e); return r ? { value: r.eqs / r.seconds / 1000, cores: r.engine === 'native' ? r.threads : 0 } : null; };
-    return { one: at('wasm'), all: at('native'), gpu: at('gpu'), unit: 'thousand equations/s' };
+    const { rows, card } = await app.rpc('speed', { opts: { tests: ['iterative'] } }, o && o.progress), big = rows.filter((r) => r.model === 'large' && r.seconds), at = (e) => { const r = big.find((x) => x.engine === e); return r ? { value: r.eqs / r.seconds / 1000, cores: r.engine === 'native' ? r.threads : 0 } : null; };
+    const g = at('gpu'); if (g && card && card.name) g.name = card.vendor && !card.name.toLowerCase().includes(card.vendor.toLowerCase()) ? card.vendor + ' ' + card.name : card.name; // laptops have two graphics chips: this says which one answered
+    return { one: at('wasm'), all: at('native'), gpu: g, unit: 'thousand equations/s' };
   };
   /* js/speed.js gives {one, all, gpu} or a list; each entry a number or {value, unit, label, cores, name} */
   function speedBox() {

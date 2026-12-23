@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
+<title>Millyard</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Big+Shoulders:wght@800">
+<link rel="stylesheet" href="launcher.css">
+</head>
+<body>
+<header>
+  <img src="icon.png" alt="" width="58" height="58">
+  <h1>Millyard</h1>
+  <div class="acts">
+    <button type="button" id="check">Check for updates</button>
+    <button type="button" id="all" class="strong" hidden>Update all</button>
+  </div>
+</header>
+<p id="note" role="status" hidden></p>
+<main id="list"></main>
+<footer>
+  <span id="when"></span>
+  <label><input type="checkbox" id="auto"> Check for updates by itself</label>
+  <button type="button" id="page" class="link">Project page</button>
+</footer>
+<div id="menu" role="menu" hidden></div>
+<script src="pictures.js"></script>
+<script src="launcher.js"></script>
+</body>
+</html>
