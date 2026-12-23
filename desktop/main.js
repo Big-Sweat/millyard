@@ -10,6 +10,7 @@ app.setName(info.name);
 /* use the whole computer: the fast graphics card, WebGPU, and as much memory as is sensible */
 app.commandLine.appendSwitch('force_high_performance_gpu');
 app.commandLine.appendSwitch('enable-unsafe-webgpu');
+for (const s of ['disable-component-update', 'disable-background-networking', 'no-pings']) app.commandLine.appendSwitch(s); // the program never calls out by itself
 if (process.platform === 'linux') app.commandLine.appendSwitch('enable-features', 'Vulkan');
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=' + Math.max(4096, Math.floor((os.totalmem() / 1048576) * 0.75)));
 const native = path.join(app.isPackaged ? process.resourcesPath : path.join(root), 'native');

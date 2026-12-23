@@ -26,7 +26,7 @@
     f('stabil', 'Stabilization damping', 'num', 0, { tip: 'Small artificial damping for parts that would otherwise slide off or snap. 0 is off. The energy it absorbs is reported.' })
   ];
   const solverF = [
-    f('solver', 'Equation solver', 'opt', 'auto', { opts: [['auto', 'Automatic'], ['direct', 'Direct (sparse)'], ['iterative', 'Iterative (PCG)']], aka: 'sparse pcg' }),
+    f('solver', 'Equation solver', 'opt', 'auto', { opts: [['auto', 'Automatic'], ['direct', 'Direct (sparse)'], ['iterative', 'Iterative (PCG)'], ['gpu', 'Graphics card']], aka: 'sparse pcg gpu graphics card cuda' }),
     f('weak', 'Weak springs', 'opt', 'off', { opts: [['off', 'Off'], ['on', 'On'], ['auto', 'Only if the model can move freely']] }),
     f('inertiaRelief', 'Inertia relief', 'bool', false)
   ];

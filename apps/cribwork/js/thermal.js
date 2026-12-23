@@ -414,23 +414,28 @@
 
   /* linear solver with a kept factorization */
   function Solver(H, ctx) {
-    const s = H.an.set.solver || 'auto'; let F = null, As = null, iter = s === 'iterative', own = null;
-    if (s === 'auto') { const est = TR.la.estimate ? TR.la.estimate(H.P) : null, bytes = est && (est.bytes || est.mem || (est.nnzL || est.nnz || 0) * 8); iter = bytes ? bytes > 1.6e9 : H.nn > 250000; }
+    const s = H.an.set.solver || 'auto'; let F = null, As = null, iter = s === 'iterative', own = null; const card = TR.gpu ? new TR.gpu.Card(s, (t) => H.W.push(t)) : null;
+    const pick = () => { if (picked) return; picked = true; if (s !== 'auto' && s !== 'gpu') return; const est = TR.la.estimate ? TR.la.estimate(H.P) : null, bytes = est && (est.bytes || est.mem || (est.nnzL || est.nnz || 0) * 8); iter = bytes ? bytes > 1.6e9 : H.nn > 250000; }; let picked = false;
     return {
-      get method() { return iter ? 'iterative' : 'direct'; }, its: 0, facts: 0,
+      get method() { return card && (card.on || card.used) ? 'graphics card' : iter ? 'iterative' : 'direct'; }, its: 0, facts: 0,
       async set(A, o) {
-        As = constrain(H, A, o, As); own = o;
-        if (!iter) { F = F && F.refactor ? F.refactor(As) || F : TR.la.factor(As, { order: 'auto' }); this.facts++; await ctx.tick(); }
+        As = constrain(H, A, o, As); own = o; if (card && (await card.take(As, { scalar: true, coords: H.X }))) { this.facts++; return; }
+        this.own();
+        await ctx.tick();
       },
-      solve(r) {
+      own() { // on the processor
+        pick(); if (!iter) { F = F && F.refactor ? F.refactor(As) || F : TR.la.factor(As, { order: 'auto' }); this.facts++; }
+      },
+      async solve(r) {
         for (let i = 0; i < r.length; i++) if (own[i]) r[i] = 0;
+        if (card && card.on) { const n0 = card.iters, x = await card.solve(r, { tol: 1e-10, tick: ctx.tick }); this.its += card.iters - n0; if (x) return x; this.own(); }
         if (!iter) return F.solve(r);
         const q = TR.la.pcg(As, r, { tol: 1e-10, maxIter: 5000, precond: 'ic' });
         this.its += q.iters || 0;
         if (!q.ok) TR.fail('The equation solver did not reach its tolerance.', 'Try the direct solver, or a mesh with better shaped elements.');
         return q.x;
       },
-      free() { if (F && F.free) F.free(); }
+      free() { if (F && F.free) F.free(); if (card) card.free(); }
     };
   }
 
@@ -479,7 +484,7 @@
         J.a.set(Kc.a); J.axpy(1, B); if (step) { if (th !== 1) for (let k = 0; k < J.a.length; k++) J.a[k] *= th; J.axpy(step.a0, C); }
         await sol.set(J, own); st.jKey = key; st.ownKey = own.key;
       }
-      const d = sol.solve(r); let mx = 0, s = 1;
+      const d = await sol.solve(r); let mx = 0, s = 1;
       for (let i = 0; i < nn; i++) mx = Math.max(mx, Math.abs(d[i]));
       if (!isFinite(mx)) TR.fail('The heat solution broke down.', 'Check that every part has a conductivity and that nothing is left without a temperature reference.');
       /* radiation is steep: never let one step more than double or halve an absolute temperature */

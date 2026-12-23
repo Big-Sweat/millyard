@@ -1,0 +1,14 @@
+{
+  "name": "cribwork-native",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Multi-core solvers for the Cribwork desktop app",
+  "main": "index.js",
+  "gypfile": true,
+  "scripts": {
+    "install": "node -e \"process.exit(0)\"",
+    "build": "node-gyp rebuild",
+    "bench": "node bench.js"
+  },
+  "binary": { "napi_versions": [8] }
+}

@@ -22,11 +22,14 @@
 (function () {
   'use strict';
   const here = self.TR_BASE || self.location.href.replace(/[^/]*$/, '');
-  const files = 'base schema la-wasm la elements materials fe statics contact dynamics thermal topo explicit-wasm explicit post fatigue geom step fem-asset io deck-k deck-apdl mesh-surf mesh-tet mesh-map mesh quick-wasm quick script'.split(' ');
+  const files = 'base schema la-wasm la gpu elements materials fe statics contact dynamics thermal topo explicit-wasm explicit post fatigue geom step fem-asset io deck-k deck-apdl mesh-surf mesh-tet mesh-map mesh quick-wasm quick script speed'.split(' ');
   const missing = [];
+  /* in the desktop app the shell says where the multi-core engine is; js/la.js picks it up from here */
+  if (typeof process === 'object' && process.env && process.env.SHELL_NATIVE) self.CRIBWORK_NATIVE = process.env.SHELL_NATIVE;
   self.TR_JS = here; // files that load more of their own (the CAD reader) look here
   for (const f of files) try { importScripts(here + f + '.js'); } catch (e) { missing.push(f); if (!/failed to load|NetworkError/i.test(String(e))) console.warn('worker: ' + f + '.js: ' + e); }
   const TR = self.TR;
+  (TR.jobs = TR.jobs || {}).speed = async (args, ctx) => ({ out: { rows: await TR.speedTest(async (p) => { ctx.progress(p); await ctx.tick(); }, args.opts), info: TR.la.info ? TR.la.info() : null } });
 
   /* ---------- what is being held ---------- */
   const K = { assets: {}, geom: null, geomKey: '', mesh: null, meshKey: '', results: {} };

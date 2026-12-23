@@ -15,7 +15,7 @@ Read `js/base.js` and `js/schema.js` first. They are the source of truth for ele
 - Finish with a SHORT report (under 250 words): what works with measured numbers, what doesn't, any contract deviations. Do not paste code.
 
 ## Load order
-base, schema, la-wasm, la, elements, materials, fe, statics, contact, dynamics, thermal, topo, explicit-wasm, explicit, post, fatigue, geom, step, fem-asset, io, deck-k, deck-apdl, mesh-surf, mesh-tet, mesh-map, mesh, quick-wasm, quick, (worker.js loads all of those, each in a try so a missing file is only a warning) ; page: base, schema, view, app files, then script, impact-ui, quick-ui, script-ui.
+base, schema, la-wasm, la, gpu, elements, materials, fe, statics, contact, dynamics, thermal, topo, explicit-wasm, explicit, post, fatigue, geom, step, fem-asset, io, deck-k, deck-apdl, mesh-surf, mesh-tet, mesh-map, mesh, quick-wasm, quick, (worker.js loads all of those, each in a try so a missing file is only a warning) ; page: base, schema, view, app files, then script, impact-ui, quick-ui, script-ui.
 `tests/load.js` loads whichever of these exist, so partial states work.
 
 ## Files and owners

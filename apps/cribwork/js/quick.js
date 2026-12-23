@@ -133,10 +133,13 @@
   };
 
   /* ================================================ the WASM side ================================================ */
-  let X = null, loading = null, buf = null;
+  let X = null, loading = null, buf = null, onAll = false; // onAll: X is the desktop app's engine, the same solver on all cores
   Q.ready = function () {
-    if (X) return Promise.resolve(Q);
+    const all = !!TR.native && TR.la.backend === 'native';
+    if (X && all === onAll) return Promise.resolve(Q);
+    if (all !== onAll) { X = null; loading = null; onAll = all; }
     return (loading = loading || (async () => {
+      if (all) { X = TR.native.quick(); Q.x = X; return Q; }
       const b64 = TR.quickWasm; if (!b64) TR.fail('The quick solver is missing from this copy of Cribwork.');
       let by; if (typeof Buffer !== 'undefined') by = Buffer.from(b64, 'base64'); else { const s = atob(b64); by = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) by[i] = s.charCodeAt(i); }
       const m = await WebAssembly.instantiate(by, {}); X = m.instance.exports; Q.x = X; return Q;
@@ -148,7 +151,7 @@
   async function guarded(fn) {
     const m = X.q_mark();
     try { return await fn(); }
-    catch (e) { if (e instanceof WebAssembly.RuntimeError) { const o = X.q_oom(); X = null; loading = null; await Q.ready(); if (o) TR.fail('This needs more memory than the browser allows.', 'Pick a rougher level, or make the part simpler.'); throw e; } throw e; }
+    catch (e) { if (e instanceof WebAssembly.RuntimeError) { const o = X.q_oom(); X = null; loading = null; await Q.ready(); if (o) TR.fail('This needs more memory than the ' + (TR.native ? 'quick solver can use' : 'browser allows') + '.', 'Pick a rougher level, or make the part simpler.'); throw e; } throw e; }
     finally { if (X) X.q_rewind(m); }
   }
   /* one calculation at a time: they share the memory */

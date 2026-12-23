@@ -7,7 +7,9 @@
      finite rotation of stress .............. Hughes & Winget 1980
      rate and heat dependent flow, damage ... Johnson & Cook 1983, 1985; Cowper & Symonds 1957
    js/explicit.js lays the model out in memory, calls run() in slices and reads the arrays back.
-   Build: src/build.sh */
+   Build: src/build.sh. The desktop app compiles the same file as C++ inside desktop/native/src/explicit.cpp (CW_NATIVE defined),
+   which supplies the vector types, the memory and the thread pool behind the few macros below. In the browser they mean the plain loop. */
+#ifndef CW_NATIVE
 #include <wasm_simd128.h>
 typedef double f8;
 typedef int i4;
@@ -20,15 +22,32 @@ typedef long long M __attribute__((ext_vector_type(2)));
 #define INL static inline __attribute__((always_inline))
 #define NOINL static __attribute__((noinline))
 #define PTR(T, i) ((T *)(unsigned long)(i))
+#define GROUPS                                             /* which element groups a call does: all of them */
+#define FIRST(n) 0
+#define LAST(n) n
+#define SUM(v) g_##v                                       /* totals of a pass */
+#define FAILED I[I_ERR] |= 1
+#define DEST(c, k) (c)                                     /* where the forces of a corner go: straight to the node */
+#define BEAM_END(a, k) a
+#define NODES(i, n) for (i4 i = 0; i < n; i++)             /* loops whose turns do not depend on each other */
+#define NODES_END
+#define SLAVES(k, n) for (i4 k = 0; k < n; k++)
+#define SLAVES_END
+#define FACES(k, n) for (i4 k = 0; k < n; k++)
+#define FACES_END
+#define PUSH_PAIR(n, f, s) if (nPairs >= maxPairs) { lost++; continue; } pn[nPairs] = n; ps[nPairs] = f; pd[nPairs] = s; nPairs++
+#define ADD_STIFF(s, q, W, raw) kNow[s] += raw; for (i4 i = 0; i < 4; i++) kNow[q[i]] += raw * W[i] * W[i]
+#define ADD_PUSH(s, q, W, F) for (i4 j = 0; j < 3; j++) { fc[3 * s + j] += F[j]; for (i4 i = 0; i < 4; i++) fc[3 * q[i] + j] -= W[i] * F[j]; }
+#define ADD_PAIR(pa, pb, F) if (pa != pb) for (i4 j = 0; j < 3; j++) { pf[3 * pa + j] += F[j] * dt; pf[3 * pb + j] -= F[j] * dt; }
+#define NEAR_WALL(L, n, w)
+/* project() for a point well outside a face. Returning here leaves the distance and the normal unset, and rebuild() goes on to use them when the
+   search margin is wide (it keeps such pairs, and has to: the node may slide onto the face before the next search). Known fault of the browser
+   build: the side a node is taken to be on then depends on whatever the last pair left behind. The desktop build works both out first. */
+#define FAR_OUT return 2
 
 /* ---------- small maths, since there is no C library here ---------- */
 void *memset(void *d, int c, unsigned long n) { u1 *p = d; while (n--) *p++ = (u1)c; return d; }
 void *memcpy(void *d, const void *s, unsigned long n) { u1 *p = d; const u1 *q = s; while (n--) *p++ = *q++; return d; }
-INL f8 sq(f8 a) { return a * a; }
-INL f8 dsqrt(f8 a) { return __builtin_sqrt(a); }
-INL f8 dabs_(f8 a) { return __builtin_fabs(a); }
-INL f8 dmax(f8 a, f8 b) { return a > b ? a : b; }
-INL f8 dmin(f8 a, f8 b) { return a < b ? a : b; }
 INL V sel(M m, V a, V b) { return (V)(((M)a & m) | ((M)b & ~m)); }
 INL int any(M m) { return wasm_v128_any_true((v128_t)m); }
 INL V vsqrt(V a) { return (V)wasm_f64x2_sqrt((v128_t)a); }
@@ -36,6 +55,12 @@ INL V vmax(V a, V b) { return (V)wasm_f64x2_pmax((v128_t)a, (v128_t)b); }
 INL V vmin(V a, V b) { return (V)wasm_f64x2_pmin((v128_t)a, (v128_t)b); }
 INL V vabs(V a) { return (V)wasm_f64x2_abs((v128_t)a); }
 INL V vset(f8 a) { V r = {a, a}; return r; }
+#endif
+INL f8 sq(f8 a) { return a * a; }
+INL f8 dsqrt(f8 a) { return __builtin_sqrt(a); }
+INL f8 dabs_(f8 a) { return __builtin_fabs(a); }
+INL f8 dmax(f8 a, f8 b) { return a > b ? a : b; }
+INL f8 dmin(f8 a, f8 b) { return a < b ? a : b; }
 NOINL f8 mlog(f8 x) {
   if (!(x > 0)) return -700;
   union { f8 d; unsigned long long u; } c = {x};
@@ -69,11 +94,14 @@ enum { I_NN, I_NB, I_BI, I_BD, I_MAT, I_X, I_V, I_FI, I_FC, I_FE, I_MASS, I_MINV
   I_NF, I_FN, I_FA, I_FB, I_FPART, I_FT, I_FDEP, I_FST, I_EFP, I_EFL, I_NPART, I_PAIRMU, I_NODEPART, I_NODET, I_PF, /* 61 */
   I_CONTACT, I_MAXPAIR, I_WORK, I_NVA, I_NVB, I_NPR, I_NVP, I_EROSIONS, I_TETNODES, I_NTETN, I_MC, I_ALIVE, I_NELIVE, I_REBUILDS, I_NPAIR, I_ELEMNODE, I_ERR, I_VO, I_NODELIVE, I_REACT, I_COUNT };
 enum { D_T, D_DT, D_SAFETY, D_DTFIX, D_C1, D_C2, D_GX, D_GY, D_GZ, D_KE, D_IE, D_HG, D_CE, D_ER, D_WX, D_KN, D_HGC, D_DAMP, D_TETA, D_DTE, D_WG, D_ME, D_FRB, D_CDAMP, D_MU, S_T, S_IE, S_HG, S_CE, S_WX, S_WG, D_COUNT };
+#ifndef CW_NATIVE
 static i4 I[I_COUNT + 8];
 static f8 D[D_COUNT + 8];
+#endif
 EXPORT(ints) i4 *ints(void) { return I; }
 EXPORT(dbls) f8 *dbls(void) { return D; }
 EXPORT(counts) i4 counts(void) { return I_COUNT * 1000 + D_COUNT; }
+#ifndef CW_NATIVE
 extern u1 __heap_base;
 static u4 heap;
 EXPORT(alloc) void *alloc(u4 bytes) {
@@ -84,6 +112,7 @@ EXPORT(alloc) void *alloc(u4 bytes) {
   heap = end;
   return PTR(void, p);
 }
+#endif
 
 /* block record: 20 ints */
 enum { B_TYPE, B_NE, B_CONN, B_HIST, B_NH, B_MAT, B_ALIVE, B_ME, B_V0, B_PART, B_NIP, B_E0, B_FREE, B_SEC, B_NFIB, B_FAIL, B_W2, B_NPE, B_SIZE = 20 };
@@ -405,7 +434,7 @@ INL V viscosity(V tr, V dt, V len, V rho, f8 C, V *w2) {
 static const f8 FREE[8] = {1, 1, 1, 1, 1.45, 1.6, 1.9, 1.9};
 
 /* ================= 8-node solid, one point ================= */
-static void hex1(const i4 *bi, f8 dts) {
+static void hex1(const i4 *bi, f8 dts GROUPS) {
   const f8 *m = PTR(f8, I[I_MAT]) + 64 * bi[B_MAT], *x = PTR(f8, I[I_X]), *v = PTR(f8, I[I_V]);
   f8 *fi = PTR(f8, I[I_FI]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
@@ -416,7 +445,7 @@ static void hex1(const i4 *bi, f8 dts) {
   V *hist = PTR(V, bi[B_HIST]), dt = vset(dts), ieS = vset(0), hgS = vset(0), wM = vset(0);
   i4 nh = bi[B_NH], n = (bi[B_NE] + 1) / 2, kind = (i4)m[P_KIND], hg0 = nh - 14;
   f8 coef = D[D_HGC] * m[P_HGF];
-  for (i4 g = 0; g < n; g++) {
+  for (i4 g = FIRST(n); g < LAST(n); g++) {
     if (!(al[2 * g] | al[2 * g + 1])) continue;
     const i4 *c = conn + 16 * g;
     V *h = hist + g * nh, X[24], U[24], A[7][3], W[7][3], Am[7][3], G[6][3], L[9], so[6], sg[9], R[4][3], F[7][3], r2;
@@ -445,15 +474,15 @@ static void hex1(const i4 *bi, f8 dts) {
     h[hg0 + 13] += de;
     for (i4 a = 0; a < 6; a++) for (i4 i = 0; i < 3; i++) F[a][i] = sg[3 * i] * G[a][0] + sg[3 * i + 1] * G[a][1] + sg[3 * i + 2] * G[a][2];
     for (i4 i = 0; i < 3; i++) { F[3][i] += R[0][i]; F[4][i] += R[1][i]; F[5][i] += R[2][i]; F[6][i] = R[3][i]; }
-    hexScatter(F, c, live, fi);
+    hexScatter(F, DEST(c, 16 * g), live, fi);
     dead |= !(vol > 0.02 * V0[g]);
-    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; I[I_ERR] |= 1; }
+    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; FAILED; }
   }
-  g_ie += ieS[0] + ieS[1]; g_hg += hgS[0] + hgS[1]; g_w2 = dmax(g_w2, dmax(wM[0], wM[1]));
+  SUM(ie) += ieS[0] + ieS[1]; SUM(hg) += hgS[0] + hgS[1]; SUM(w2) = dmax(SUM(w2), dmax(wM[0], wM[1]));
 }
 
 /* ================= 8-node solid, eight points, constant volume change (selective reduced) ================= */
-static void hex8(const i4 *bi, f8 dts) {
+static void hex8(const i4 *bi, f8 dts GROUPS) {
   const f8 *m = PTR(f8, I[I_MAT]) + 64 * bi[B_MAT], *x = PTR(f8, I[I_X]), *v = PTR(f8, I[I_V]);
   f8 *fi = PTR(f8, I[I_FI]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
@@ -464,7 +493,7 @@ static void hex8(const i4 *bi, f8 dts) {
   V *hist = PTR(V, bi[B_HIST]), dt = vset(dts), ieS = vset(0), wM = vset(0);
   i4 nh = bi[B_NH], n = (bi[B_NE] + 1) / 2, kind = (i4)m[P_KIND], np = (nh - 2) / 8;   /* history per point */
   const f8 gp = 0.57735026918962576;
-  for (i4 g = 0; g < n; g++) {
+  for (i4 g = FIRST(n); g < LAST(n); g++) {
     if (!(al[2 * g] | al[2 * g + 1])) continue;
     const i4 *c = conn + 16 * g;
     V *H = hist + g * nh, X[24], U[24], A[7][3], W[7][3], Am[7][3], G[6][3], F[7][3], r2, nf = vset(0);
@@ -524,14 +553,14 @@ static void hex8(const i4 *bi, f8 dts) {
     sm = sm / wsum - q;
     de -= 0.5 * vm * (q + qo) * trm;
     for (i4 a = 0; a < 6; a++) for (i4 i = 0; i < 3; i++) F[a][i] += sm * G[a][i];
-    hexScatter(F, c, live, fi);
+    hexScatter(F, DEST(c, 16 * g), live, fi);
     ieS += sel(live, de, vset(0));
     H[nh - 1] += de;
     M dead = nf >= 4.0;
     dead |= !(vol > 0.02 * V0[g]) | (bad >= 4.0);
-    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; I[I_ERR] |= 1; }
+    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; FAILED; }
   }
-  g_ie += ieS[0] + ieS[1]; g_w2 = dmax(g_w2, dmax(wM[0], wM[1]));
+  SUM(ie) += ieS[0] + ieS[1]; SUM(w2) = dmax(SUM(w2), dmax(wM[0], wM[1]));
 }
 
 /* ================= 4-node tetrahedron, pressure shared through the nodes ================= */
@@ -544,21 +573,21 @@ INL V tetGrad(const V *X, V N[4][3]) {   /* gradients times volume; returns the 
   return v;
 }
 /* first pass: volume each node owns now and at the start */
-static void tetVolumes(const i4 *bi) {
+static void tetVolumes(const i4 *bi GROUPS) {
   const f8 *x = PTR(f8, I[I_X]), *V0 = PTR(f8, bi[B_V0]);
   f8 *na = PTR(f8, I[I_NVA]), *nb = PTR(f8, I[I_NVB]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
   const u1 *al = PTR(u1, bi[B_ALIVE]);
-  for (i4 e = 0; e < bi[B_NE]; e++) {
+  for (i4 e = 2 * FIRST(1); e < LAST(bi[B_NE]); e++) {
     if (!al[e]) continue;
     const i4 *c = conn + 4 * e;
     const f8 *p = x + 3 * c[0], *q = x + 3 * c[1], *r = x + 3 * c[2], *s = x + 3 * c[3];
     f8 a0 = q[0] - p[0], a1 = q[1] - p[1], a2 = q[2] - p[2], b0 = r[0] - p[0], b1 = r[1] - p[1], b2 = r[2] - p[2], c0 = s[0] - p[0], c1 = s[1] - p[1], c2 = s[2] - p[2];
     f8 v = (a0 * (b1 * c2 - b2 * c1) + a1 * (b2 * c0 - b0 * c2) + a2 * (b0 * c1 - b1 * c0)) / 6;
-    for (i4 k = 0; k < 4; k++) { na[c[k]] += v; nb[c[k]] += V0[e]; }
+    for (i4 k = 0; k < 4; k++) { na[DEST(c, 4 * e)[k]] += v; nb[DEST(c, 4 * e)[k]] += V0[e]; }
   }
 }
-static void tet4(const i4 *bi, f8 dts) {
+static void tet4(const i4 *bi, f8 dts GROUPS) {
   const f8 *m = PTR(f8, I[I_MAT]) + 64 * bi[B_MAT], *x = PTR(f8, I[I_X]), *v = PTR(f8, I[I_V]), *pr = PTR(f8, I[I_NPR]);
   f8 *fi = PTR(f8, I[I_FI]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
@@ -569,7 +598,7 @@ static void tet4(const i4 *bi, f8 dts) {
   V *hist = PTR(V, bi[B_HIST]), dt = vset(dts), ieS = vset(0), wM = vset(0);
   i4 nh = bi[B_NH], n = (bi[B_NE] + 1) / 2, kind = (i4)m[P_KIND], share = kind != K_FOAM;
   f8 alpha = D[D_TETA], K = kind == K_RUBBER ? m[P_KAP] : m[P_K];
-  for (i4 g = 0; g < n; g++) {
+  for (i4 g = FIRST(n); g < LAST(n); g++) {
     if (!(al[2 * g] | al[2 * g + 1])) continue;
     const i4 *c = conn + 8 * g;
     V *h = hist + g * nh, X[12], U[12], Xm[12], N[4][3], L[9], so[6], r2;
@@ -601,12 +630,12 @@ static void tet4(const i4 *bi, f8 dts) {
     V s0 = h[0] - q, s1 = h[1] - q, s2 = h[2] - q;
     for (i4 a = 0; a < 4; a++) {
       V f0 = sel(live, s0 * N[a][0] + h[3] * N[a][1] + h[5] * N[a][2], vset(0)), f1 = sel(live, h[3] * N[a][0] + s1 * N[a][1] + h[4] * N[a][2], vset(0)), f2 = sel(live, h[5] * N[a][0] + h[4] * N[a][1] + s2 * N[a][2], vset(0));
-      for (i4 l = 0; l < VL; l++) { f8 *f = fi + 3 * c[4 * l + a]; f[0] += f0[l]; f[1] += f1[l]; f[2] += f2[l]; }
+      for (i4 l = 0; l < VL; l++) { f8 *f = fi + 3 * DEST(c, 8 * g)[4 * l + a]; f[0] += f0[l]; f[1] += f1[l]; f[2] += f2[l]; }
     }
     dead |= !(vol > 0.02 * V0[g]);
-    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; I[I_ERR] |= 1; }
+    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; FAILED; }
   }
-  g_ie += ieS[0] + ieS[1]; g_w2 = dmax(g_w2, dmax(wM[0], wM[1]));
+  SUM(ie) += ieS[0] + ieS[1]; SUM(w2) = dmax(SUM(w2), dmax(wM[0], wM[1]));
 }
 
 /* ================= shells ================= */
@@ -704,7 +733,7 @@ INL V quadB(const V *x, const V *y, V *bx, V *by) {
   return A;
 }
 /* history: 0 thickness, 1 energy, 2-7 hourglass, 8.. points */
-static void shell4(const i4 *bi, f8 dts) {
+static void shell4(const i4 *bi, f8 dts GROUPS) {
   const f8 *m = PTR(f8, I[I_MAT]) + 64 * bi[B_MAT], *x = PTR(f8, I[I_X]), *v = PTR(f8, I[I_V]), *w = PTR(f8, I[I_W]);
   f8 *fi = PTR(f8, I[I_FI]), *mo = PTR(f8, I[I_MOM]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
@@ -715,7 +744,7 @@ static void shell4(const i4 *bi, f8 dts) {
   V *hist = PTR(V, bi[B_HIST]), dt = vset(dts), ieS = vset(0), hgS = vset(0), wM = vset(0);
   i4 nh = bi[B_NH], n = (bi[B_NE] + 1) / 2, nip = bi[B_NIP];
   f8 E = m[P_E], nu = m[P_NU], C = E / (1 - nu * nu), G = m[P_G], coef = D[D_HGC] * m[P_HGF];
-  for (i4 g = 0; g < n; g++) {
+  for (i4 g = FIRST(n); g < LAST(n); g++) {
     if (!(al[2 * g] | al[2 * g + 1])) continue;
     const i4 *c = conn + 8 * g;
     V *h = hist + g * nh, X[12], U[12], O[12], Xm[12], e[3][3], xl[4], yl[4], bx[4], by[4], vl[4][3], wl[4][3];
@@ -764,7 +793,7 @@ static void shell4(const i4 *bi, f8 dts) {
       V m0 = -A1 * (by[a] * Mo[1] + bx[a] * Mo[2] + 0.25 * Q[0]) + ga * P[2] - bx[a] * px, m1 = A1 * (bx[a] * Mo[0] + by[a] * Mo[2] + 0.25 * Q[1]) + ga * P[3] + by[a] * py;
       for (i4 i = 0; i < 3; i++) {
         V ff = sel(live, f0 * e[0][i] + f1 * e[1][i] + f2 * e[2][i], vset(0)), mm = sel(live, m0 * e[0][i] + m1 * e[1][i], vset(0));
-        for (i4 l = 0; l < VL; l++) { fi[3 * c[4 * l + a] + i] += ff[l]; mo[3 * c[4 * l + a] + i] += mm[l]; }
+        for (i4 l = 0; l < VL; l++) { fi[3 * DEST(c, 8 * g)[4 * l + a] + i] += ff[l]; mo[3 * DEST(c, 8 * g)[4 * l + a] + i] += mm[l]; }
       }
     }
     V tm = 0.5 * (bxx + byy), td = vsqrt(0.25 * (bxx - byy) * (bxx - byy) + bxy * bxy);
@@ -774,9 +803,9 @@ static void shell4(const i4 *bi, f8 dts) {
     ieS += sel(live, en, vset(0)); hgS += sel(live, eh, vset(0));
     h[1] += en;
     M dead = (nf > 0.6 * nip) | !(A1 > 1e-4 * A);
-    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; I[I_ERR] |= 1; }
+    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; FAILED; }
   }
-  g_ie += ieS[0] + ieS[1]; g_hg += hgS[0] + hgS[1]; g_w2 = dmax(g_w2, dmax(wM[0], wM[1]));
+  SUM(ie) += ieS[0] + ieS[1]; SUM(hg) += hgS[0] + hgS[1]; SUM(w2) = dmax(SUM(w2), dmax(wM[0], wM[1]));
 }
 INL void triFrame(const V *X, V e[3][3], V *xl, V *yl) {
   V a[3], b[3], n[3];
@@ -787,7 +816,7 @@ INL void triFrame(const V *X, V e[3][3], V *xl, V *yl) {
   cross(e[1], e[2], e[0]);
   xl[0] = yl[0] = yl[1] = vset(0); xl[1] = dot(a, e[0]); xl[2] = dot(b, e[0]); yl[2] = dot(b, e[1]);
 }
-static void shell3(const i4 *bi, f8 dts) {
+static void shell3(const i4 *bi, f8 dts GROUPS) {
   const f8 *m = PTR(f8, I[I_MAT]) + 64 * bi[B_MAT], *x = PTR(f8, I[I_X]), *v = PTR(f8, I[I_V]), *w = PTR(f8, I[I_W]);
   f8 *fi = PTR(f8, I[I_FI]), *mo = PTR(f8, I[I_MOM]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
@@ -798,7 +827,7 @@ static void shell3(const i4 *bi, f8 dts) {
   V *hist = PTR(V, bi[B_HIST]), dt = vset(dts), ieS = vset(0), wM = vset(0);
   i4 nh = bi[B_NH], n = (bi[B_NE] + 1) / 2, nip = bi[B_NIP];
   f8 nu = m[P_NU], C = m[P_E] / (1 - nu * nu);
-  for (i4 g = 0; g < n; g++) {
+  for (i4 g = FIRST(n); g < LAST(n); g++) {
     if (!(al[2 * g] | al[2 * g + 1])) continue;
     const i4 *c = conn + 6 * g;
     V *h = hist + g * nh, X[9], U[9], O[9], Xm[9], e[3][3], xl[3], yl[3], bx[3], by[3], vl[3][3], wl[3][3];
@@ -827,7 +856,7 @@ static void shell3(const i4 *bi, f8 dts) {
       V m0 = -A1 * (by[a] * Mo[1] + bx[a] * Mo[2] + T * Q[0]), m1 = A1 * (bx[a] * Mo[0] + by[a] * Mo[2] + T * Q[1]);
       for (i4 i = 0; i < 3; i++) {
         V ff = sel(live, f0 * e[0][i] + f1 * e[1][i] + f2 * e[2][i], vset(0)), mm = sel(live, m0 * e[0][i] + m1 * e[1][i], vset(0));
-        for (i4 l = 0; l < VL; l++) { fi[3 * c[3 * l + a] + i] += ff[l]; mo[3 * c[3 * l + a] + i] += mm[l]; }
+        for (i4 l = 0; l < VL; l++) { fi[3 * DEST(c, 6 * g)[3 * l + a] + i] += ff[l]; mo[3 * DEST(c, 6 * g)[3 * l + a] + i] += mm[l]; }
       }
     }
     V bxx = bx[0] * bx[0] + bx[1] * bx[1] + bx[2] * bx[2], byy = by[0] * by[0] + by[1] * by[1] + by[2] * by[2], bxy = bx[0] * by[0] + bx[1] * by[1] + bx[2] * by[2];
@@ -838,21 +867,21 @@ static void shell3(const i4 *bi, f8 dts) {
     ieS += sel(live, en, vset(0));
     h[1] += en;
     M dead = (nf > 0.6 * nip) | !(A1 > 1e-4 * A);
-    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; I[I_ERR] |= 1; }
+    if (any(dead & live)) { fail[2 * g] = (dead & live)[0] ? 1 : 0; fail[2 * g + 1] = (dead & live)[1] ? 1 : 0; FAILED; }
   }
-  g_ie += ieS[0] + ieS[1]; g_w2 = dmax(g_w2, dmax(wM[0], wM[1]));
+  SUM(ie) += ieS[0] + ieS[1]; SUM(w2) = dmax(SUM(w2), dmax(wM[0], wM[1]));
 }
 
 /* ================= 2-node beam: one point along the length, fibres over the section ================= */
 /* section: A Iy Iz J then fibres (y, z, area). history: 0-2 section y axis, 3 torque, 4 5 shear, 6 energy, 8.. fibre stress and plastic strain */
-static void beam2(const i4 *bi, f8 dt) {
+static void beam2(const i4 *bi, f8 dt GROUPS) {
   const f8 *m = PTR(f8, I[I_MAT]) + 64 * bi[B_MAT], *x = PTR(f8, I[I_X]), *v = PTR(f8, I[I_V]), *w = PTR(f8, I[I_W]), *sec = PTR(f8, bi[B_SEC]), *fb = sec + 4;
   f8 *fi = PTR(f8, I[I_FI]), *mo = PTR(f8, I[I_MOM]), *me = PTR(f8, bi[B_ME]), *w2e = PTR(f8, bi[B_W2]);
   const i4 *conn = PTR(i4, bi[B_CONN]);
   u1 *al = PTR(u1, bi[B_ALIVE]), *fail = PTR(u1, bi[B_FAIL]);
   i4 nh = bi[B_NH], nf = bi[B_NFIB], plastic = m[P_KIND] == K_J2 || m[P_KIND] == K_JC;
   f8 E = m[P_E], GA = 5.0 / 6 * m[P_G] * sec[0], GJ = m[P_G] * sec[3];
-  for (i4 e = 0; e < bi[B_NE]; e++) {
+  for (i4 e = FIRST(1); e < LAST(bi[B_NE]); e++) {
     if (!al[e]) continue;
     f8 *h = PTR(f8, bi[B_HIST]) + e * nh;
     const i4 a = 3 * conn[2 * e], b = 3 * conn[2 * e + 1];
@@ -888,8 +917,8 @@ static void beam2(const i4 *bi, f8 dt) {
       }
       h[3] += GJ * kx; h[4] += sy * gy; h[5] += sz * gz;
       en += 0.5 * L * (h[3] * kx + h[4] * gy + h[5] * gz);
-      h[6] += en; g_ie += en;
-      if (nf && broken > 0.6 * nf) { fail[e] = 1; I[I_ERR] |= 1; }
+      h[6] += en; SUM(ie) += en;
+      if (nf && broken > 0.6 * nf) { fail[e] = 1; FAILED; }
       dw[0] = N; dw[1] = My; dw[2] = Mz;
       f8 l2 = h[0], l3 = h[1], l4 = h[2];
       h[0] = l2 + wm[1] * k0[2] - wm[2] * k0[1]; h[1] = l3 + wm[2] * k0[0] - wm[0] * k0[2]; h[2] = l4 + wm[0] * k0[1] - wm[1] * k0[0];
@@ -898,11 +927,12 @@ static void beam2(const i4 *bi, f8 dt) {
     f8 N = dw[0], My = dw[1], Mz = dw[2];
     for (i4 i = 0; i < 3; i++) {
       f8 f = N * ex[i] + h[4] * ey[i] + h[5] * ez[i], q = h[3] * ex[i] + My * ey[i] + Mz * ez[i], s = 0.5 * L * (h[5] * ey[i] - h[4] * ez[i]);
-      fi[a + i] -= f; fi[b + i] += f; mo[a + i] += s - q; mo[b + i] += s + q;
+      const i4 p1 = BEAM_END(a, 2 * e), p2 = BEAM_END(b, 2 * e + 1);
+      fi[p1 + i] -= f; fi[p2 + i] += f; mo[p1 + i] += s - q; mo[p2 + i] += s + q;
     }
     w2e[e] = 4 * E * sec[0] / (L * me[e]);
-    if (!(w2e[e] < 1e300)) g_w2 = 1e300;
-    g_w2 = dmax(g_w2, w2e[e]);
+    if (!(w2e[e] < 1e300)) SUM(w2) = 1e300;
+    SUM(w2) = dmax(SUM(w2), w2e[e]);
   }
 }
 
@@ -959,7 +989,7 @@ static f8 project(const f8 *x, const f8 *p, const i4 *q, f8 *W, f8 *n, f8 *d) {
     W[0] = 1 - s - t; W[1] = s; W[2] = t; W[3] = 0;
     return 1 - 2 * dmin(W[0], dmin(s, t));
   }
-  f8 c0[3], c1[3], c2[3], c3[3], r = 0, s = 0, t1[3], t2[3], g[3];
+  f8 c0[3], c1[3], c2[3], c3[3], r = 0, s = 0, t1[3], t2[3], g[3]; i4 away = 0;
   for (i4 i = 0; i < 3; i++) { c0[i] = 0.25 * (a[i] + b[i] + c[i] + e[i]) - p[i]; c1[i] = 0.25 * (b[i] + c[i] - a[i] - e[i]); c2[i] = 0.25 * (c[i] + e[i] - a[i] - b[i]); c3[i] = 0.25 * (a[i] + c[i] - b[i] - e[i]); }
   for (i4 it = 0; it < 4; it++) {
     for (i4 i = 0; i < 3; i++) { t1[i] = c1[i] + s * c3[i]; t2[i] = c2[i] + r * c3[i]; g[i] = -(c0[i] + r * c1[i] + s * c2[i] + r * s * c3[i]); }
@@ -969,14 +999,14 @@ static f8 project(const f8 *x, const f8 *p, const i4 *q, f8 *W, f8 *n, f8 *d) {
     r += dr; s += ds;
     if (r > 1.5) r = 1.5; if (r < -1.5) r = -1.5; if (s > 1.5) s = 1.5; if (s < -1.5) s = -1.5;
     if (dabs_(dr) + dabs_(ds) < 1e-6) break;
-    if (it == 0 && (dabs_(r) >= 1.5 || dabs_(s) >= 1.5)) return 2;
+    if (it == 0 && (dabs_(r) >= 1.5 || dabs_(s) >= 1.5)) FAR_OUT;
   }
   for (i4 i = 0; i < 3; i++) { t1[i] = c1[i] + s * c3[i]; t2[i] = c2[i] + r * c3[i]; g[i] = -(c0[i] + r * c1[i] + s * c2[i] + r * s * c3[i]); }
   n[0] = t1[1] * t2[2] - t1[2] * t2[1]; n[1] = t1[2] * t2[0] - t1[0] * t2[2]; n[2] = t1[0] * t2[1] - t1[1] * t2[0];
   l = 1 / dsqrt(DOT(n, n)); n[0] *= l; n[1] *= l; n[2] *= l;
   *d = DOT(g, n);
   W[0] = 0.25 * (1 - r) * (1 - s); W[1] = 0.25 * (1 + r) * (1 - s); W[2] = 0.25 * (1 + r) * (1 + s); W[3] = 0.25 * (1 - r) * (1 + s);
-  return dmax(dabs_(r), dabs_(s));
+  return away ? 2 : dmax(dabs_(r), dabs_(s));
 }
 static u4 hashOf(i4 a, i4 b, i4 c) { return ((u4)a * 73856093u ^ (u4)b * 19349663u ^ (u4)c * 83492791u) & (u4)hashMask; }
 INL i4 ifloor(f8 a) { i4 i = (i4)a; return i > a ? i - 1 : i; }
@@ -1030,7 +1060,7 @@ static void rebuild(f8 dt) {
   for (i4 i = hashMask + 1; i > 0; i--) hashHead[i] = hashHead[i - 1];
   hashHead[0] = 0;
   i4 *pn = tmpI, *ps = tmpI + maxPairs, *pd = tmpI + 2 * maxPairs, lost = 0;
-  for (i4 k = 0; k < nSeg; k++) {
+  FACES(k, nSeg) {
     i4 f = segL[k], q[4], shell = st[f] == 3, own = st[f] == 2 ? fbb[f] : fa[f];
     segNodes(f, q);
     f8 bl[3], bh[3], ex = margin + ft[f] + tmax;
@@ -1063,11 +1093,11 @@ static void rebuild(f8 dt) {
           if (sp == fp[f]) { const f8 *nn_ = nodeN + 3 * s; if (DOT(nn_, n) > 0.2 * dsqrt(DOT(nn_, nn_))) continue; }
           if (!side) side = d - nt[s] > -(inContact[s] || first ? 0.35 : 0.08) * dep[f] ? 1 : -1;     /* already behind the face: wait until it comes out */
         }
-        if (nPairs >= maxPairs) { lost++; continue; }
-        pn[nPairs] = cnIdx[s]; ps[nPairs] = f; pd[nPairs] = side; nPairs++;
+        PUSH_PAIR(cnIdx[s], f, side);
       }
     }
   }
+  FACES_END
   if (lost) I[I_ERR] |= 4;
   for (i4 i = 0; i <= nCn; i++) cnHead[i] = 0;
   for (i4 i = 0; i < nPairs; i++) cnHead[pn[i] + 1]++;
@@ -1094,7 +1124,7 @@ static void contactForces(f8 dt) {
   { f8 *t = kPrev; kPrev = kNow; kNow = t; }
   for (i4 k = 0; k < nCn; k++) kNow[cnL[k]] = 0;
   f8 idt2 = 1 / (dt * dt), al = D[D_KN];
-  for (i4 k = 0; k < nCn; k++) {
+  SLAVES(k, nCn) {
     i4 a0 = cnHead[k], a1 = cnHead[k + 1], s = cnL[k], n = 0;
     if (a0 == a1) { inContact[s] = 0; continue; }
     struct { f8 pen, n[3], W[4], c[3]; i4 q[4], f; } H[16];
@@ -1160,8 +1190,7 @@ f8 effNow = 0;
       if (kPrev[s] > cap * mc[s]) lim = cap * mc[s] / kPrev[s];
       for (i4 i = 0; i < 4; i++) if (kPrev[q[i]] > cap * mc[q[i]]) lim = dmin(lim, cap * mc[q[i]] / kPrev[q[i]]);
       f8 raw = al * idt2 / im, kn = raw * lim, vn = DOT(vr, nv), fn = kn * pen - D[D_CDAMP] * 2 * dsqrt(kn / im) * vn;
-      kNow[s] += raw;
-      for (i4 i = 0; i < 4; i++) kNow[q[i]] += raw * W[i] * W[i];
+      ADD_STIFF(s, q, W, raw);
       if (fn <= 0) continue;
       f8 F[3], vt[3], vv = 0, m_ = mu[fp[f] * np + npt[s]];
       for (i4 j = 0; j < 3; j++) { vt[j] = vr[j] - vn * nv[j]; vv += vt[j] * vt[j]; }
@@ -1169,13 +1198,14 @@ f8 effNow = 0;
       /* friction: just enough to stop the sliding within a few steps, never more than mu * normal force */
       f8 stick = 0.25 * lim * vv / (im * dt), ff = dmin(m_ * fn, stick);
       for (i4 j = 0; j < 3; j++) F[j] = fn * nv[j] - (vv > 0 ? ff * vt[j] / vv : 0);
-      for (i4 j = 0; j < 3; j++) { fc[3 * s + j] += F[j]; for (i4 i = 0; i < 4; i++) fc[3 * q[i] + j] -= W[i] * F[j]; }
+      ADD_PUSH(s, q, W, F);
       i4 pa = npt[s], pb = fp[f];
-      if (pa != pb) for (i4 j = 0; j < 3; j++) { pf[3 * pa + j] += F[j] * dt; pf[3 * pb + j] -= F[j] * dt; }
+      ADD_PAIR(pa, pb, F);
     }
     if (pen0[s] > deepest) pen0[s] = deepest;
     penEff[s] = effNow;
   }
+  SLAVES_END
 }
 
 /* ================= rigid walls ================= */
@@ -1189,6 +1219,7 @@ static void walls(f8 dt) {
     if (w[14] >= 0) { f8 s = table((i4)w[14], D[D_T]); for (i4 j = 0; j < 3; j++) w[6 + j] = s * w[3 + j]; }
     const i4 *L = PTR(i4, (u4)w[16]);
     i4 n = (i4)w[17];
+    NEAR_WALL(L, n, w);
     for (i4 q = 0; q < n; q++) {
       i4 i = L[q];
       if (flag[i] & 4 || mc[i] <= 0) continue;
@@ -1422,6 +1453,7 @@ static void addMass(f8 lim) {
 }
 
 /* ================= the loop ================= */
+#ifndef CW_NATIVE
 static void elements(f8 dt) {
   i4 nn = I[I_NN];
   f8 *fi = PTR(f8, I[I_FI]), *mo = PTR(f8, I[I_MOM]);
@@ -1448,6 +1480,7 @@ static void elements(f8 dt) {
   }
   D[D_IE] += g_ie; D[D_HG] += g_hg;
 }
+#endif
 static f8 dtOld;
 static f8 nextStep(void) {
   f8 s = D[D_SAFETY];
@@ -1456,6 +1489,9 @@ static f8 nextStep(void) {
 }
 EXPORT(init) i4 init(void) {
   D[D_T] = 0; D[D_IE] = D[D_HG] = D[D_CE] = D[D_ER] = D[D_WX] = D[D_WG] = D[D_ME] = 0;
+#ifdef CW_NATIVE
+  share();
+#endif
   if (I[I_CONTACT]) contactInit();
   elements(1e-30);
   D[D_IE] = D[D_HG] = 0;
@@ -1474,7 +1510,7 @@ EXPORT(run) i4 run(i4 maxSteps, f8 tStop) {
     f8 dt = D[D_DT];      /* never cut to land on tStop: a repeating uneven step makes central differences unstable */
     f8 dtm = 0.5 * (dt + dtOld), t = D[D_T], g[3] = {D[D_GX], D[D_GY], D[D_GZ]};
     f8 ce0 = D[D_CE], wx0 = D[D_WX], wg0 = D[D_WG];
-    for (i4 i = 0; i < n3; i++) { fc[i] = 0; fe[i] = 0; }
+    NODES(i, n3) { fc[i] = 0; fe[i] = 0; } NODES_END
     if (I[I_CONTACT]) contactForces(dt);
     walls(dt);
     outerForces(t, dt);
@@ -1485,13 +1521,14 @@ EXPORT(run) i4 run(i4 maxSteps, f8 tStop) {
       for (i4 e = 0; e < 4; e++) for (i4 i = 0; i < 3; i++) { fi[3 * q[1 + e] + i] += W[e] * fi[3 * q[0] + i]; fc[3 * q[1 + e] + i] += W[e] * fc[3 * q[0] + i]; fe[3 * q[1 + e] + i] += W[e] * fe[3 * q[0] + i]; }
     }
     f8 damp = 1 - D[D_DAMP] * dtm;
-    for (i4 i = 0; i < nn; i++) {
+    NODES(i, nn) {
       f8 a = mi[i] * dtm;
       i4 k = 3 * i;
       if (a == 0) continue;
       for (i4 j = 0; j < 3; j++) { vo[k + j] = v[k + j]; v[k + j] = damp * v[k + j] + a * (fc[k + j] + fe[k + j] - fi[k + j]) + g[j] * dtm; }
     }
-    if (w) for (i4 i = 0; i < n3; i++) { f8 k = iri[i / 3]; if (k != 0) w[i] = damp * w[i] - k * dtm * mo[i]; }
+    NODES_END
+    if (w) { NODES(i, n3) { f8 k = iri[i / 3]; if (k != 0) w[i] = damp * w[i] - k * dtm * mo[i]; } NODES_END }
     for (i4 k = 0; k < I[I_NCON]; k++) {
       const i4 *q = ci + 4 * k; const f8 *n = cn + 4 * k;
       f8 *u = (q[2] ? w : v) + 3 * q[0], want = q[1] < 0 ? 0 : n[3] * (table(q[1], t + dt) - table(q[1], t)) / dt, d = want - (u[0] * n[0] + u[1] * n[1] + u[2] * n[2]);
@@ -1509,6 +1546,9 @@ EXPORT(run) i4 run(i4 maxSteps, f8 tStop) {
       if (w && iri[q[0]] != 0) for (i4 i = 0; i < 3; i++) { f8 s = 0, z = 0; for (i4 e = 0; e < 4; e++) if (iri[q[1 + e]] != 0) { s += W[e] * w[3 * q[1 + e] + i]; z += W[e]; } if (z > 0.99) w[3 * q[0] + i] = s; }
     }
     f8 ce = 0, we = 0, ke = 0, wg = 0, h = 0.5 * dt;
+#ifdef CW_NATIVE
+    move(dt, g, &ce, &we, &ke, &wg);
+#else
     for (i4 i = 0; i < nn; i++) {
       if (mi[i] == 0) continue;
       i4 k = 3 * i;
@@ -1519,6 +1559,7 @@ EXPORT(run) i4 run(i4 maxSteps, f8 tStop) {
       wg += m[i] * (g[0] * a0 + g[1] * a1 + g[2] * a2);
       x[k] += v[k] * dt; x[k + 1] += v[k + 1] * dt; x[k + 2] += v[k + 2] * dt;
     }
+#endif
     ce *= h; we *= h; ke *= 0.5; wg *= h;
     if (w) {
       f8 kr = 0;

@@ -24,15 +24,16 @@
   /* ---------- WebAssembly ---------- */
   let module = null;
   async function kernel() {
-    if (!module) {
+    const native = TR.native && TR.la.backend === 'native'; // desktop app: the same kernel on all cores
+    if (!module && !native) {
       if (!TR.explicitWasm || typeof WebAssembly !== 'object') TR.fail('The impact solver could not start in this browser.', 'Use a current version of Chrome, Edge, Firefox or Safari.');
       const s = typeof atob === 'function' ? atob(TR.explicitWasm) : Buffer.from(TR.explicitWasm, 'base64').toString('binary'), b = new Uint8Array(s.length);
       for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
       try { module = await WebAssembly.compile(b); } catch (e) { TR.fail('The impact solver could not start in this browser.', 'It needs WebAssembly SIMD. Use a current version of Chrome, Edge, Firefox or Safari.'); }
     }
-    const x = (await WebAssembly.instantiate(module, {})).exports;
+    const x = native ? TR.native.explicit() : (await WebAssembly.instantiate(module, {})).exports;
     if (x.counts() !== I.COUNT * 1000 + D.COUNT) throw Error('explicit.js and explicit-wasm.js are from different versions');
-    const put = (A) => (n) => { const len = typeof n === 'number' ? n : n.length, p = x.alloc(Math.max(8, len * A.BYTES_PER_ELEMENT)) >>> 0; if (!p) TR.fail('This model needs more memory than the browser allows.', 'Use larger elements.'); if (typeof n === 'number') new Uint8Array(x.memory.buffer, p, len * A.BYTES_PER_ELEMENT).fill(0); else new A(x.memory.buffer, p, len).set(n); return p; };
+    const put = (A) => (n) => { const len = typeof n === 'number' ? n : n.length, p = x.alloc(Math.max(8, len * A.BYTES_PER_ELEMENT)) >>> 0; if (!p) TR.fail('This model needs more memory than the ' + (native ? 'impact solver can use' : 'browser allows') + '.', 'Use larger elements.'); if (typeof n === 'number') new Uint8Array(x.memory.buffer, p, len * A.BYTES_PER_ELEMENT).fill(0); else new A(x.memory.buffer, p, len).set(n); return p; };
     return {
       x, f8: put(Float64Array), i4: put(Int32Array), u1: put(Uint8Array),
       F: (p, n) => new Float64Array(x.memory.buffer, p, n), N: (p, n) => new Int32Array(x.memory.buffer, p, n), B: (p, n) => new Uint8Array(x.memory.buffer, p, n),
@@ -705,7 +706,7 @@
     let vPrev = null, tSet = 0;
     function keep(t) {
       const st = elementState(M), vv = fixMids(M, Float32Array.from(v)), a = new Float32Array(n3), s = { label: TR_time(t), t, u: U(), rot: rotA ? Float64Array.from(rotA) : null, v: vv, a, alive: aliveOf(M, map) };
-      const fi = k.F(M.ptr.FI, n3), fc = k.F(M.ptr.FC, n3), fe = k.F(M.ptr.FE, n3);
+      const fi = k.F(k.ints[I.FI] >>> 0, n3), fc = k.F(M.ptr.FC, n3), fe = k.F(M.ptr.FE, n3);
       for (let n = 0; n < nn; n++) { const mi = m[n] > 0 ? 1 / m[n] : 0; for (let i = 0; i < 3; i++) a[3 * n + i] = (fc[3 * n + i] + fe[3 * n + i] - fi[3 * n + i]) * mi; }
       Object.defineProperty(s, '_el', { value: st });
       const lazy = (name, data, comps) => { if (!data) return; let c = null; Object.defineProperty(s, name, { enumerable: false, configurable: true, get() { const w = c && c.deref ? c.deref() : c; if (w) return w; const o = expand(M, map, data, comps); c = typeof WeakRef === 'function' ? new WeakRef(o) : o; return o; } }); };

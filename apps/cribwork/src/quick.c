@@ -11,12 +11,37 @@
    - Conjugate gradients with one geometric multigrid V-cycle as preconditioner; coarse grids re-derive their octant weights from the finer cells.
    - Stress: linear fit through the cell stresses around a surface point, evaluated at the point, then made to agree with the surface load there.
 
-   Inside this file lengths are in units of the finest cell (hx = 1) unless a name says "world", and E = 1. */
+   Inside this file lengths are in units of the finest cell (hx = 1) unless a name says "world", and E = 1.
+
+   The desktop app compiles the same file as C++ inside desktop/native/src/quick_impl.h (CW_NATIVE defined). That file supplies the memory,
+   the thread pool and wider vectors behind the macros below, and its own products, transfers and sums; in the browser the macros mean the plain loop. */
+#ifndef CW_NATIVE
 #include <wasm_simd128.h>
 typedef float f32; typedef double f64; typedef int i32; typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long long u64;
 #define API(name) __attribute__((export_name(#name))) name
 #define INL static inline __attribute__((always_inline))
 #define NOINL static __attribute__((noinline))
+#define ADDR(T, v) ((T)(unsigned long)(v))
+#define HANDLE(p) (u32)(unsigned long)(p)
+#define LOOP(i, n) for (i32 i = 0; i < n; i++)             /* turns do not depend on each other */
+#define LOOP_END
+#define PIECES(i, a, n, step) for (i32 i = a; i < n; i += step)
+#define PIECES_END
+#define OWN_LIST                                           /* a primitive list of this piece alone */
+#define POINTS(i, n) for (i32 i = 0; i < n; i++)
+#define POINTS_END
+#define LAYERS(k, n) for (i32 k = 0; k < n; k++)             /* a layer of cells adds to the nodes below and above it */
+#define LAYERS_END
+#define NEAR_CELL nb++
+#define OWN_CUTS(k)
+#define PUT_CUT(q, f) pushCut(q, f)
+#define CELL_FIT(sl, cc) if (sl < 0) { if (csN == csCap) { alloc(96 * 256 - 48); csCap += 256; } sl = csSlot[cc] = csN++; cellStress(L, x, cc, cs + 24 * sl); }
+#define FIND(x) ({ int q_ = (x); while (par[q_] != q_) q_ = par[q_]; q_; })
+#define KH(c, p, e, r) ({ f64 s_ = 0; for (int a_ = 0; a_ < 8; a_++) for (int b_ = 0; b_ < 8; b_++) s_ += HAD(p, a_) * K[(c) * 8 + a_][(e) * 8 + b_] * HAD(r, b_); s_ / 64; })
+#define CU(v) ({ f64 v_ = (v); v_ > 0 ? v_ * v_ * v_ : 0; })
+#define FLAT(a) a[0]                                       /* a square array read as one row */
+#define QW 4
+#endif
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define BIG 1e30f
@@ -26,6 +51,7 @@ INL f32 absf(f32 x) { return __builtin_fabsf(x); }
 INL f64 absd(f64 x) { return __builtin_fabs(x); }
 INL i32 floori(f32 x) { return (i32)__builtin_floorf(x); }
 INL f32 clampf(f32 x, f32 a, f32 b) { return x < a ? a : x > b ? b : x; }
+#ifndef CW_NATIVE
 void *memset(void *d, int c, unsigned long n) { u8 *p = d; while (n--) *p++ = (u8)c; return d; }
 void *memcpy(void *d, const void *s, unsigned long n) { u8 *p = d; const u8 *q = s; while (n--) *p++ = *q++; return d; }
 
@@ -46,7 +72,8 @@ static void *alloc(u64 n) {
   return p;
 }
 static void *zalloc(u64 n) { void *p = alloc(n); __builtin_memset(p, 0, n); return p; }
-u32 API(q_alloc)(u32 n) { return (u32)(unsigned long)alloc(n); }
+#endif
+u32 API(q_alloc)(u32 n) { return HANDLE((void *)alloc(n)); }
 u32 API(q_mark)(void) { if (!top) alloc(0); return top; }
 void API(q_rewind)(u32 m) { top = m; }
 i32 API(q_oom)(void) { return oom; }
@@ -116,7 +143,7 @@ INL f32 triDist2(const f32 *t, const f32 *p, f32 *q, i32 *feat) {
 }
 INL f32 boxD2(const Bvh *b, const f32 *p) { f32 s = 0; for (int i = 0; i < 3; i++) { f32 e = p[i] < b->lo[i] ? b->lo[i] - p[i] : p[i] > b->hi[i] ? p[i] - b->hi[i] : 0; s += e * e; } return s; }
 NOINL f32 meshDist(Prim *P, const f32 *p, f32 *g, i32 *face) {
-  const Bvh *N = (const Bvh *)(unsigned long)P->data; const f32 *T = (const f32 *)(unsigned long)P->data2; const i32 *F = (const i32 *)(unsigned long)P->data3;
+  const Bvh *N = ADDR(const Bvh *, P->data); const f32 *T = ADDR(const f32 *, P->data2); const i32 *F = ADDR(const i32 *, P->data3);
   f32 q[3], bq[3]; i32 ft, bf, bt = P->last; /* start from the triangle hit last time: neighbours in space are usually neighbours in the query order */
   f32 best = triDist2(T + 30 * bt, p, bq, &bf);
   i32 st[64], sp = 0; st[sp++] = 0;
@@ -183,7 +210,7 @@ INL f32 primDist(Prim *P, const f32 *w, f32 *G, i32 *face, int full) {
   case P_SPHERE: { f32 r = sqf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]); d = r - P->p[0]; f32 s = 1; if (P->p[1] > 0 && P->p[1] - r > d) { d = P->p[1] - r; s = -1; fc = 1; } if (full && r > 0) { s /= r; g[0] = q[0] * s; g[1] = q[1] * s; g[2] = q[2] * s; } break; }
   case P_SLOT: case P_POLY: { /* p[0] half height less rounding ; faces 0 bottom 1 top 2+i side i */
     f32 gx = 0, gy = 0; i32 sd = 0, r = 0; f32 a;
-    if (P->type == P_POLY) a = polyDist((const f32 *)(unsigned long)P->data, P->n, q[0], q[1], &gx, &gy, &sd, full);
+    if (P->type == P_POLY) a = polyDist(ADDR(const f32 *, P->data), P->n, q[0], q[1], &gx, &gy, &sd, full);
     else { f32 X = q[0] - clampf(q[0], -P->p[1], P->p[1]), l = sqf(X * X + q[1] * q[1]); a = l - P->p[2]; if (full && l > 0) { gx = X / l; gy = q[1] / l; } sd = 0; }
     (void)r;
     a += P->round; f32 b = absf(q[2]) - P->p[0], s = q[2] > 0 ? 1 : -1;
@@ -191,7 +218,7 @@ INL f32 primDist(Prim *P, const f32 *w, f32 *G, i32 *face, int full) {
     else { d = sqf(a * a + b * b); g[0] = gx * a / d; g[1] = gy * a / d; g[2] = s * b / d; fc = a > b ? 2 + sd : q[2] > 0; }
     d -= P->round; break; }
   case P_MESH: { f32 s = P->scale; f32 u[3] = { q[0] / s, q[1] / s, q[2] / s }; d = meshDist(P, u, full ? g : 0, &fc) * s; break; }
-  case P_GRID: { f32 m = 1 / P->p[3]; f32 cut = P->p[4]; d = gridAt((const f32 *)(unsigned long)P->data, P->n, P->data2, P->data3, (q[0] - P->p[0]) * m, (q[1] - P->p[1]) * m, (q[2] - P->p[2]) * m, full ? g : 0) - cut; d *= P->scale; if (full) { f32 l = sqf(DOT(g, g)); l = l > 0 ? 1 / l : 0; g[0] *= l; g[1] *= l; g[2] *= l; } break; }
+  case P_GRID: { f32 m = 1 / P->p[3]; f32 cut = P->p[4]; d = gridAt(ADDR(const f32 *, P->data), P->n, P->data2, P->data3, (q[0] - P->p[0]) * m, (q[1] - P->p[1]) * m, (q[2] - P->p[2]) * m, full ? g : 0) - cut; d *= P->scale; if (full) { f32 l = sqf(DOT(g, g)); l = l > 0 ? 1 / l : 0; g[0] *= l; g[1] *= l; g[2] *= l; } break; }
   default: d = BIG;
   }
   if (full) { *face = fc; for (int i = 0; i < 3; i++) G[i] = M[i] * g[0] + M[4 + i] * g[1] + M[8 + i] * g[2]; }
@@ -300,7 +327,6 @@ static void makeTables(void) {
   for (int e = 0; e < 12; e++) eOf[EC[e][0]][EC[e][1]] = eOf[EC[e][1]][EC[e][0]] = e;
   for (int c = 0; c < 256; c++) {
     int par[12]; for (int e = 0; e < 12; e++) par[e] = e;
-#define FIND(x) ({ int q_ = (x); while (par[q_] != q_) q_ = par[q_]; q_; })
     for (int f = 0; f < 6; f++) {
       int cr[4], n = 0, e4[4];
       for (int s = 0; s < 4; s++) { int a = FC[f][s], b = FC[f][(s + 1) & 3]; e4[s] = eOf[a][b]; if ((c >> a & 1) != (c >> b & 1)) cr[n++] = e4[s]; }
@@ -334,7 +360,7 @@ static void eig3(f64 A[3][3], f64 V[3][3]) {
   }
 }
 static struct { i32 nv, nt; f32 *V; i32 *T, *TF; f32 *CN; u8 *rank; f32 *VN; i32 *FL; i32 nfl; f32 vol, area; } sf;
-u32 API(q_surfPtr)(i32 k) { void *p[] = { sf.V, sf.T, sf.TF, sf.CN, sf.rank, sf.VN, sf.FL }; return (u32)(unsigned long)p[k]; }
+u32 API(q_surfPtr)(i32 k) { void *p[] = { sf.V, sf.T, sf.TF, sf.CN, sf.rank, sf.VN, sf.FL }; return HANDLE(p[k]); }
 i32 API(q_surfN)(i32 k) { return k == 0 ? sf.nv : k == 1 ? sf.nt : sf.nfl; }
 
 typedef struct { f32 p[3], n[3]; i32 id; } Cross;
@@ -362,7 +388,7 @@ i32 API(q_surf)(i32 nx, i32 ny, i32 nz, f32 ox, f32 oy, f32 oz, f32 hx, f32 hy, 
   i32 bx = (mx + B - 1) / B, by = (my + B - 1) / B, bz = (mz + B - 1) / B;
   f32 half[3] = { hx * (B - 1) * .5f, hy * (B - 1) * .5f, hz * (B - 1) * .5f }, R = sqf(DOT(half, half)), cell = sqf(hx * hx + hy * hy + hz * hz);
   /* distances at the nodes, skipping blocks far from the surface */
-  for (i32 K = 0; K < bz; K++) for (i32 J = 0; J < by; J++) for (i32 I = 0; I < bx; I++) {
+  PIECES(K, 0, bz, 1) { OWN_LIST for (i32 J = 0; J < by; J++) for (i32 I = 0; I < bx; I++) {
     f32 c[3] = { ox + (I * B) * hx + half[0], oy + (J * B) * hy + half[1], oz + (K * B) * hz + half[2] };
     i32 nl = cull(c, R, cell * 1.5f * lipschitz, blkList); f32 d = nl ? sdf(blkList, nl, c) : BIG;
     int far = absf(d) > (R + cell * 1.2f) * lipschitz;
@@ -371,7 +397,8 @@ i32 API(q_surf)(i32 nx, i32 ny, i32 nz, f32 ox, f32 oy, f32 oz, f32 hx, f32 hy, 
       if (far) for (i32 i = I * B; i < e; i++) r[i] = d;
       else for (i32 i = I * B; i < e; i++) { f32 p[3] = { ox + i * hx, oy + j * hy, oz + k * hz }; r[i] = sdf(blkList, nl, p); }
     }
-  }
+  } }
+  PIECES_END
 #define NI(i, j, k) ((i) + mx * ((j) + my * (k)))
   /* crossings on grid edges */
   i32 *ex = zalloc((u64)NN * 12); i32 step[3] = { 1, mx, mx * my }; i32 nc = 0;
@@ -383,7 +410,7 @@ i32 API(q_surf)(i32 nx, i32 ny, i32 nz, f32 ox, f32 oy, f32 oz, f32 hx, f32 hy, 
   }
   Cross *X = alloc((u64)(nc + 1) * sizeof(Cross));
   i32 lastB = -1, nl = 0;
-  for (i32 k = 0; k < mz; k++) for (i32 j = 0; j < my; j++) for (i32 i = 0; i < mx; i++) {
+  PIECES(k, 0, mz, 1) { OWN_LIST for (i32 j = 0; j < my; j++) for (i32 i = 0; i < mx; i++) {
     i32 q = NI(i, j, k);
     if (!(ex[3 * q] | ex[3 * q + 1] | ex[3 * q + 2])) continue;
     i32 bk = (i >> 2) + 1024 * ((j >> 2) + 1024 * (k >> 2));
@@ -400,7 +427,8 @@ i32 API(q_surf)(i32 nx, i32 ny, i32 nz, f32 ox, f32 oy, f32 oz, f32 hx, f32 hy, 
       for (int c = 0; c < 3; c++) x->p[c] = p0[c]; x->p[a] += t * h[a];
       sdfFull(blkList, nl, x->p, x->n, &x->id);
     }
-  }
+  } }
+  PIECES_END
   /* one vertex per surface patch per cell */
   i32 *cv = alloc((u64)nx * ny * nz * 4); i32 nv = 0;
 #define CI(i, j, k) ((i) + nx * ((j) + ny * (k)))
@@ -409,7 +437,7 @@ i32 API(q_surf)(i32 nx, i32 ny, i32 nz, f32 ox, f32 oy, f32 oz, f32 hx, f32 hy, 
   f32 *V = alloc((u64)(nv + 1) * 12); u8 *rank = alloc(nv + 1); f32 *VN = alloc((u64)(nv + 1) * 36);
   i32 eo[12] = { 0, 3 * mx, 3 * step[2], 3 * (mx + step[2]), 1, 4, 1 + 3 * step[2], 4 + 3 * step[2], 2, 5, 2 + 3 * mx, 5 + 3 * mx };
   lastB = -1;
-  for (i32 k = 0; k < nz; k++) for (i32 j = 0; j < ny; j++) for (i32 i = 0; i < nx; i++) {
+  PIECES(k, 0, nz, 1) { OWN_LIST for (i32 j = 0; j < ny; j++) for (i32 i = 0; i < nx; i++) {
     i32 q = NI(i, j, k); int c = CFG(q); int np = patchN[c]; if (!np) continue;
     i32 bk = (i >> 2) + 1024 * ((j >> 2) + 1024 * (k >> 2));
     if (bk != lastB) { lastB = bk; f32 cc[3] = { ox + ((i & ~3) + 2) * hx, oy + ((j & ~3) + 2) * hy, oz + ((k & ~3) + 2) * hz }; nl = cull(cc, 3.f * cell, cell * 1.5f * lipschitz, blkList); }
@@ -440,7 +468,8 @@ i32 API(q_surf)(i32 nx, i32 ny, i32 nz, f32 ox, f32 oy, f32 oz, f32 hx, f32 hy, 
       for (int s = 3 * nd; s < 9; s++) vn[s] = 0;
       rank[v] = nd;
     }
-  }
+  } }
+  PIECES_END
   /* a quad around every crossing */
   i32 *T = alloc((u64)(nc + 1) * 24), *TF = alloc((u64)(nc + 1) * 8), *FL = alloc((u64)(nc + 1) * 16); f32 *CN = alloc((u64)(nc + 1) * 72); i32 nt = 0, nfl = 0; f64 vol = 0, area = 0;
   static const u8 QE[3][4] = { { 3, 2, 0, 1 }, { 7, 6, 4, 5 }, { 11, 10, 8, 9 } };
@@ -514,7 +543,7 @@ static void strainAt(const f64 *q, f64 B[6][33]) {
   for (int i = 0; i < 6; i++) for (int j = 0; j < 33; j++) B[i][j] = 0;
   for (int a = 0; a < 33; a++) {
     int c; f64 g[3] = { 0, 0, 0 };
-    if (a < 24) { int n = a & 7; f64 s[3] = { n & 1 ? 1 : -1, n & 2 ? 1 : -1, n & 4 ? 1 : -1 }; c = a >> 3; for (int d = 0; d < 3; d++) { f64 v = s[d] / 8 * 2 / H3[d]; for (int e = 0; e < 3; e++) if (e != d) v *= 1 + s[e] * q[e]; g[d] = v; } }
+    if (a < 24) { int n = a & 7; f64 s[3] = { (f64)(n & 1 ? 1 : -1), (f64)(n & 2 ? 1 : -1), (f64)(n & 4 ? 1 : -1) }; c = a >> 3; for (int d = 0; d < 3; d++) { f64 v = s[d] / 8 * 2 / H3[d]; for (int e = 0; e < 3; e++) if (e != d) v *= 1 + s[e] * q[e]; g[d] = v; } }
     else { int d = (a - 24) % 3; c = (a - 24) / 3; g[d] = -2 * q[d] * 2 / H3[d]; }
     if (c == 0) { B[0][a] = g[0]; B[3][a] = g[1]; B[5][a] = g[2]; } else if (c == 1) { B[1][a] = g[1]; B[3][a] = g[0]; B[4][a] = g[2]; } else { B[2][a] = g[2]; B[4][a] = g[1]; B[5][a] = g[0]; }
   }
@@ -523,19 +552,21 @@ static void strainAt(const f64 *q, f64 B[6][33]) {
 static void condense(const f32 *w, f32 *K, f32 *A, f32 *mean) {
   static f32 kuu[24][24], kau[9][24], kaa[9][9], bb[6][24], gb[6][9]; static int init = 0; (void)init;
   /* single precision copies laid out for wide loops */
+#ifndef CW_NATIVE
   extern f32 KUU[8][24][24], KAU[8][9][24], KAA[8][9][9], BB[8][6][24], GB[8][6][9];
+#endif
   __builtin_memset(kuu, 0, sizeof kuu); __builtin_memset(kau, 0, sizeof kau); __builtin_memset(kaa, 0, sizeof kaa); __builtin_memset(bb, 0, sizeof bb); __builtin_memset(gb, 0, sizeof gb);
   f32 W = 0;
   for (int o = 0; o < 8; o++) {
     f32 s = w[o]; if (s <= 0) continue; W += s;
-    for (int i = 0; i < 576; i++) kuu[0][i] += s * KUU[o][0][i];
-    for (int i = 0; i < 216; i++) kau[0][i] += s * KAU[o][0][i];
-    for (int i = 0; i < 81; i++) kaa[0][i] += s * KAA[o][0][i];
-    for (int i = 0; i < 144; i++) bb[0][i] += s * BB[o][0][i];
-    for (int i = 0; i < 54; i++) gb[0][i] += s * GB[o][0][i];
+    for (int i = 0; i < 576; i++) FLAT(kuu)[i] += s * FLAT(KUU[o])[i];
+    for (int i = 0; i < 216; i++) FLAT(kau)[i] += s * FLAT(KAU[o])[i];
+    for (int i = 0; i < 81; i++) FLAT(kaa)[i] += s * FLAT(KAA[o])[i];
+    for (int i = 0; i < 144; i++) FLAT(bb)[i] += s * FLAT(BB[o])[i];
+    for (int i = 0; i < 54; i++) FLAT(gb)[i] += s * FLAT(GB[o])[i];
   }
   f32 iv = 1 / (W * (f32)VO), m[6][9], Dm[6][9];
-  for (int i = 0; i < 54; i++) m[0][i] = gb[0][i] * iv;
+  for (int i = 0; i < 54; i++) FLAT(m)[i] = FLAT(gb)[i] * iv;
   for (int i = 0; i < 6; i++) for (int j = 0; j < 9; j++) { f32 s = 0; for (int k = 0; k < 6; k++) s += (f32)DM[i][k] * m[k][j]; Dm[i][j] = s; }
   for (int i = 0; i < 9; i++) for (int k = 0; k < 6; k++) { f32 s = Dm[k][i]; if (s == 0) continue; for (int j = 0; j < 24; j++) kau[i][j] -= s * bb[k][j]; f32 t = s * W * (f32)VO; for (int j = 0; j < 9; j++) kaa[i][j] -= t * m[k][j]; }
   /* Cholesky kaa = L L^T, Y = L^-1 kau, K = kuu - Y^T Y */
@@ -549,8 +580,8 @@ static void condense(const f32 *w, f32 *K, f32 *A, f32 *mean) {
   if (K) { for (int k = 0; k < 9; k++) for (int i = 0; i < 24; i++) { f32 s = kau[k][i]; for (int j = 0; j < 24; j++) kuu[i][j] -= s * kau[k][j]; } __builtin_memcpy(K, kuu, sizeof kuu); }
   if (A) {
     for (int i = 8; i >= 0; i--) { for (int k = i + 1; k < 9; k++) { f32 s = L[k][i]; for (int j = 0; j < 24; j++) kau[i][j] -= s * kau[k][j]; } f32 s = L[i][i]; for (int j = 0; j < 24; j++) kau[i][j] *= s; }
-    for (int i = 0; i < 216; i++) A[i] = -kau[0][i];
-    for (int i = 0; i < 54; i++) mean[i] = m[0][i];
+    for (int i = 0; i < 216; i++) A[i] = -FLAT(kau)[i];
+    for (int i = 0; i < 54; i++) mean[i] = FLAT(m)[i];
   }
 }
 f32 KUU[8][24][24], KAU[8][9][24], KAA[8][9][9], BB[8][6][24], GB[8][6][9];
@@ -583,7 +614,6 @@ static void setupElement(f64 hx, f64 hy, f64 hz, f64 nu, i32 nc) {
   for (int p = 32; p >= 24; p--) for (int i = 0; i < p; i++) { f64 f = K[i][p] / K[p][p]; for (int j = 0; j <= p; j++) K[i][j] -= f * K[p][j]; }
   for (int i = 0; i < 24; i++) for (int j = 0; j < 24; j++) K0[24 * i + j] = K[i][j];
 #define HAD(p, a) ((__builtin_popcount((p) & ~(a)) & 1) ? -1. : 1.)
-#define KH(c, p, e, r) ({ f64 s_ = 0; for (int a_ = 0; a_ < 8; a_++) for (int b_ = 0; b_ < 8; b_++) s_ += HAD(p, a_) * K[(c) * 8 + a_][(e) * 8 + b_] * HAD(r, b_); s_ / 64; })
   /* p = px + 2 py + 4 pz. order: normal strains 0-5, shears xy xz yz 6-14, bending 15-23, twist 24-29, last three 30-32 */
   C0[0] = KH(0, 1, 0, 1); C0[1] = KH(0, 1, 1, 2); C0[2] = KH(0, 1, 2, 4); C0[3] = KH(1, 2, 1, 2); C0[4] = KH(1, 2, 2, 4); C0[5] = KH(2, 4, 2, 4);
   C0[6] = KH(0, 2, 0, 2); C0[7] = KH(0, 2, 1, 1); C0[8] = KH(1, 1, 1, 1);
@@ -618,7 +648,6 @@ static i32 *ncut_cell; static u64 *ncut_oct; static i32 ncutN;
 static f32 planeFrac(f32 d, const f32 *n) {
   f64 z = MAX(absf(n[0]), MAX(absf(n[1]), absf(n[2]))) + 1e-30, a[3] = { MAX(absf(n[0]) / z, 2e-3), MAX(absf(n[1]) / z, 2e-3), MAX(absf(n[2]) / z, 2e-3) }, s = a[0] + a[1] + a[2], t = -d / z + .5 * s;
   if (t <= 0) return 0; if (t >= s) return 1;
-#define CU(v) ({ f64 v_ = (v); v_ > 0 ? v_ * v_ * v_ : 0; })
   f64 v = CU(t) - CU(t - a[0]) - CU(t - a[1]) - CU(t - a[2]) + CU(t - a[0] - a[1]) + CU(t - a[0] - a[2]) + CU(t - a[1] - a[2]);
   v /= 6 * a[0] * a[1] * a[2]; return v < 0 ? 0 : v > 1 ? 1 : (f32)v;
 }
@@ -631,18 +660,22 @@ static void raster(Level *L) {
   f32 half[3] = { hx * B * .5f, hy * B * .5f, hz * B * .5f }, R = sqf(DOT(half, half)), hd = .5f * sqf(hx * hx + hy * hy + hz * hz), hm = MAX(hx, MAX(hy, hz));
   /* pass 1 marks cells near the surface, pass 2 measures them */
   i32 nb = 0;
-  for (i32 K = 0; K < nz; K += B) for (i32 J = 0; J < ny; J += B) for (i32 I = 0; I < nx; I += B) {
+  PIECES(K, 0, nz, B) { OWN_LIST for (i32 J = 0; J < ny; J += B) for (i32 I = 0; I < nx; I += B) {
     f32 c[3] = { gw.o[0] + I * hx + half[0], gw.o[1] + J * hy + half[1], gw.o[2] + K * hz + half[2] };
     i32 nl = cull(c, R, 2 * hd * lipschitz, blkList); f32 d = nl ? sdf(blkList, nl, c) : BIG; int far = absf(d) > (R + hd) * lipschitz;
     for (i32 k = K; k < MIN(nz, K + B); k++) for (i32 j = J; j < MIN(ny, J + B); j++) { f32 *f = L->fill + nx * (j + ny * k); i32 e = MIN(nx, I + B);
       if (far) for (i32 i = I; i < e; i++) f[i] = d < 0;
-      else for (i32 i = I; i < e; i++) { f32 p[3] = { gw.o[0] + (i + .5f) * hx, gw.o[1] + (j + .5f) * hy, gw.o[2] + (k + .5f) * hz }, v = sdf(blkList, nl, p); if (absf(v) > hd * lipschitz * 1.0005f) f[i] = v < 0; else { f[i] = .5f; nb++; } } }
-  }
-  ncut_cell = alloc((u64)(nb + 1) * 4); ncut_oct = alloc((u64)(nb + 1) * 8); ncutN = 0; i32 last = -1, nl = 0;
-  for (i32 k = 0; k < nz; k++) for (i32 j = 0; j < ny; j++) for (i32 i = 0; i < nx; i++) {
+      else for (i32 i = I; i < e; i++) { f32 p[3] = { gw.o[0] + (i + .5f) * hx, gw.o[1] + (j + .5f) * hy, gw.o[2] + (k + .5f) * hz }, v = sdf(blkList, nl, p); if (absf(v) > hd * lipschitz * 1.0005f) f[i] = v < 0; else { f[i] = .5f; NEAR_CELL; } } }
+  } }
+  PIECES_END
+#ifdef CW_NATIVE
+  nb = countNear(L);
+#endif
+  ncut_cell = alloc((u64)(nb + 1) * 4); ncut_oct = alloc((u64)(nb + 1) * 8); ncutN = 0; i32 lastB = -1, nl = 0;
+  PIECES(k, 0, nz, 1) { OWN_LIST OWN_CUTS(k) for (i32 j = 0; j < ny; j++) for (i32 i = 0; i < nx; i++) {
     i32 q = i + nx * (j + ny * k); if (L->fill[q] != .5f) continue;
     i32 bk = (i >> 2) + 1024 * ((j >> 2) + 1024 * (k >> 2));
-    if (bk != last) { last = bk; f32 c[3] = { gw.o[0] + ((i & ~3) + 2) * hx, gw.o[1] + ((j & ~3) + 2) * hy, gw.o[2] + ((k & ~3) + 2) * hz }; nl = cull(c, 4.1f * hd, 2 * hd * lipschitz, blkList); }
+    if (bk != lastB) { lastB = bk; f32 c[3] = { gw.o[0] + ((i & ~3) + 2) * hx, gw.o[1] + ((j & ~3) + 2) * hy, gw.o[2] + ((k & ~3) + 2) * hz }; nl = cull(c, 4.1f * hd, 2 * hd * lipschitz, blkList); }
     f32 v[8], f[8], c[3] = { gw.o[0] + (i + .5f) * hx, gw.o[1] + (j + .5f) * hy, gw.o[2] + (k + .5f) * hz };
     for (int o = 0; o < 8; o++) { f32 p[3] = { c[0] + (o & 1 ? .25f : -.25f) * hx, c[1] + (o & 2 ? .25f : -.25f) * hy, c[2] + (o & 4 ? .25f : -.25f) * hz }; v[o] = sdf(blkList, nl, p); }
     /* gradient per unit length from the eight samples */
@@ -661,11 +694,19 @@ static void raster(Level *L) {
       f[o] = s / 27; sum += f[o];
     }
     sum *= .125f;
-    if (sum < .004f) L->fill[q] = 0; else if (sum > .9985f) L->fill[q] = 1; else { pushCut(q, f); L->fill[q] = sum; }
-  }
+    if (sum < .004f) L->fill[q] = 0; else if (sum > .9985f) L->fill[q] = 1; else { PUT_CUT(q, f); L->fill[q] = sum; }
+  } }
+  PIECES_END
+#ifdef CW_NATIVE
+  packCuts(L);
+#endif
 }
 static void coarsen(Level *F, Level *L) { /* octant weight of a coarse cell = fill of the finer cell sitting there */
   i32 nx = L->nx, ny = L->ny, nz = L->nz, cap = 0;
+#ifdef CW_NATIVE
+  halve(F, L);
+  return;
+#endif
   for (i32 pass = 0; pass < 2; pass++) {
     i32 n = 0;
     for (i32 k = 0; k < nz; k++) for (i32 j = 0; j < ny; j++) for (i32 i = 0; i < nx; i++) {
@@ -753,7 +794,8 @@ static void buildCells(Level *L) {
   for (i32 c = 0; c < nc; c++) if (touch[c] && L->slot[c] < 0) { L->dc[nd] = c; L->doct[nd] = ~0ull; L->slot[c] = nd; nd++; }
   L->nd = nd;
   L->ws = nx + 8; L->w = zalloc((u64)L->ws * ny * nz * 4);
-  for (i32 r = 0; r < ny * nz; r++) for (i32 i = L->c0[r]; i < L->c1[r]; i++) L->w[r * L->ws + i] = L->slot[r * nx + i] < 0 ? L->fill[r * nx + i] : 0;
+  POINTS(r, ny * nz) for (i32 i = L->c0[r]; i < L->c1[r]; i++) L->w[r * L->ws + i] = L->slot[r * nx + i] < 0 ? L->fill[r * nx + i] : 0;
+  POINTS_END
   /* flat faces give long runs of cells with the same octants: share their matrix. Cells with supports are never shared. */
   u32 hs = 1; while (hs < (u32)nd * 2 + 16) hs <<= 1; i32 *ht = alloc((u64)hs * 4); for (u32 i = 0; i < hs; i++) ht[i] = -1;
   i32 *first = alloc((u64)(nd + 1) * 4); i32 nm = 0;
@@ -765,13 +807,17 @@ static void buildCells(Level *L) {
     if (ht[p] < 0) { ht[p] = e; first[nm] = e; L->dm[e] = nm++; } else L->dm[e] = L->dm[ht[p]];
   }
   L->nmat = nm; L->mat = alloc((u64)nm * mm * 4 + 64);
-  for (i32 k = 0; k < nm; k++) {
+  PIECES(k, 0, nm, 1) {
     f32 *K = L->mat + (u64)k * mm, w[8]; u64 o = L->doct[first[k]];
     for (int i = 0; i < 8; i++) w[i] = MAX((f32)(o >> (8 * i) & 255) / 255.f, 1.5e-3f);
     if (NC == 3) { if (o == ~0ull) __builtin_memcpy(K, K0, sizeof K0); else condense(w, K, 0, 0); }
-    else for (int i = 0; i < 64; i++) { f64 s = 0; for (int p = 0; p < 8; p++) s += w[p] * TO_[p][0][i]; K[i] = s; }
+    else for (int i = 0; i < 64; i++) { f64 s = 0; for (int p = 0; p < 8; p++) s += w[p] * FLAT(TO_[p])[i]; K[i] = s; }
     for (int i = 0; i < mm; i++) K[i] *= L->s;
   }
+  PIECES_END
+#ifdef CW_NATIVE
+  tiles(L);
+#endif
   /* supports: stiffness spread over the surface pieces */
   f32 sc = 1 / (gw.h[0] * gw.h[0]);
   for (i32 s = 0; s < nsm; s++) {
@@ -787,7 +833,9 @@ static void buildCells(Level *L) {
 
 /* ================================================================ products with the stiffness ================================================================ */
 enum { MAXN = 2064 };
+#ifndef CW_NATIVE
 static f32 tb[12][MAXN] __attribute__((aligned(16))), pb[12][MAXN] __attribute__((aligned(16))), qb[12][MAXN] __attribute__((aligned(16)));
+#endif
 NOINL void cellsRow3(i32 n, const f32 *restrict w, f32 s) {
   const f32 *restrict a0 = tb[0], *restrict a1 = tb[1], *restrict a2 = tb[2], *restrict a3 = tb[3], *restrict b0 = tb[4], *restrict b1 = tb[5], *restrict b2 = tb[6], *restrict b3 = tb[7], *restrict c0 = tb[8], *restrict c1 = tb[9], *restrict c2 = tb[10], *restrict c3 = tb[11];
 #define LD(p) wasm_v128_load((p) + i)
@@ -796,7 +844,7 @@ NOINL void cellsRow3(i32 n, const f32 *restrict w, f32 s) {
 #define SUB wasm_f32x4_sub
 #define MUL wasm_f32x4_mul
   v128_t k[33]; for (int j = 0; j < 33; j++) k[j] = wasm_f32x4_splat(C0[j] * s);
-  for (i32 i = 0; i < n; i += 4) {
+  for (i32 i = 0; i < n; i += QW) {
     v128_t W = LD(w), p, r;
     /* sums (S) and differences (D) along x of the four y,z products of each component */
 #define SD(nm, arr) v128_t nm##l = LD(arr), nm##h = L1(arr), nm##S = ADD(nm##h, nm##l), nm##D = SUB(nm##h, nm##l); (void)nm##S; (void)nm##D;
@@ -823,7 +871,7 @@ NOINL void cellsRow3(i32 n, const f32 *restrict w, f32 s) {
 }
 NOINL void cellsRow1(i32 n, const f32 *restrict w, f32 s) {
   v128_t k[8]; for (int j = 0; j < 8; j++) k[j] = wasm_f32x4_splat(T0H[j] * s);
-  for (i32 i = 0; i < n; i += 4) { v128_t W = LD(w);
+  for (i32 i = 0; i < n; i += QW) { v128_t W = LD(w);
     for (int c = 0; c < 4; c++) { v128_t l = LD(tb[c]), h = L1(tb[c]), fS = MUL(W, MUL(k[2 * c], ADD(h, l))), fD = MUL(W, MUL(k[2 * c + 1], SUB(h, l))); wasm_v128_store(pb[c] + i, SUB(fS, fD)); wasm_v128_store(qb[c] + i, ADD(fS, fD)); } }
 }
 NOINL void toRows(i32 n, const f32 *restrict xa, const f32 *restrict xb, const f32 *restrict xc, const f32 *restrict xd, f32 *restrict t0, f32 *restrict t1, f32 *restrict t2, f32 *restrict t3) {
@@ -834,6 +882,7 @@ NOINL void fromRows(i32 n, int c, f32 *restrict ya, f32 *restrict yb, f32 *restr
   for (int s = 0; s < 4; s++) { f32 *restrict t = tb[4 * c + s], *restrict p = pb[4 * c + s], *restrict q = qb[4 * c + s]; p[n] = 0; t[0] = p[0]; for (i32 i = 1; i <= n; i++) t[i] = p[i] + q[i - 1]; }
   for (i32 i = 0; i <= n; i++) { f32 A = t0[i] - t2[i], B = t1[i] - t3[i], C = t0[i] + t2[i], E = t1[i] + t3[i]; ya[i] += A - B; yb[i] += A + B; yc[i] += C - E; yd[i] += C + E; }
 }
+#ifndef CW_NATIVE
 /* takes the mean out of each component's eight values */
 INL void level8(f32 *u) {
   for (int c = 0; c < NC; c++) { v128_t a = wasm_v128_load(u + 8 * c), b = wasm_v128_load(u + 8 * c + 4), s = ADD(a, b); s = ADD(s, wasm_i32x4_shuffle(s, s, 2, 3, 0, 1)); s = ADD(s, wasm_i32x4_shuffle(s, s, 1, 0, 3, 2)); s = MUL(s, wasm_f32x4_const_splat(.125f)); wasm_v128_store(u + 8 * c, SUB(a, s)); wasm_v128_store(u + 8 * c + 4, SUB(b, s)); }
@@ -871,14 +920,16 @@ static void apply(Level *L, const f32 *x, f32 *y) { /* y = A x */
   if (L->sig != 0) for (int c = 0; c < NC; c++) { const f32 *restrict X = x + (u64)c * N, *restrict M = L->mass; f32 *restrict Y = y + (u64)c * N; f32 s = L->sig; for (i32 i = 0; i < N; i++) Y[i] += s * M[i] * X[i]; }
 }
 static f64 dot(const f32 *restrict a, const f32 *restrict b, i32 n) { f64 s = 0; for (i32 i = 0; i < n; i += 512) { f32 t = 0; i32 e = MIN(n, i + 512); for (i32 j = i; j < e; j++) t += a[j] * b[j]; s += t; } return s; }
+#endif
 
 /* lumped mass, normalised so a full finest cell weighs hx hy hz ; also the diagonal */
 static void diagonals(Level *L) {
   i32 N = L->N, nx = L->nx, ny = L->ny; f32 *g = zalloc((u64)N * NC * 4 + 64); L->mass = zalloc((u64)N * 4 + 64); f32 v = (f32)(H3[0] * H3[1] * H3[2]) * L->h * L->h * L->h / 8;
-  for (i32 k = 0; k < L->nz; k++) for (i32 j = 0; j < ny; j++) { i32 r = j + ny * k; ROWS(L, j, k); i32 rr[4] = { ra, rb, rc, rd };
+  LAYERS(k, L->nz) for (i32 j = 0; j < ny; j++) { i32 r = j + ny * k; ROWS(L, j, k); i32 rr[4] = { ra, rb, rc, rd };
     for (i32 i = L->c0[r]; i < L->c1[r]; i++) { f32 w = L->w[r * L->ws + i], f = L->fill[r * nx + i]; if (f <= 0) continue; i32 sl = L->slot[r * nx + i];
       for (int s = 0; s < 8; s++) { i32 n = rr[s >> 1] + i + (s & 1); f32 fm = f; if (sl >= 0) { fm = 0; for (int o = 0; o < 8; o++) { f32 q = 1; for (int d = 0; d < 3; d++) q *= (o >> d & 1) == (s >> d & 1) ? 1.5f : .5f; fm += q * (L->doct[sl] >> (8 * o) & 255) / 255.f; } fm *= .125f; } L->mass[n] += v * fm;
         if (w > 0) for (int c = 0; c < NC; c++) g[(u64)c * N + n] += w * L->s * (NC == 3 ? K0[25 * (8 * c + s)] : (T0H[0] + T0H[1] + T0H[2] + T0H[3] + T0H[4] + T0H[5] + T0H[6] + T0H[7])); } } }
+  LAYERS_END
   for (i32 e = 0; e < L->nd; e++) { i32 m = 8 * NC; const f32 *K = L->mat + (u64)L->dm[e] * m * m; for (int c = 0; c < NC; c++) for (int s = 0; s < 8; s++) g[(u64)c * N + L->dn[4 * e + (s >> 1)] + (s & 1)] += K[(m + 1) * (8 * c + s)]; }
   L->dinv = g;
 }
@@ -888,11 +939,12 @@ static void invertDiag(Level *L) { i32 N = L->N; for (int c = 0; c < NC; c++) fo
 static void powerIter(Level *L, i32 its, f32 start) {
   i32 n = L->N * NC; f32 *x = L->x, *y = L->r; u32 s = 12345; f64 l = start;
   for (i32 i = 0; i < n; i++) { s = s * 1664525u + 1013904223u; x[i] = L->dinv[i] > 0 ? (f32)(i32)s * 4.6566e-10f : 0; }
-  for (i32 it = 0; it < its; it++) { f64 a = sqd(dot(x, x, n)); if (a <= 0) break; f32 q = 1 / a; for (i32 i = 0; i < n; i++) x[i] *= q; apply(L, x, y); for (i32 i = 0; i < n; i++) x[i] = y[i] * L->dinv[i]; l = sqd(dot(x, x, n)); }
+  for (i32 it = 0; it < its; it++) { f64 a = sqd(dot(x, x, n)); if (a <= 0) break; f32 q = 1 / a; LOOP(i, n) x[i] *= q; LOOP_END apply(L, x, y); LOOP(i, n) x[i] = y[i] * L->dinv[i]; LOOP_END l = sqd(dot(x, x, n)); }
   L->lam = (f32)(l * 1.12);
 }
 
 /* ================================================================ multigrid ================================================================ */
+#ifndef CW_NATIVE
 static f32 row1[MAXN];
 static void prolong(Level *C, Level *F, const f32 *restrict xc, f32 *restrict xf) { /* xf += P xc */
   for (int c = 0; c < NC; c++) for (i32 k = 0; k <= F->nz; k++) for (i32 j = 0; j <= F->ny; j++) {
@@ -916,6 +968,7 @@ static void restrict_(Level *F, Level *C, const f32 *restrict rf, f32 *restrict 
       f32 w = (j & 1 ? .5f : 1) * (k & 1 ? .5f : 1); i32 R = J + C->my * K; i32 p = MAX(lo, C->r0[R]), q = MIN(hi + 1, C->r1[R]); f32 *restrict X = bc + (u64)c * C->N + C->row[R]; for (i32 I = p; I < q; I++) X[I] += w * t[I]; }
   }
 }
+#endif
 /* direct solve on the coarsest grid: banded Cholesky in double, nodes ordered along the longest side */
 static void coarseFactor(Level *L) {
   i32 N = L->N, n = N * NC; cholMap = alloc((u64)N * 4); for (i32 i = 0; i < N; i++) cholMap[i] = -1; i32 q = 0;
@@ -926,7 +979,7 @@ static void coarseFactor(Level *L) {
   for (i32 k = 0; k < L->nz; k++) for (i32 j = 0; j < L->ny; j++) { i32 r = j + L->ny * k; ROWS(L, j, k); i32 rr[4] = { ra, rb, rc, rd };
     for (i32 i = L->c0[r]; i < L->c1[r]; i++) {
       i32 c = r * L->nx + i; if (L->fill[c] <= 0) continue; i32 sl = L->slot[c]; i32 m = 8 * NC; f32 w = sl < 0 ? L->w[r * L->ws + i] * L->s : 1; const f32 *K = sl >= 0 ? L->mat + (u64)L->dm[sl] * m * m : K0; f32 kt[64];
-      if (sl < 0 && NC == 1) { for (int a = 0; a < 64; a++) { f64 s = 0; for (int o = 0; o < 8; o++) s += TO_[o][0][a]; kt[a] = s; } K = kt; }
+      if (sl < 0 && NC == 1) { for (int a = 0; a < 64; a++) { f64 s = 0; for (int o = 0; o < 8; o++) s += FLAT(TO_[o])[a]; kt[a] = s; } K = kt; }
       for (int a = 0; a < m; a++) for (int b = 0; b < m; b++) { i32 I = cholMap[rr[(a & 7) >> 1] + i + (a & 1)] * NC + (a >> 3), J = cholMap[rr[(b & 7) >> 1] + i + (b & 1)] * NC + (b >> 3); if (I >= J) A[(u64)I * W + I - J] += (f64)w * K[a * m + b]; }
     } }
   f64 dm = 0; for (i32 i = 0; i < N; i++) for (int c = 0; c < NC; c++) { f64 *d = A + (u64)(cholMap[i] * NC + c) * W; *d += L->sig * L->mass[i]; if (*d > dm) dm = *d; }
@@ -943,23 +996,23 @@ static void coarseSolve(Level *L, const f32 *b, f32 *x) {
   for (i32 i = 0; i < n; i++) { f64 s = y[i], *Ai = A + (u64)i * W; i32 m = MIN(i, W - 1); for (i32 l = 1; l <= m; l++) s -= Ai[l] * y[i - l]; y[i] = s * Ai[0]; }
   for (i32 i = n - 1; i >= 0; i--) { f64 *Ai = A + (u64)i * W, s = y[i] * Ai[0]; y[i] = s; i32 m = MIN(i, W - 1); for (i32 l = 1; l <= m; l++) y[i - l] -= Ai[l] * s; }
   for (i32 i = 0; i < N; i++) for (int c = 0; c < NC; c++) x[(u64)c * N + i] = y[cholMap[i] * NC + c];
-  top = (u32)(unsigned long)y;
+  top = HANDLE(y);
 }
 /* Chebyshev smoothing. zero: x starts at 0 and r = b on entry. Leaves r = b - A x up to date only if keep */
 static void smooth(Level *L, f32 *restrict x, f32 *restrict r, int zero, int keep) {
   i32 n = L->N * NC; f32 *restrict d = L->d, *restrict t = L->t, *restrict D = L->dinv; f32 b = L->lam, a = b / spread, th = .5f * (a + b), de = .5f * (b - a), si = th / de, rho = 1 / si, q = 1 / th;
-  if (zero) for (i32 i = 0; i < n; i++) { d[i] = q * D[i] * r[i]; x[i] = d[i]; } else for (i32 i = 0; i < n; i++) { d[i] = q * D[i] * r[i]; x[i] += d[i]; }
-  for (i32 s = 1; s < deg; s++) { apply(L, d, t); f32 rn = 1 / (2 * si - rho), c1 = rn * rho, c2 = 2 * rn / de; for (i32 i = 0; i < n; i++) { r[i] -= t[i]; d[i] = c1 * d[i] + c2 * D[i] * r[i]; x[i] += d[i]; } rho = rn; }
-  if (keep) { apply(L, d, t); for (i32 i = 0; i < n; i++) r[i] -= t[i]; }
+  if (zero) { LOOP(i, n) { d[i] = q * D[i] * r[i]; x[i] = d[i]; } LOOP_END } else { LOOP(i, n) { d[i] = q * D[i] * r[i]; x[i] += d[i]; } LOOP_END }
+  for (i32 s = 1; s < deg; s++) { apply(L, d, t); f32 rn = 1 / (2 * si - rho), c1 = rn * rho, c2 = 2 * rn / de; LOOP(i, n) { r[i] -= t[i]; d[i] = c1 * d[i] + c2 * D[i] * r[i]; x[i] += d[i]; } LOOP_END rho = rn; }
+  if (keep) { apply(L, d, t); LOOP(i, n) r[i] -= t[i]; LOOP_END }
 }
 static void vcycle(i32 l, const f32 *b, f32 *x) { /* x = M^-1 b */
   Level *L = LV + l; i32 n = L->N * NC;
   if (l == nlev - 1) { coarseSolve(L, b, x); return; }
-  Level *C = L + 1; f32 *restrict r = L->r; for (i32 i = 0; i < n; i++) r[i] = b[i];
+  Level *C = L + 1; f32 *restrict r = L->r; LOOP(i, n) r[i] = b[i]; LOOP_END
   smooth(L, x, r, 1, 1);
   restrict_(L, C, r, C->b); vcycle(l + 1, C->b, C->x);
   f32 *restrict e = L->d, *restrict t = L->t; __builtin_memset(e, 0, (u64)n * 4); prolong(C, L, C->x, e); apply(L, e, t);
-  for (i32 i = 0; i < n; i++) { x[i] += e[i]; r[i] -= t[i]; }
+  LOOP(i, n) { x[i] += e[i]; r[i] -= t[i]; } LOOP_END
   smooth(L, x, r, 0, 0);
 }
 
@@ -988,7 +1041,7 @@ i32 API(q_build)(f32 shift, i32 degree, i32 maxDirect) {
 }
 i32 API(q_levels)(void) { return nlev; }
 i32 API(q_info)(i32 l, i32 k) { Level *L = LV + l; i32 v[] = { L->nx, L->ny, L->nz, L->N, L->nd, L->nmat, (i32)(L->lam * 1000), L->ny + 1 }; return v[k]; }
-u32 API(q_ptr)(i32 l, i32 k) { Level *L = LV + l; void *v[] = { L->x, L->b, L->mass, L->row, L->r0, L->r1, L->fill, L->dinv }; return (u32)(unsigned long)v[k]; }
+u32 API(q_ptr)(i32 l, i32 k) { Level *L = LV + l; void *v[] = { L->x, L->b, L->mass, L->row, L->r0, L->r1, L->fill, L->dinv }; return HANDLE(v[k]); }
 void API(q_tune)(i32 d, f32 s) { deg = d; spread = s; }
 
 /* loads on the finest grid, passed down to the others. body force per volume (finest-cell units) g ; spin: w^2 rho about an axis ; returns the largest nodal value */
@@ -1039,16 +1092,16 @@ f64 API(q_cgRun)(i32 its, f64 tol) {
   Level *L = LV + cg.l; i32 n = L->N * NC; if (cg.l == nlev - 1) return 0; f32 *restrict x = cg.x, *restrict r = cg.r, *restrict z = cg.z, *restrict p = cg.p, *restrict q = cg.q;
   for (i32 it = 0; it < its && cg.res > tol; it++) {
     apply(L, p, q); f64 pq = dot(p, q, n); if (!(pq > 0)) return -1; f32 a = cg.rz / pq;
-    for (i32 i = 0; i < n; i++) { x[i] += a * p[i]; r[i] -= a * q[i]; }
+    LOOP(i, n) { x[i] += a * p[i]; r[i] -= a * q[i]; } LOOP_END
     vcycle(cg.l, r, z); f64 rz = dot(r, z, n); if (!(rz >= 0)) return -2; f32 be = rz / cg.rz; f64 zq = 0; (void)zq;
-    for (i32 i = 0; i < n; i++) p[i] = z[i] + be * p[i];
+    LOOP(i, n) p[i] = z[i] + be * p[i]; LOOP_END
     cg.rz = rz; cg.res = sqd(rz / cg.bz); if (cg.it < 128) hist[cg.it] = cg.res; cg.it++;
   }
   return cg.res;
 }
 i32 API(q_cgIts)(void) { return cg.it; }
 f64 API(q_cgHist)(i32 k) { return hist[k]; }
-void API(q_cgEnd)(void) { Level *L = LV + cg.l; if (cg.l < nlev - 1) __builtin_memcpy(L->x, cg.x, (u64)L->N * NC * 4); top = (u32)(unsigned long)cg.x; }
+void API(q_cgEnd)(void) { Level *L = LV + cg.l; if (cg.l < nlev - 1) __builtin_memcpy(L->x, cg.x, (u64)L->N * NC * 4); top = HANDLE(cg.x); }
 void API(q_up)(i32 l) { Level *C = LV + l, *F = LV + l - 1; __builtin_memset(F->x, 0, (u64)F->N * NC * 4); prolong(C, F, C->x, F->x); }
 void API(q_scaleX)(f32 s) { f32 *x = LV[0].x; i32 n = LV[0].N * NC; for (i32 i = 0; i < n; i++) x[i] *= s; }
 f64 API(q_work)(i32 l) { return dot(LV[l].b, LV[l].x, LV[l].N * NC); }
@@ -1068,7 +1121,7 @@ void API(q_dump)(i32 l, const f32 *x, f32 *u) {
   for (int pass = 0; pass < 2; pass++) { u8 mark = 2 + pass; for (i32 k = 0; k < mz; k++) for (i32 j = 0; j < my; j++) for (i32 i = 0; i < mx; i++) { i32 q = i + mx * (j + my * k); if (have[q]) continue; i32 n = 0; f32 s[3] = { 0, 0, 0 };
     for (int d = 0; d < 6; d++) { i32 a = i + (d == 0) - (d == 1), b = j + (d == 2) - (d == 3), c = k + (d == 4) - (d == 5); if (a < 0 || b < 0 || c < 0 || a >= mx || b >= my || c >= mz) continue; i32 p = a + mx * (b + my * c); if (!have[p] || have[p] == mark) continue; n++; for (int e = 0; e < NC; e++) s[e] += u[(u64)e * M + p]; }
     if (n) { have[q] = mark; for (int e = 0; e < NC; e++) u[(u64)e * M + q] = s[e] / n; } } }
-  top = (u32)(unsigned long)have;
+  top = HANDLE(have);
 }
 
 /* reaction of condition c: force and moment about the origin (finest-cell units) for solution x on level 0 */
@@ -1106,7 +1159,10 @@ void API(q_sample)(i32 l, const f32 *x, const f32 *P, i32 np, const u8 *nn, cons
   Level *L = LV + l; if (!x) x = L->x; i32 N = L->N, nx = L->nx, ny = L->ny, nz = L->nz, nc = nx * ny * nz; u32 mk = top; f32 h[3] = { gw.h[0] * L->h, gw.h[1] * L->h, gw.h[2] * L->h };
   if (S) { csSlot = alloc((u64)nc * 4); for (i32 i = 0; i < nc; i++) csSlot[i] = -1; csN = 0; cs = alloc(0); csCap = 0; }
   static const f32 zero3[3] = { 0, 0, 0 };
-  for (i32 ip = 0; ip < np; ip++) {
+#ifdef CW_NATIVE
+  if (S) fitCells(L, x, P, np, VN);
+#endif
+  POINTS(ip, np) {
     const f32 *pw = P + 3 * ip; f32 q[3], sh[8]; i32 ic[3]; const f32 *n0 = VN ? VN + 9 * ip : zero3;
     i32 c = cellOf(L, pw, n0, q, ic);
     if (c < 0) { for (int d = 0; d < NC; d++) if (U) U[NC * ip + d] = 0; if (S) for (int d = 0; d < 6; d++) S[6 * ip + d] = 0; continue; }
@@ -1119,7 +1175,7 @@ void API(q_sample)(i32 l, const f32 *x, const f32 *P, i32 np, const u8 *nn, cons
       i32 a = ic[0] + di, b = ic[1] + dj, e = ic[2] + dk; if (a < 0 || b < 0 || e < 0 || a >= nx || b >= ny || e >= nz) continue;
       f32 y[3] = { a + .5f - g[0], b + .5f - g[1], e + .5f - g[2] }, yn = DOT(y, nq), r2 = (DOT(y, y) - yn * yn) * wt + yn * yn * wn; if (r2 > 1) continue;
       i32 cc = a + nx * (b + ny * e); f32 f = L->fill[cc]; if (f < .12f) continue;
-      i32 sl = csSlot[cc]; if (sl < 0) { if (csN == csCap) { alloc(96 * 256 - 48); csCap += 256; } sl = csSlot[cc] = csN++; cellStress(L, x, cc, cs + 24 * sl); }
+      i32 sl = csSlot[cc]; CELL_FIT(sl, cc)
       const f32 *s = cs + 24 * sl; f32 t = 1 - r2, w = t * t * t * f; i32 own = L->slot[cc]; u64 o = own < 0 ? ~0ull : L->doct[own];
       if (o == ~0ull) { /* whole cell: its eight octant centres added up in closed form */
         f64 v[4] = { 1, y[0], y[1], y[2] }; for (int i = 0; i < 4; i++) { for (int j2 = 0; j2 <= i; j2++) A[i][j2] += w * (v[i] * v[j2] + (i && i == j2 ? .0625 : 0)); for (int k = 0; k < 6; k++) R[i][k] += w * (v[i] * s[k] + (i ? .125 * s[6 * i + k] : 0)); }
@@ -1136,6 +1192,7 @@ void API(q_sample)(i32 l, const f32 *x, const f32 *P, i32 np, const u8 *nn, cons
       o[0] += 2 * e[0] * n[0] - en * n[0] * n[0]; o[1] += 2 * e[1] * n[1] - en * n[1] * n[1]; o[2] += 2 * e[2] * n[2] - en * n[2] * n[2];
       o[3] += e[0] * n[1] + e[1] * n[0] - en * n[0] * n[1]; o[4] += e[1] * n[2] + e[2] * n[1] - en * n[1] * n[2]; o[5] += e[0] * n[2] + e[2] * n[0] - en * n[0] * n[2]; }
   }
+  POINTS_END
   top = mk;
 }
 /* heat flow density at points: -grad T (k = 1), from the cell centres nearby */
@@ -1153,7 +1210,7 @@ void API(q_energy)(f32 *out) {
 i32 API(q_pieces)(i32 l, i32 *tag) {
   Level *L = LV + l; i32 nx = L->nx, ny = L->ny, nz = L->nz, n = nx * ny * nz, np = 0; i32 *st = alloc((u64)n * 4 + 64); for (i32 i = 0; i < n; i++) tag[i] = -1;
   for (i32 i = 0; i < n; i++) { if (tag[i] >= 0 || L->fill[i] <= .02f) continue; i32 sp = 0; st[sp++] = i; tag[i] = np; while (sp) { i32 c = st[--sp], a = c % nx, b = c / nx % ny, e = c / nx / ny; for (int d = 0; d < 6; d++) { i32 x = a + (d == 0) - (d == 1), y = b + (d == 2) - (d == 3), z = e + (d == 4) - (d == 5); if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) continue; i32 q = x + nx * (y + ny * z); if (tag[q] < 0 && L->fill[q] > .02f) { tag[q] = np; st[sp++] = q; } } } np++; }
-  top = (u32)(unsigned long)st; return np;
+  top = HANDLE(st); return np;
 }
 i32 API(q_cellAt)(i32 l, const f32 *p, const f32 *n) { f32 q[3]; i32 ic[3]; return cellOf(LV + l, p, n, q, ic); }
 i32 API(q_sampleCell)(i32 l, i32 s) { f32 q[3]; i32 ic[3]; return cellOf(LV + l, sm[s].p, sm[s].n, q, ic); }
@@ -1169,6 +1226,7 @@ static void jacobi(f64 *A, f64 *V, i32 n) {
     for (i32 p = 0; p < n - 1; p++) for (i32 q = p + 1; q < n; q++) { f64 a = A[p * n + q]; if (absd(a) < 1e-300 || a * a < 1e-34 * absd(A[p * n + p] * A[q * n + q])) continue; f64 th = (A[q * n + q] - A[p * n + p]) / (2 * a), t = (th >= 0 ? 1 : -1) / (absd(th) + sqd(th * th + 1)), c = 1 / sqd(t * t + 1), z = t * c;
       for (i32 k = 0; k < n; k++) { f64 x = A[k * n + p], y = A[k * n + q]; A[k * n + p] = c * x - z * y; A[k * n + q] = z * x + c * y; } for (i32 k = 0; k < n; k++) { f64 x = A[p * n + k], y = A[q * n + k]; A[p * n + k] = c * x - z * y; A[q * n + k] = z * x + c * y; } for (i32 k = 0; k < n; k++) { f64 x = V[k * n + p], y = V[k * n + q]; V[k * n + p] = c * x - z * y; V[k * n + q] = z * x + c * y; } } }
 }
+#ifndef CW_NATIVE
 /* S_a^T [M] B_b for blocks of columns, in chunks that fit the cache */
 static void gram(Level *L, const f32 *A, i32 na, const f32 *B, i32 nb, int mass, int sym, f64 *G, i32 ld) {
   enum { Q = 256 }; i32 N = L->N; u64 st = (u64)N * NC + 16; f32 t[Q];
@@ -1178,22 +1236,25 @@ static void gram(Level *L, const f32 *A, i32 na, const f32 *B, i32 nb, int mass,
       for (i32 j = sym ? i : 0; j < nb; j++) { const f32 *restrict r = B + j * st + at; f32 s = 0; for (i32 k = 0; k < e; k++) s += q[k] * r[k]; G[i * ld + j] += s; } } }
   if (sym) for (i32 i = 0; i < na; i++) for (i32 j = 0; j < i; j++) G[i * ld + j] = G[j * ld + i];
 }
+#endif
 f32 *API(q_evStart)(i32 l, i32 m) { Level *L = LV + l; u64 n = (u64)L->N * NC + 16; ev.l = l; ev.m = m; ev.hasP = 0; ev.it = 0; ev.S = zalloc(n * 4 * 3 * m); ev.A = zalloc(n * 4 * 3 * m); return ev.S; }
 void API(q_evSeed)(i32 mode, i32 from) { /* start vectors: 0 smooth polynomials, 1 = keep what is there */
   Level *L = LV + ev.l; i32 N = L->N; (void)from; if (mode) return; u32 rs = 7;
   for (i32 v = 0; v < ev.m; v++) { f32 *x = ev.S + (u64)v * (N * NC + 16); for (i32 k = 0; k <= L->nz; k++) for (i32 j = 0; j <= L->ny; j++) { i32 r = j + L->my * k; for (i32 i = L->r0[r]; i < L->r1[r]; i++) { f32 X = 2.f * i / L->nx - 1, Y = 2.f * j / L->ny - 1, Z = 2.f * k / L->nz - 1; i32 n = L->row[r] + i; if (L->dinv[n] <= 0) continue;
     f32 f[8] = { 1, X, X * X, Y, Z, X * Y, X * Z, X * X * X }; for (int c = 0; c < 3; c++) { rs = rs * 1664525u + 1013904223u; f32 rnd = (f32)(i32)rs * 4.6566e-10f; i32 pc = v % 3, pf = v / 3; x[(u64)c * N + n] = (c == pc ? f[pf & 7] : 0) + .02f * rnd; } } } }
 }
+#ifndef CW_NATIVE
 static void combine(f32 *base, u64 st, i32 n, i32 ns, i32 nout, const f64 *C /* ns x nout */) { /* columns base[..ns] -> first nout columns, chunk by chunk */
   enum { Q = 256 }; static f32 tmp[3 * MB][Q];
   for (i32 a = 0; a < n; a += Q) { i32 e = MIN(Q, n - a);
     for (i32 o = 0; o < nout; o++) { f32 *restrict t = tmp[o]; for (i32 i = 0; i < e; i++) t[i] = 0; for (i32 s = 0; s < ns; s++) { f32 c = C[s * nout + o]; if (c == 0) continue; const f32 *restrict p = base + s * st + a; for (i32 i = 0; i < e; i++) t[i] += c * p[i]; } }
     for (i32 o = 0; o < nout; o++) { f32 *restrict p = base + o * st + a; const f32 *restrict t = tmp[o]; for (i32 i = 0; i < e; i++) p[i] = t[i]; } }
 }
+#endif
 /* Y -= X (X^T M Y), then columns to unit length */
 static void clean(Level *L, i32 m, i32 k) {
   i32 n = L->N * NC; u64 st = n + 16; f32 *Y = ev.S + m * st; u32 mk = top; f64 *G = alloc((u64)m * k * 8); gram(L, ev.S, m, Y, k, 1, 0, G, k);
-  for (i32 a = 0; a < n; a += 256) { i32 e = MIN(256, n - a); for (i32 j = 0; j < k; j++) { f32 *restrict y = Y + j * st + a; for (i32 i = 0; i < m; i++) { f32 c = G[i * k + j]; const f32 *restrict x = ev.S + i * st + a; for (i32 q = 0; q < e; q++) y[q] -= c * x[q]; } } }
+  PIECES(a, 0, n, 256) { i32 e = MIN(256, n - a); for (i32 j = 0; j < k; j++) { f32 *restrict y = Y + j * st + a; for (i32 i = 0; i < m; i++) { f32 c = G[i * k + j]; const f32 *restrict x = ev.S + i * st + a; for (i32 q = 0; q < e; q++) y[q] -= c * x[q]; } } } PIECES_END
   for (i32 j = 0; j < k; j++) { f64 g; gram(L, Y + j * st, 1, Y + j * st, 1, 1, 0, &g, 1); f32 c = g > 0 ? 1 / sqd(g) : 0; f32 *restrict y = Y + j * st; for (i32 i = 0; i < n; i++) y[i] *= c; }
   top = mk;
 }
@@ -1228,7 +1289,7 @@ f64 API(q_evRun)(i32 its, i32 want, f64 tol) {
     worst = 0; i32 k = m;
     if (ev.hasP) { __builtin_memcpy(ev.S + 2 * m * st, ev.S + m * st, m * st * 4); k = 2 * m; }
     for (i32 v = 0; v < m; v++) { f32 *restrict x = ev.S + v * st, *restrict ax = ev.A + v * st, *w = ev.S + (m + v) * st; f32 la = ev.lam[v];
-      for (int c = 0; c < NC; c++) { f32 *restrict W = L->b, *restrict M = L->mass; for (i32 i = 0; i < N; i++) W[(u64)c * N + i] = ax[(u64)c * N + i] - la * M[i] * x[(u64)c * N + i]; }
+      for (int c = 0; c < NC; c++) { f32 *restrict W = L->b, *restrict M = L->mass; LOOP(i, N) W[(u64)c * N + i] = ax[(u64)c * N + i] - la * M[i] * x[(u64)c * N + i]; LOOP_END }
       vcycle(ev.l, L->b, w); f64 rz = dot(L->b, w, n); ev.rn[v] = sqd(MAX(rz, 0) / MAX(ev.lam[v], 1e-30)); if (v < want && ev.rn[v] > worst) worst = ev.rn[v]; }
     if (worst < tol) { ev.hasP = 0; break; }
     clean(L, m, k); k = orthonormal(L, m, k); clean(L, m, k);
@@ -1239,6 +1300,6 @@ f64 API(q_evRun)(i32 its, i32 want, f64 tol) {
 }
 f64 API(q_evLam)(i32 k) { return ev.lam[k]; }
 i32 API(q_evIts)(void) { return ev.it; }
-u32 API(q_evVec)(i32 k) { return (u32)(unsigned long)(ev.S + (u64)k * (LV[ev.l].N * NC + 16)); }
+u32 API(q_evVec)(i32 k) { return HANDLE(ev.S + (u64)k * (LV[ev.l].N * NC + 16)); }
 /* carries the modes found on level l to the vectors of a new block on level l-1. src = pointer returned by q_evVec(0) before restarting */
 void API(q_evUp)(i32 l, const f32 *src, i32 m) { Level *C = LV + l, *F = LV + l - 1; for (i32 v = 0; v < m; v++) prolong(C, F, src + (u64)v * (C->N * NC + 16), ev.S + (u64)v * (F->N * NC + 16)); for (i32 v = 0; v < m; v++) { f32 *x = ev.S + (u64)v * (F->N * NC + 16); for (i32 i = 0; i < F->N * NC; i++) if (F->dinv[i] <= 0) x[i] = 0; } }

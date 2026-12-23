@@ -4,6 +4,8 @@
    TR.deckApdl.read(text, {name, units, include(name)})
         -> { doc, assets, script, issues:[{line, text, why, level:'skipped'|'changed'|'note'}], requests, summary, warnings:[text] }
         Nothing is dropped silently: every line that has no place here is listed in issues with the reason.
+        text may be the bytes of the file. A deck that carries a finished mesh (NBLOCK and EBLOCK, as front ends export it) is read by the
+        second half of this file, which keeps contacts, remote points, joints, bolts and load steps; anything that builds shapes goes the first way.
    TR.deckApdl.session({units})       -> { line(text) -> {out:[text], issues}, build() }   one line at a time, for a console
    TR.deckApdl.write(doc, geom, mesh, result, res, opts) -> text of a deck with the mesh, materials, loads and settings of a project
 
@@ -176,6 +178,7 @@
       const jump = (label) => { const t = L.findIndex((q) => q.t.trim().toUpperCase() === label); if (t < 0) throw new Skip('There is no label “' + label + '”.'); return t; };
       for (let i = 0; i < L.length; i++) {
         const l = L[i]; this.n = l.n; this.text = l.t;
+        if (l.bulk) { this.takeBulk(l.bulk); continue; }
         const w = uncomment(l.t).trim(); if (!w) continue;
         const u = w.toUpperCase(), h = u.split(/[,\s]/)[0];
         try {
@@ -193,7 +196,7 @@
             }
           } else if (h === '*ELSEIF' || h === '*ELSE') { const P = to.get(i); if (P) i = P.end; } else if (h === '*ENDIF' || h === '*END' || h[0] === ':') { /* nothing left to do */ } else if (h === '*GO') { const k = jump(cut(u)[1]); if (k <= i && (this.jumps = (this.jumps || 0) + 1) > 1e5) throw new Skip('This jump never ends.'); i = k; } else if (h === '*REPEAT') this.repeat(cut(w));
           else if (h === '*CREATE') { const P = to.get(i), e = P ? P.end : L.length; this.macros.set(cut(u)[1].replace(/\.MAC$/, ''), L.slice(i + 1, e)); i = e; } else if (h === 'NBLOCK' || h === 'EBLOCK' || h === 'CMBLOCK') i = this.block(h, cut(w), L, i);
-          else if (h === '/EXIT' || h === '/QUIT' || h === '/EOF') return; else if (h === '/COM' || h === '/STITLE' || h === 'C***') { /* a comment */ } else if (h === '/TITLE') this.title = w.slice(7).trim();
+          else if (h === '/EXIT' || h === '/QUIT' || h === '/EOF') return; else if (h === '/COM' || h === '/STITLE' || h === 'C***') { if (this.comment) this.comment(w); } else if (h === '/TITLE') this.title = w.slice(7).trim();
           else for (const part of splitDollar(w)) this.command(part.trim());
         } catch (x) {
           if (x instanceof Skip || (x && x.plain)) this.say('skipped', x.message); else { if (globalThis.TR_DEBUG) console.error(x); this.say('skipped', 'This line could not be read (' + (x && x.message) + ').'); }
@@ -232,11 +235,12 @@
       if (m) return this.assign(m[1], m[2], m[3]);
       const a = cut(w), h = a[0].toUpperCase(), s = h.slice(0, 4);
       if (s !== '*REP') this.lastCmd = w;
+      if (this.own) { const g = this.own(h, s, a, w); if (g) return g.call(this, a, w); }
       const f = H[h] || (h.length >= 4 && h[0] !== '*' && SHORT[s] ? H[SHORT[s]] : null);
       if (f) return f.call(this, a, w);
       if (this.macros.has(h)) return this.use([h, ...a]);
       const why = NOWAY[h] || NOWAY[s]; if (why) throw new Skip(why[0].toUpperCase() + why.slice(1) + '.');
-      if (quiet.has(s)) return; // pictures, listings, files
+      if (quiet.has(s)) { this.hush = (this.hush || 0) + 1; return; } // pictures, listings, files
       const inc = this.opt.include && this.opt.include(h); if (inc) return this.use([h, ...a], inc);
       throw new Skip('“' + a[0] + '” isn’t a command this reader knows.');
     }
@@ -486,6 +490,7 @@
 
   const H = {
     /* ---- general ---- */
+    '*TAXIS'(a) { const m = /^(\w+)(\(.*\))?$/.exec(a[1].replace(/\s/g, '')), p = m && this.par.get(m[1].toUpperCase()); if (!(p instanceof Arr)) throw new Skip('“' + a[1] + '” is not a table.'); const ix = m[2] ? cut(m[2].slice(1, -1)).map((x) => this.num(x)) : [1], ax = this.int(a[2], 1); a.slice(3).forEach((v, i) => { if (v === '') return; const k = [ax === 1 ? ix[0] + i : 0, ax === 2 ? (ix[ax - 1] || 1) + i : ax === 1 ? 0 : 0, 1]; p.set(k, this.num(v)); }); },
     '/CLEAR'() { const p = this.par; this.reset(); this.par = p; this.par.clear(); }, '*SET'(a) { this.assign(a[1], /\(/.test(a[1]) ? a[1].slice(a[1].indexOf('(')) : null, a.slice(2).join(',')); },
     '/UNITS'(a) { this.unitsWord = this.word(a[1]); }, '*AFUN'(a) { this.deg = this.word(a[1]).startsWith('DEG'); }, '*ULIB'() { throw new Skip('Macro libraries are not part of this deck.'); }, '*USE'(a) { this.use(a); }, '/PMACRO'() {}, 'PARRES'() { throw new Skip('Saved parameters are not part of this deck.'); },
     FINISH() {}, '/SOLU'() { if (this.runs.length) this.an = Object.assign({}, this.an, { id: ++this.anN }); }, '/PREP7'() {}, '*ASK'(a) { this.par.set(this.word(a[1]), this.num(a[3], 0)); this.say('changed', 'The deck asks for a value here; its default was used.'); },
@@ -510,8 +515,8 @@
     MPDATA(a) { const l = this.word(a[1]); let i = 4, st = 1; if (l === 'UVID') return; if (!MPLAB[l]) throw new Skip('Material property “' + l + '” is not used here.'); if (/^\s*$/.test(a[3] || '') || Number.isInteger(+a[3])) st = this.int(a[3], 1); else i = 3; const m = this.matOf(this.int(a[2], 1)); if (!m[l] || !m[l].tab) m[l] = { tab: [], T: this.mptemp }; m[l].T = this.mptemp.slice(); a.slice(i).forEach((x, k) => { if (x !== '') m[l].tab[st - 1 + k] = this.num(x); }); },
     MPDELE(a) { const m = this.matOf(this.int(a[2], 1)); delete m[this.word(a[1])]; }, MPCHG(a) { const m = this.int(a[1]); for (const e of this.ids('elem', a[2])) this.elem.get(e).mat = m; }, EMODIF(a) { const k = { MAT: 'mat', TYPE: 'type', REAL: 'real', SECN: 'sec' }[this.word(a[2])]; if (!k) throw new Skip('Changing single nodes of elements is not read.'); for (const e of this.ids('elem', a[1])) this.elem.get(e)[k] = this.int(a[3]); },
     MPCOPY() { throw new Skip('Copying materials is not read.'); },
-    TB(a) { const l = this.word(a[1]), id = this.int(a[2], 1), o = { lab: l, opt: this.word(a[5]), temps: [], T: null, data: [], pts: [], line: this.n, text: this.text }; if (l === 'DAMA' || l === 'FAIL') throw new Skip('Material damage is not supported.'); if (!TBLAB.has(l)) throw new Skip('The material model “' + l + '”' + (o.opt ? ' (' + o.opt + ')' : '') + ' is not supported.'); this.tb.set(id, (this.tb.get(id) || []).filter((x) => x.lab !== l).concat(o)); this.tbNow = o; },
-    TBTEMP(a) { if (!this.tbNow) return; this.tbNow.temps.push(this.num(a[1])); if (this.tbNow.temps.length === 2) this.say('changed', 'Only the data at the first temperature is kept for this material model.'); }, TBDATA(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); if (t.temps.length > 1) return; const s = this.int(a[1], 1); a.slice(2).forEach((x, i) => { if (x !== '') t.data[s - 1 + i] = this.num(x); }); }, TBPT(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); if (t.temps.length > 1) return; t.pts.push([this.num(a[2]), this.num(a[3])]); }, TBDELE(a) { this.tb.set(this.int(a[2], 1), (this.tb.get(this.int(a[2], 1)) || []).filter((x) => x.lab !== this.word(a[1]))); }, TBCOPY() { throw new Skip('Copying materials is not read.'); }, TBFIELD() { throw new Skip('Properties that depend on other fields are not supported.'); },
+    TB(a) { const l = this.word(a[1]), id = this.int(a[2], 1), o = { lab: l, opt: this.word(a[5]), npts: a[4] ? this.int(a[4], 0) : 0, temps: [], sets: [], data: [], pts: [], line: this.n, text: this.text }; if (l === 'DAMA' || l === 'FAIL') throw new Skip('Material damage is not supported.'); if (!TBLAB.has(l)) throw new Skip('The material model “' + l + '”' + (o.opt ? ' (' + o.opt + ')' : '') + ' is not supported.'); this.tb.set(id, (this.tb.get(id) || []).filter((x) => x.lab !== l).concat(o)); this.tbNow = o; },
+    TBTEMP(a) { const t = this.tbNow; if (!t) return; const v = this.num(a[1]); t.temps.push(v); t.next = 0; t.sets.push({ T: v, data: t.temps.length === 1 ? t.data : [] }); if (t.temps.length === 2 && !t.lab.startsWith('ELAS')) this.say('changed', 'Only the data at the first temperature is kept for this material model.'); }, TBDATA(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); const to = t.sets.length ? t.sets[t.sets.length - 1].data : t.data, s = this.int(a[1], (t.next || 0) + 1) || 1; a.slice(2).forEach((x, i) => { if (x !== '') to[s - 1 + i] = this.num(x); }); t.next = s - 1 + a.length - 2; }, TBPT(a) { const t = this.tbNow; if (!t) throw new Skip('There is no material model this belongs to.'); if (t.temps.length > 1) return; t.pts.push(/^[A-Z]/i.test(a[1] || 'D') ? [this.num(a[2]), this.num(a[3])] : [this.num(a[1]), this.num(a[2])]); }, TBDELE(a) { this.tb.set(this.int(a[2], 1), (this.tb.get(this.int(a[2], 1)) || []).filter((x) => x.lab !== this.word(a[1]))); }, TBCOPY() { throw new Skip('Copying materials is not read.'); }, TBFIELD() { throw new Skip('Properties that depend on other fields are not supported.'); },
     TREF(a) { this.tref = this.num(a[1]); }, TOFFST(a) { this.toffst = this.num(a[1]); },
 
     /* ---- nodes and elements by hand ---- */
@@ -596,7 +601,7 @@
   /* names worth abbreviating: the first four letters say which command is meant, unless two share them */
   const SHORT = {}; { const twice = new Set(); for (const h of Object.keys(H)) { if (h.length < 4) continue; const s = h.slice(0, 4); if (SHORT[s] && SHORT[s] !== h) twice.add(s); else SHORT[s] = h; } for (const s of twice) if (!H[s]) SHORT[s] = { SFED: 'SFEDELE', SECD: 'SECDATA', ESEL: 'ESEL', ESLV: 'ESLV' }[s] || SHORT[s]; }
   const MPLAB = Object.fromEntries('EX EY EZ NUXY NUYZ NUXZ PRXY PRYZ PRXZ GXY GYZ GXZ ALPX ALPY ALPZ CTEX CTEY CTEZ REFT DENS KXX KYY KZZ C MU DAMP BETD DMPR DMPS HF EMIS ALPD ENTH'.split(' ').map((k) => [k, 1]));
-  const TBLAB = new Set('BISO MISO BKIN KINH MKIN PLAS HYPE ELAS MOON'.split(' ').concat('PLASTIC', 'HYPER', 'ELASTIC', 'NEO', 'MOONEY', 'CHAB'));
+  const TBLAB = new Set('BISO MISO BKIN KINH MKIN PLAS HYPE ELAS MOON SDAM FRIC'.split(' ').concat('PLASTIC', 'HYPER', 'ELASTIC', 'NEO', 'MOONEY', 'CHAB', 'SDAMP'));
   const zxy = ([z, x, y]) => { const c = Math.cos, s = Math.sin, Z = rotZ(z), X = [1, 0, 0, 0, c(x), -s(x), 0, s(x), c(x)], Y = [c(y), 0, s(y), 0, 1, 0, -s(y), 0, c(y)]; return matMul(matMul(Z, X), Y); };
   const frame = (o, x, p) => { if (!o || !x) throw new Skip('A point of this axis system does not exist.'); const X = v3.unit(v3.sub(x, o)), z = v3.unit(v3.cross(X, v3.sub(p || v3.add(o, v3.perp(X)), o))), y = v3.cross(z, X); return [X[0], y[0], z[0], X[1], y[1], z[1], X[2], y[2], z[2]]; };
   const attrs = (d, a) => ({ mat: d.int(a[1], 1), real: d.int(a[2], 1), type: d.int(a[3], 1), sec: d.int(a[5], 1) });
@@ -714,9 +719,9 @@
   const flipWedge = (r) => ({ type: r.type, n: [3, 4, 5, 0, 1, 2, ...(r.n.length > 6 ? [9, 10, 11, 6, 7, 8, 12, 13, 14] : [])].map((i) => r.n[i]), sides: r.sides.map((s) => (s === 0 ? 1 : s === 1 ? 0 : s)) });
 
   /* ---- which units the numbers are in ---- */
-  const SYS = { m: { L: 1, F: 1, f: 0, name: 'metres, newtons and pascals' }, mm: { L: 1e-3, F: 1, f: 0, name: 'millimetres, newtons and megapascals' }, in: { L: 0.0254, F: 4.4482216152605, f: 1, name: 'inches, pounds of force and psi' }, ft: { L: 0.3048, F: 4.4482216152605, f: 1, name: 'feet, pounds of force and pounds per square foot' } };
+  const SYS = { m: { L: 1, F: 1, f: 0, name: 'metres, newtons and pascals' }, mm: { L: 1e-3, F: 1, f: 0, name: 'millimetres, newtons and megapascals' }, in: { L: 0.0254, F: 4.4482216152605, f: 1, name: 'inches, pounds of force and psi' }, ft: { L: 0.3048, F: 4.4482216152605, f: 1, name: 'feet, pounds of force and pounds per square foot' }, cgs: { L: 0.01, F: 1e-5, f: 0, doc: 'mm', name: 'centimetres, grams and seconds' }, um: { L: 1e-6, F: 1e-6, f: 0, doc: 'mm', name: 'micrometres, kilograms and seconds' } };
   function guessUnits(d) {
-    const w = { SI: 'm', MKS: 'm', MPA: 'mm', BIN: 'in', BFT: 'ft', CGS: '', UMKS: '' }[d.unitsWord]; if (d.opt.units && SYS[d.opt.units]) return [d.opt.units, 'as you chose'];
+    const w = { SI: 'm', MKS: 'm', MPA: 'mm', BIN: 'in', BFT: 'ft', CGS: 'cgs', UMKS: 'um' }[d.unitsWord]; const want = d.opt.units || d.opt.unit; if (want && SYS[want]) return [want, 'as you chose'];
     if (w) return [w, 'from its /UNITS line'];
     let E = 0, rho = 0; for (const m of d.mp.values()) { const v = first(m.EX); if (v) E = Math.max(E, v); if (m.DENS) rho = Math.max(rho, first(m.DENS)); }
     if (rho > 0) { if (rho > 90) return ['m', 'guessed from the density']; if (rho < 5e-8 && rho > 1e-11) return ['mm', 'guessed from the density']; if (rho < 5e-3 && rho > 2e-5) return ['in', 'guessed from the density']; }
@@ -726,12 +731,13 @@
   const first = (v) => (v == null ? 0 : typeof v === 'number' ? v : v.tab ? v.tab.find((x) => x != null) || 0 : v.poly[0]);
   const keyOf = (ids) => { let a = 5381, b = 0x811c9dc5; for (const i of ids) { a = (Math.imul(a, 33) + i) | 0; b = Math.imul(b ^ i, 16777619); } return ids.length + ':' + (a >>> 0).toString(36) + (b >>> 0).toString(36); };
 
-  Deck.prototype.build = function () {
+  /* units, scaling and materials, shared by both ways of building a project */
+  Deck.prototype.toolkit = function () {
     const me = this, [sys, how] = guessUnits(this), Un = SYS[sys], L = Un.L, F = Un.F, P = F / (L * L), kT = Un.f ? 1 / 1.8 : 1;
-    const heatAny = this.runs.some((r) => r.heat) || this.isHeat();
+    const heatAny = this.runs.some((r) => r.heat) || this.isHeat(), W = this.btu ? 1055.05585 : F * L; // watts per unit of heat flow
     const off0 = this.toffst != null ? this.toffst : Un.f ? 459.67 : 273.15, off = Math.abs(off0 - 273) < 1 ? 273.15 : Math.abs(off0 - 460) < 1 ? 459.67 : off0, T = (v) => (v + off) * kT;
     const note = (level, why, line, text) => { if (!me.issues.some((x) => x.why === why && x.line === (line || 0))) me.issues.push({ line: line || 0, text: text || '', why, level }); };
-    const doc = S.newDoc(this.title || this.name.replace(/\.\w+$/, '')), assets = {}; doc.units = sys; doc.materials = [];
+    const doc = S.newDoc(this.title || this.name.replace(/\.\w+$/, '')); doc.units = Un.doc || sys; doc.materials = [];
     const scale = (v, k) => (v && v.tab ? { tab: v.tab.map(([t, x]) => [t, x * k]) } : v * k), temp = (v) => (v && v.tab ? { tab: v.tab.map(([t, x]) => [t, T(x)]) } : T(v));
     const zero = (v) => (typeof v === 'number' ? v === 0 : v.tab.every((r) => !r[1])), plus = (a, b) => (typeof a === 'number' ? a + b : a);
 
@@ -741,21 +747,32 @@
     const material = (id) => {
       if (usedMat.has(id)) return matName(id); usedMat.add(id);
       const m = this.mp.get(id) || {}, o = Object.assign(S.defaults(S.material), { id: matName(id), name: 'Material ' + id, Sy: 0, Su: 0 });
-      const E = prop(m, 'EX', P), nu = prop(m, 'PRXY', 1), nu2 = prop(m, 'NUXY', 1); if (E != null) o.E = E; else if (!heatAny || Object.keys(m).length === 0) note('changed', 'Material ' + id + ' has no stiffness (EX) in the deck; structural steel is used for what is missing.');
-      o.nu = nu != null ? nu : nu2 != null ? nu2 : 0.3; if (typeof o.nu === 'number') o.nu = Math.min(0.4999, o.nu);
-      const set = (k, l, f) => { const v = prop(m, l, f); if (v != null) o[k] = v; }; set('rho', 'DENS', F / L ** 4); if (typeof o.rho !== 'number') o.rho = o.rho.tab[0][1]; set('k', 'KXX', F / kT); set('cp', 'C', (L * L) / kT); set('alpha', m.ALPX != null ? 'ALPX' : 'CTEX', 1 / kT); if (m.ALPX == null && m.CTEX != null) note('changed', 'CTEX (instant expansion) is used as the average one.');
+      const E = prop(m, 'EX', P), nu = prop(m, 'PRXY', 1), nu2 = prop(m, 'NUXY', 1); const soft = (this.tb.get(id) || []).some((t) => /^(HYPE|MOON|NEO|ELAS)/.test(t.lab)); if (E != null) o.E = E; else if (!soft && (!heatAny || Object.keys(m).length === 0)) note('changed', 'Material ' + id + ' has no stiffness (EX) in the deck; structural steel is used for what is missing.');
+      o.nu = nu != null ? nu : nu2 != null ? nu2 : 0.3; if (nu == null && nu2 != null && m.EX != null && m.EY == null) o.nu = nu2; if (typeof o.nu === 'number') o.nu = Math.min(0.4999, o.nu);
+      const set = (k, l, f) => { const v = prop(m, l, f); if (v != null) o[k] = v; }; set('rho', 'DENS', F / L ** 4); if (typeof o.rho !== 'number') o.rho = o.rho.tab[0][1]; set('k', 'KXX', W / L / kT); set('cp', 'C', (W * L) / F / kT); set('alpha', m.ALPX != null ? 'ALPX' : 'CTEX', 1 / kT); if (m.ALPX == null && m.CTEX != null) note('changed', 'CTEX (instant expansion) is used as the average one.');
       if (m.DENS == null) o.rho = 1e-9; if (m.DENS == null && this.runs.some((r) => r.an.type !== 'static' || r.accel.some(Boolean) || r.omega.some(Boolean)) && !heatAny) note('changed', 'Material ' + id + ' has no density in the deck, so it has almost no mass.');
       o.Tref = T(m.REFT != null ? m.REFT : this.tref != null ? this.tref : 0); if (m.DMPR != null) o.zetaM = first(m.DMPR);
       if ((m.EY != null && first(m.EY) !== first(m.EX)) || (m.EZ != null && first(m.EZ) !== first(m.EX)) || m.GXY != null) { const g = (l, f, d) => (m[l] != null ? first(m[l]) * f : d), ex = g('EX', P, 0), ey = g('EY', P, ex), ez = g('EZ', P, ex), pr = (a, b, ea, eb, d) => (m['PR' + a] != null ? first(m['PR' + a]) : m['NU' + a] != null ? (first(m['NU' + a]) * ea) / eb : d); if (ex) { const xy = pr('XY', 0, ex, ey, 0.3), yz = pr('YZ', 0, ey, ez, xy), xz = pr('XZ', 0, ex, ez, xy); const iso = ex / (2 * (1 + xy)); if (ey !== ex || ez !== ex || Math.abs(g('GXY', P, iso) - iso) > 1e-3 * iso) o.ortho = [[ex, ey, ez, xy, yz, xz, g('GXY', P, iso), g('GYZ', P, iso), g('GXZ', P, iso)]]; } }
       for (const t of this.tb.get(id) || []) {
         const l = t.lab, d = t.data.map((x) => x || 0), bad = () => note('skipped', 'The material model “' + l + (t.opt ? ', ' + t.opt : '') + '” is not supported.', t.line, t.text), e0 = typeof o.E === 'number' ? o.E : o.E.tab[0][1];
         if (l === 'BISO' || l === 'BKIN' || (l.startsWith('PLAS') && /^B/.test(t.opt))) { o.plastic = 'bilinear'; o.Sy = d[0] * P; o.Et = (d[1] || 0) * P; o.hard = l === 'BKIN' || /KIN/.test(t.opt) ? 'kin' : 'iso'; } else if (['MISO', 'KINH', 'MKIN'].includes(l) || (l.startsWith('PLAS') && /^(MISO|KINH)/.test(t.opt))) { const plastic = l.startsWith('PLAS'), c = t.pts.map(([x, y]) => [plastic ? x : Math.max(0, x - (y * P) / e0), y * P]).filter((q) => q[1] > 0); if (!c.length) { bad(); continue; } if (!(c[0][0] < 1e-9)) c.unshift([0, c[0][1]]); c[0][0] = 0; o.plastic = 'multi'; o.curve = c; o.Sy = c[0][1]; o.hard = l === 'KINH' || l === 'MKIN' || t.opt === 'KINH' ? 'kin' : 'iso'; } else if (l.startsWith('HYPE') || l.startsWith('MOON') || l === 'NEO') {
-          const w = t.opt || (l === 'NEO' ? 'NEO' : 'MOON'), n = d.length, put = (h, c, dd) => { o.hyper = h; o.hc = c.map((x) => [x]); o.d1 = dd ? dd / P : 0; };
-          if (w.startsWith('NEO')) put('neo', [d[0] * P], d[1]); else if (w.startsWith('MOON') && n <= 3) put('mr2', [d[0] * P, (d[1] || 0) * P], d[2]); else if (w.startsWith('MOON') && n <= 6) put('mr5', [0, 1, 2, 3, 4].map((i) => (d[i] || 0) * P), d[5]); else if (w.startsWith('YEOH')) put('yeoh', n > 4 ? [d[0] * P, d[1] * P, d[2] * P] : [d[0] * P, 0, 0], n > 4 ? d[3] : d[1]); else if (w.startsWith('OGDE') && n <= 3) put('ogden1', [d[0] * P, d[1]], d[2]); else bad();
-        } else if (l.startsWith('ELAS')) { if (d[0]) o.E = d[0] * P; if (d[1]) o.nu = d[1]; } else bad();
+          const w = t.opt || (l === 'NEO' ? 'NEO' : 'MOON'), n = d.length, put = (h, c, dd) => { o.hyper = h; o.hc = c.map((x) => [x]); o.d1 = dd ? dd / P : 0; if (m.EX == null) { o.E = h === 'neo' ? 3 * c[0] : h === 'ogden1' ? 1.5 * c[0] * c[1] : 6 * (c[0] + (h === 'yeoh' ? 0 : c[1])); o.nu = 0.49; } }; // its stiffness at small strain
+          if (w.startsWith('NEO')) put('neo', [d[0] * P], d[1]); else if (w.startsWith('MOON') && n <= 3) put('mr2', [d[0] * P, (d[1] || 0) * P], d[2]); else if (w.startsWith('MOON') && (t.npts === 3 || n === 4)) put('mr5', [d[0], d[1], 0, d[2], 0].map((x) => (x || 0) * P), d[3]); else if (w.startsWith('MOON') && n <= 6) put('mr5', [0, 1, 2, 3, 4].map((i) => (d[i] || 0) * P), d[5]); else if (w.startsWith('YEOH')) { const k = t.npts > 0 && t.npts < 4 ? t.npts : n > 4 ? 3 : n > 2 ? 2 : 1; put('yeoh', [0, 1, 2].map((i) => (i < k ? (d[i] || 0) * P : 0)), d[k]); } else if (w.startsWith('OGDE') && n <= 3) put('ogden1', [d[0] * P, d[1]], d[2]); else bad();
+        } else if (l.startsWith('ELAS')) {
+          if (/^AEL/.test(t.opt)) bad(); else if (/^(OEL|ORTH)/.test(t.opt)) { const q = [0, 1, 2, 6, 7, 8, 3, 4, 5].map((i) => d[i]); o.ortho = [[q[0] * P, q[1] * P, q[2] * P, q[3], q[4], q[5], q[6] * P, q[7] * P, q[8] * P]]; if (typeof o.E === 'number' && m.EX == null) { o.E = q[0] * P; o.nu = q[3]; } } else {
+            const rows = t.sets && t.sets.length > 1 ? t.sets.filter((x) => x.data[0]) : []; if (rows.length > 1) { o.E = { tab: rows.map((x) => [T(x.T), x.data[0] * P]).sort((p, q) => p[0] - q[0]) }; o.nu = rows.every((x) => x.data[1] === rows[0].data[1]) ? rows[0].data[1] : { tab: rows.map((x) => [T(x.T), x.data[1]]).sort((p, q) => p[0] - q[0]) }; } else { if (d[0]) o.E = d[0] * P; if (d[1]) o.nu = d[1]; }
+          }
+        } else if (l.startsWith('SDAM')) { // damping that belongs to the material
+          if (/^(STRU|ISTR|)$/.test(t.opt) && d[0]) o.zetaM = d[0] / 2; else if (t.opt.startsWith('DMPR') && d[0]) o.zetaM = d[0]; else if (d[0]) note('skipped', 'Mass or stiffness damping that belongs to one material is not kept; set it in the analysis.', t.line, t.text);
+        } else if (l.startsWith('FRIC')) { /* read with the contact that uses it */ } else bad();
       }
       doc.materials.push(o); return o.id;
     };
+    return { sys, how, Un, L, F, P, kT, W, T, heatAny, note, doc, scale, temp, zero, plus, material };
+  };
+
+  Deck.prototype.build = function () {
+    const me = this, { sys, how, Un, L, F, P, kT, T, heatAny, note, doc, scale, temp, zero, material } = this.toolkit(), assets = {};
 
     /* ---- elements into bodies: one per material, thickness, section and plane type ---- */
     const groups = new Map(), lone = { mass: [], spring: [] }, out = new Map();
@@ -976,6 +993,8 @@
     for (const q of d.requests) { if (q.kind === 'frequencies') o.push('print frequencies()'); if (q.kind !== 'value') continue; const f = fw(q.item || 'U', q.comp || 'SUM'); if (q.mode) o.push('print "' + q.name.toLowerCase() + ' =", frequency(' + q.mode + ')'); else if (f && q.p) o.push('print "' + q.name.toLowerCase() + ' =", ' + f + ' at [' + q.p.map((v) => num12(v) + (v ? w : '')).join(', ') + ']'); else if (f) o.push('print "' + q.name.toLowerCase() + ' =", ' + (q.ext || 'max') + '(' + f + ')'); }
     return o.length ? '\nsolve all\n' + [...new Set(o)].join('\n') + '\n' : '';
   }
+  /* for the second half of this file */
+  D._ = { Deck, Arr, Skip, H, SHORT, ET, SYS, NOWAY, quiet, readFormat, cut, first, keyOf, zxy, matMul, section, plotOf, heatType, num12, DOF, FORCES, dofs, asks, SFACE, TETMID, flipHex, flipWedge };
   D.read = function (text, o) { return finish(new Deck(o).run(typeof text === 'string' ? text : new TextDecoder().decode(text))); };
   /* one line at a time; a line that opens *DO, *IF or a data block waits for the rest */
   D.session = function (o) {
@@ -1055,4 +1074,748 @@
   jobs['apdl.build'] = async ({ sid }) => { const s = open.get(sid); if (!s) TR.fail('Nothing has been typed yet.'); return { out: s.build() }; };
   jobs['apdl.drop'] = async ({ sid }) => { open.delete(sid); return { out: true }; };
   jobs['apdl.read'] = async ({ text, name, units }) => ({ out: D.read(text, { name, units }) });
+})();
+
+/* =====================================================================================
+   Models that arrive with a finished mesh: the solver input file a point-and-click front end writes (ds.dat, .inp, .dat) and .cdb archives.
+
+   1  scan     bytes -> lines; blocks of nodes, elements and components go straight into typed arrays, so 100 MB files fit
+   2  Carry    runs the lines like any deck, but remembers conditions together with the set of nodes or elements they were given on
+   3  build    bodies, contacts, remote points, joints, springs, bolts, named selections, supports, loads and steps of a project
+
+   Conditions usually sit on extra elements laid over the faces of the parts, or on a pilot node tied to a face. Both are traced back
+   to the face through the corner nodes they share with it. Titles in comment lines give parts and loads their names.
+   ===================================================================================== */
+(function () {
+  'use strict';
+  const TR = globalThis.TR, S = TR.schema, v3 = TR.v3, D = TR.deckApdl;
+  const { Deck, Arr, Skip, H, SHORT, ET, readFormat, cut, first, keyOf, zxy, matMul, section, plotOf, heatType, num12, DOF, FORCES, dofs, asks, flipHex, flipWedge } = D._;
+
+  /* =============================== 1  bytes to lines and blocks =============================== */
+  const grow = (a, n) => { if (n <= a.length) return a; const b = new a.constructor(Math.max(n, 2 * a.length, 1024)); b.set(a); return b; };
+  class Ints { constructor(n) { this.a = new Int32Array(n || 1024); this.n = 0; } push(v) { if (this.n === this.a.length) this.a = grow(this.a, this.n + 1); this.a[this.n++] = v; } done() { return this.a.slice(0, this.n); } }
+  const P10 = Array.from({ length: 23 }, (_, i) => Math.pow(10, i));
+  function whole(u, p, e) { while (p < e && u[p] === 32) p++; let s = 1, v = 0; if (u[p] === 45) { s = -1; p++; } else if (u[p] === 43) p++; for (; p < e; p++) { const c = u[p] - 48; if (c < 0 || c > 9) break; v = v * 10 + c; } return s * v; }
+  function real(u, p, e) {
+    while (p < e && u[p] === 32) p++; if (p >= e) return 0;
+    let s = 1, m = 0, dig = 0, dec = 0, over = 0, dot = false, c = u[p], x = 0; if (c === 45) { s = -1; p++; } else if (c === 43) p++;
+    for (; p < e; p++) { c = u[p]; if (c >= 48 && c <= 57) { if (dig < 17) { m = m * 10 + (c - 48); if (m) dig++; if (dot) dec++; } else if (!dot) over++; } else if (c === 46) dot = true; else break; }
+    if (p < e) { const l = c | 32; if (l === 101 || l === 100) p++; if (p < e && u[p] !== 32) x = whole(u, p, e); }
+    const k = x + over - dec; return s * (k === 0 ? m : k > 0 ? m * (k < 23 ? P10[k] : Math.pow(10, k)) : k > -23 ? m / P10[-k] : m * Math.pow(10, k));
+  }
+  /* -> [{t: text, n: line number, bulk?: a block already read}] */
+  function scan(u) {
+    const L = [], N = u.length, plain = new TextDecoder('latin1'), utf = new TextDecoder('utf-8', { fatal: true }), old = new TextDecoder('windows-1252'); let p = u[0] === 0xef && u[1] === 0xbb ? 3 : 0, n = 0;
+    const end = (p) => { const e = u.indexOf(10, p); return e < 0 ? N : e; }, trim = (p, e) => { while (e > p && (u[e - 1] === 13 || u[e - 1] === 32)) e--; return e; };
+    const text = (a, b) => { const q = u.subarray(a, b); let odd = false; for (let i = 0; i < q.length && !odd; i++) odd = q[i] > 127; if (!odd) return plain.decode(q); try { return utf.decode(q); } catch (e) { return old.decode(q); } };
+    const isData = (a, b) => { while (a < b && (u[a] === 32 || u[a] === 9)) a++; const c = u[a]; return a < b && ((c >= 48 && c <= 57) || c === 45 || c === 46 || c === 43); };
+    const stop = (a, b) => { while (a < b && u[a] === 32) a++; return u[a] === 45 && u[a + 1] === 49 && a + 2 >= b; }; // a lone -1 closes a block
+    while (p < N) {
+      const e = end(p), q = trim(p, e); n++; let a = p; while (a < q && (u[a] === 32 || u[a] === 9)) a++;
+      if (a === q) { p = e + 1; continue; }
+      const t = text(a, q), m = /^(nblock|eblock|cmblock|bfblock|rlblock|etblock|secblock)\b/i.exec(t);
+      if (!m) {
+        /* archives put the values of a surface load on a line of their own */
+        const join = /,\s*r5\.\d\s*$/i.test(t); p = e + 1;
+        if (join && p < N && isData(p, end(p))) { const e2 = end(p), v = text(p, trim(p, e2)).trim().split(/[\s,]+/); while (v.length > 1 && +v[0] && !+v[v.length - 1]) v.pop(); L.push({ t: t.replace(/r5\.\d\s*$/i, '') + v.join(','), n }); n++; p = e2 + 1; } else L.push({ t, n });
+        continue;
+      }
+      const w = m[1].toUpperCase(), args = cut(t.replace(/!.*$/, '')), at = n; p = e + 1; let F = null, wi = 0, wf = 0, ni = 0;
+      const next = () => { const e1 = end(p), r = [p, trim(p, e1)]; n++; p = e1 + 1; return r; };
+      const form = () => { const e1 = end(p); let b = p; while (u[b] === 32) b++; if (u[b] !== 40) return; const f = text(b, trim(b, e1)); F = readFormat(f); const g = /^\((\d*)i(\d+)/i.exec(f); wi = g ? +g[2] : 0; ni = g ? +(g[1] || 1) : 0; const h = /[ef](\d+)/i.exec(f.replace(/^\([^,]*,/, '')); wf = h ? +h[1] : 0; next(); };
+      const words = (a, b) => text(a, b).trim().split(/[\s,]+/).map(Number); let bulk = null;
+      form();
+      if (w === 'NBLOCK') {
+        let id = new Int32Array(4096), X = new Float64Array(3 * 4096), k = 0; const turn = [], skip = ni * wi, more = F && F.length > ni + 3;
+        while (p < N) {
+          const keep = p, kn = n, [a1, b1] = next(); if (!isData(a1, b1)) { const s = text(a1, b1).trim(); if (!/^n\s*,/i.test(s)) { p = keep; n = kn; } break; } if (stop(a1, b1)) break;
+          let i, x, y, z; if (F) { i = whole(u, a1, Math.min(b1, a1 + wi)); if (i > 0) { const c = a1 + skip; x = real(u, c, Math.min(b1, c + wf)); y = real(u, c + wf, Math.min(b1, c + 2 * wf)); z = real(u, c + 2 * wf, Math.min(b1, c + 3 * wf)); if (more && b1 > c + 3 * wf) turn.push([i, 3, 4, 5].map((q, j) => (j ? real(u, c + q * wf, Math.min(b1, c + (q + 1) * wf)) : i))); } } else { const v = words(a1, b1), o = /solid/i.test(args[2] || '') ? 3 : 1; i = v[0]; x = v[o] || 0; y = v[o + 1] || 0; z = v[o + 2] || 0; }
+          if (!(i > 0)) break; if (k === id.length) { id = grow(id, k + 1); X = grow(X, 3 * id.length); } id[k] = i; X[3 * k] = x; X[3 * k + 1] = y; X[3 * k + 2] = z; k++;
+        }
+        bulk = { w, n: k, id, X, turn: turn.filter((q) => q[1] || q[2] || q[3]) };
+      } else if (w === 'EBLOCK') {
+        const solid = /solid/i.test(args[2] || ''), most = parseInt(args[1], 10) || 0, head = new Ints(6 * 1024), con = new Ints(8192), v = new Int32Array(64); let k = 0;
+        const read = (a1, b1, at0) => { let q = at0; if (F) for (let c = a1; c < b1 && q < 64; c += wi) v[q++] = whole(u, c, Math.min(b1, c + wi)); else for (const x of words(a1, b1)) v[q++] = x; return q; };
+        while (p < N) {
+          const keep = p, kn = n; let [a1, b1] = next(); if (!isData(a1, b1)) { p = keep; n = kn; break; }
+          if (stop(a1, b1)) break; let c = read(a1, b1, 0);
+          if (solid) { const need = 11 + v[8]; while (c < need && p < N) { [a1, b1] = next(); if (!isData(a1, b1)) break; c = read(a1, b1, c); } const m0 = Math.min(c, need); for (const j of [10, 1, 0, 2, 3, 4]) head.push(v[j]); head.push(m0 - 11); for (let j = 11; j < m0; j++) con.push(v[j]); } else {
+            let full = F && c === F.length; while (full && c - 5 < most && p < N) { [a1, b1] = next(); const c0 = c; c = read(a1, b1, c); full = c - c0 === F.length; }
+            let m0 = c; while (m0 > 6 && !v[m0 - 1]) m0--; for (const j of [0, 1, 3, 2, 1, 4]) head.push(v[j]); head.push(m0 - 5); for (let j = 5; j < m0; j++) con.push(v[j]);
+          }
+          k++;
+        }
+        bulk = { w, n: k, solid, head: head.a, con: con.a, nc: con.n }; // head: id type mat real sec esys count
+      } else if (w === 'CMBLOCK') {
+        const total = parseInt(args[3], 10) || 0, out = new Ints(Math.max(16, total)); let got = 0, last = 0;
+        while (got < total && p < N) { const keep = p, kn = n, [a1, b1] = next(); if (!isData(a1, b1)) { p = keep; n = kn; break; } const put = (x) => { if (!x || got >= total) return; got++; if (x < 0) { for (let i = last + 1; i <= -x; i++) out.push(i); last = -x; } else { out.push(x); last = x; } }; if (F) for (let c = a1; c < b1; c += wi) put(whole(u, c, Math.min(b1, c + wi))); else words(a1, b1).forEach(put); }
+        bulk = { w, name: (args[1] || '').toUpperCase().trim(), type: /^elem/i.test(args[2] || '') ? 'elem' : 'node', ids: out.done() };
+      } else if (w === 'BFBLOCK') {
+        const id = [], v = []; while (p < N) { const keep = p, kn = n, [a1, b1] = next(); if (!isData(a1, b1)) { if (!/^\s*bf\s*,.*(end|-1)/i.test(text(a1, b1))) { p = keep; n = kn; } break; } const i = F ? whole(u, a1, Math.min(b1, a1 + wi)) : words(a1, b1)[0]; if (!(i > 0)) break; id.push(i); v.push(F ? real(u, a1 + ni * wi, Math.min(b1, a1 + ni * wi + wf)) : words(a1, b1).pop()); }
+        bulk = { w, lab: (args[2] || 'TEMP').toUpperCase(), id, v };
+      } else { // small tables of an archive: real constants, element types, layers
+        const rows = []; let e2 = end(p), b2 = p; while (u[b2] === 32) b2++; if (u[b2] === 40) { rows.more = readFormat(text(b2, trim(b2, e2))); next(); }
+        while (p < N) { const keep = p, kn = n, [a1, b1] = next(); if (!isData(a1, b1)) { p = keep; n = kn; break; } const f = rows.more && rows.length && rows[rows.length - 1].open ? rows.more : F, r = []; let c = a1; if (f) for (const x of f) { if (c >= b1) break; r.push(real(u, c, Math.min(b1, c + x))); c += x; } else r.push(...words(a1, b1)); if (w !== 'SECBLOCK' && stop(a1, b1)) break; if (w === 'RLBLOCK') { const z = rows[rows.length - 1]; if (z && z.open) { z.push(...r); z.open = z.length - 2 < z[1]; } else { r.open = r.length - 2 < r[1]; rows.push(r); } } else rows.push(r); }
+        bulk = { w, rows };
+      }
+      L.push({ t, n: at, bulk });
+    }
+    return L;
+  }
+
+  /* =============================== 2  the deck's own world =============================== */
+  class Nodes { // the part of Map the deck uses, over typed arrays
+    constructor() { this.n = 0; this.size = 0; this.id = new Int32Array(0); this.X = new Float64Array(0); this.at = new Int32Array(0); }
+    slot(i) { return i > 0 && i < this.at.length ? this.at[i] - 1 : -1; }
+    set(i, p) { let s = this.slot(i); if (s < 0) { s = this.n++; this.id = grow(this.id, this.n); this.X = grow(this.X, 3 * this.n); this.at = grow(this.at, i + 1); this.id[s] = i; this.at[i] = s + 1; this.size++; } this.X.set(p, 3 * s); return this; }
+    extra(p) { const s = this.n++; this.id = grow(this.id, this.n); this.X = grow(this.X, 3 * this.n); this.id[s] = -s - 1; this.X.set(p, 3 * s); return s; }
+    pos(s) { return [this.X[3 * s], this.X[3 * s + 1], this.X[3 * s + 2]]; }
+    get(i) { const s = this.slot(i); return s < 0 ? undefined : this.pos(s); }
+    has(i) { return this.slot(i) >= 0; }
+    delete(i) { if (this.slot(i) < 0) return false; this.at[i] = 0; this.size--; return true; }
+    *keys() { for (let s = 0; s < this.n; s++) if (this.at[this.id[s]] === s + 1) yield this.id[s]; }
+    *[Symbol.iterator]() { for (const i of this.keys()) yield [i, this.get(i)]; }
+  }
+  const ATTR = ['type', 'mat', 'real', 'sec', 'esys'];
+  class Elem { constructor(st, s) { this.st = st; this.s = s; } get n() { return this.st.nodes(this.s); } set n(v) { this.st.put(this.s, v); } }
+  for (const k of ATTR) Object.defineProperty(Elem.prototype, k, { get() { return this.st[k][this.s]; }, set(v) { this.st[k][this.s] = v; } });
+  class Elems {
+    constructor() { this.n = 0; this.size = 0; this.nc = 0; this.con = new Int32Array(0); this.at = new Int32Array(0); for (const k of ['id', 'p', 'q', 'tag', ...ATTR]) this[k] = new Int32Array(0); }
+    slot(i) { return i > 0 && i < this.at.length ? this.at[i] - 1 : -1; }
+    live(s) { return this.at[this.id[s]] === s + 1; }
+    nodes(s) { return Array.from(this.con.subarray(this.p[s], this.p[s] + this.q[s])); }
+    room(n, nc, top) { for (const k of ['id', 'p', 'q', 'tag', ...ATTR]) this[k] = grow(this[k], n); this.con = grow(this.con, nc); this.at = grow(this.at, top + 1); }
+    put(s, v) { this.con = grow(this.con, this.nc + v.length); this.p[s] = this.nc; this.q[s] = v.length; for (const x of v) this.con[this.nc++] = x; }
+    add(id, v, c, tag) { let s = this.slot(id); if (s < 0) { s = this.n++; this.room(this.n, this.nc, id); this.id[s] = id; this.at[id] = s + 1; this.size++; } this.tag[s] = tag; for (const k of ATTR) this[k][s] = c[k] || 0; this.put(s, v); return s; }
+    get(i) { const s = this.slot(i); return s < 0 ? undefined : new Elem(this, s); }
+    set(i, e) { this.add(i, e.n, e, 0); return this; }
+    has(i) { return this.slot(i) >= 0; }
+    delete(i) { if (this.slot(i) < 0) return false; this.at[i] = 0; this.size--; return true; }
+    *keys() { for (let s = 0; s < this.n; s++) if (this.live(s)) yield this.id[s]; }
+    *values() { for (let s = 0; s < this.n; s++) if (this.live(s)) yield new Elem(this, s); }
+    *[Symbol.iterator]() { for (let s = 0; s < this.n; s++) if (this.live(s)) yield [this.id[s], new Elem(this, s)]; }
+  }
+  /* conditions with the set they were given on; a later one on the same set takes over, and copies are cheap */
+  class Cond {
+    constructor(track) { this.sets = []; this.one = new Map(); this.held = false; this.at = track ? new Map() : null; } // at: the line a single place was last named on
+    copy() { const c = new Cond(); c.sets = this.sets; c.one = this.one; c.at = this.at; this.held = c.held = true; return c; }
+    own() { if (this.held) { this.one = new Map(this.one); this.held = false; } }
+    put(ids, v, info) {
+      if (!ids.length) return; if (ids.length === 1 && !(info && info.set)) { this.own(); if (this.at) this.at.set(ids[0], Cond.line); this.one.set(ids[0], Object.assign({}, this.one.get(ids[0]), v)); return; }
+      const a = Int32Array.from(ids).sort(), key = keyOf(a), i = this.sets.findIndex((q) => q.key === key), was = i < 0 ? { ids: a, key, v: {} } : this.sets[i], now = Object.assign({}, was, info, { v: Object.assign({}, was.v, v) });
+      this.sets = i < 0 ? this.sets.concat(now) : this.sets.filter((_, k) => k !== i).concat(now);
+    }
+    /* take labels (all when null) off some places */
+    drop(ids, test) {
+      const off = new Set(ids), less = (v) => { const o = {}; let n = 0; for (const k in v) if (!test(k)) { o[k] = v[k]; n++; } return n ? o : null; }; this.own();
+      for (const i of off) { const v = this.one.get(i); if (v) { const w = less(v); if (w) this.one.set(i, w); else this.one.delete(i); } }
+      this.sets = this.sets.flatMap((q) => { const hit = q.ids.filter((i) => off.has(i)); if (!hit.length) return [q]; const w = less(q.v), o = []; if (hit.length < q.ids.length) { const r = q.ids.filter((i) => !off.has(i)); o.push(Object.assign({}, q, { ids: r, key: keyOf(r) })); } if (w) o.push(Object.assign({}, q, { ids: hit, key: keyOf(hit), v: w })); return o; });
+    }
+    get empty() { return !this.sets.length && !this.one.size; }
+    /* all of it as sets: single places that carry the same go together */
+    list() { const by = new Map(); for (const [i, v] of this.one) { const k = JSON.stringify(v); if (!by.has(k)) by.set(k, { ids: [], v }); by.get(k).ids.push(i); } return this.sets.concat([...by.values()].map((q) => ({ ids: Int32Array.from(q.ids).sort(), v: q.v, single: true, line: this.at ? this.at.get(q.ids[0]) : 0 }))); }
+  }
+
+  const SILENT = new Set('/GST /WB /GO /NOL /NOLI /AN3 SHPP ETCO CNTR NLDI DMPO NLHI PSCO RESC OPNC MSAV /FCO /INQ /SYP /MKD /VST *VLE *VMA NLDP NLAD OUTG CMAT THOP TINT TRNO MPAM /TRA SCOP MACH CINT /XFR /DFL /CLA PSTR SPCN QSOP THEX NLME STAO SECC /DV3 /REP DOF FINI WTBC NUMO EXTO /ASS /MSTA /SMB BFCU CEWR XMLO /XML KEYW PIVC CECH MSTO SOLC WALL NCNV RATE HEMI TOFF *VOP PRED DDOP'.split(' '));
+  const NOUSE = new Set('RSVX RSVY RSVZ MURX MURY MURZ PERX PERY PERZ MGXX MGYY MGZZ LSST LSSM SBKX SBKY SBKZ SONC VISC HGLS BVIS QRAT DXX DYY DZZ CREF CSAT BETX BETY BETZ BIOT CVH DMPS PRSC UVID'.split(' '));
+  const TETS = new Set([92, 187, 87, 98, 148, 227, 285, 291]);
+
+  class Carry extends Deck {
+    reset() {
+      super.reset();
+      Object.assign(this, { node: new Nodes(), elem: new Elems(), d: new Cond(true), f: new Cond(true), sf: new Cond(true), sfn: new Cond(), bf: new Cond(), bfe: new Cond(), spin: new Map(), spinUp: new Map(), dom: [0, 0, 0], sload: new Map(), tags: [null], tag: 0, head: null, typeHead: new Map(), setHead: new Map(), etAt: 0, typeAt: 0, count: 0,
+        pilotOf: new Set(), shape: '', turned: new Map(), turns: [null], turnKey: new Map(), rigid: [], cps: new Map(), ces: 0, seen: new Map(), space: null, stef: 5.67e-8, psm: [] });
+    }
+    /* one entry per reason; the same thing happening again only raises its count */
+    say(level, why, line) {
+      const h = cut(String(this.text || ''))[0].toUpperCase(), k = level + why + '|' + h, had = this.seen.get(k); if (had) { had.count++; return; }
+      const i = { line: line || this.n, text: String(this.text || '').trim(), why, level, count: 1, rank: rankOf(h, level) }; this.seen.set(k, i); this.issues.push(i);
+    }
+    /* the file times itself with values that only exist while it runs */
+    assign(name, idx, val) { try { super.assign(name, idx, val); } catch (e) { if (name[0] !== '_') throw e; this.par.set(name.toUpperCase(), 0); this.hush = (this.hush || 0) + 1; } }
+    comment(w) {
+      const t = w.replace(/^(\/com|c\*\*\*)\s*,?/i, '').trim(), m = /^\*{4,}\s*([^*].*?)\s*\**$/.exec(t);
+      if (m) {
+        const q = /"(.*)"/.exec(m[1]), b = /^elements for body\s*(\d*)/i.exec(m[1]);
+        this.head = { n: this.n, t: m[1].replace(/\s*".*$/, ''), name: q ? q[1].trim() : '', k: (this.headN = (this.headN || 0) + 1) }; this.tag = 0;
+        if (b) { this.tags.push({ name: q ? q[1].trim() : 'Body ' + b[1] }); this.tag = this.tags.length - 1; }
+        if (/weak spring/i.test(m[1])) this.set.weak = this.weak = true;
+      } else { const u = /consistent\s+(\S+)\s+units/i.exec(t); if (u) this.unitsNote = u[1].toUpperCase(); }
+    }
+    own(h, s, a) {
+      if (/^r5\.\d$/i.test(a[1] || '')) a.splice(1, s === 'MPTE' || s === 'MPDA' ? 2 : 1); this.count++; Cond.line = this.n;
+      if (/^mp/i.test(h) && /btu/i.test(this.text)) this.btu = true;
+      const f = OWN[h] || (h.length >= 4 ? OWN[OWN4[s]] : null); if (f) return f;
+      if (SILENT.has(s) || SILENT.has(h)) return () => { this.hush = (this.hush || 0) + 1; };
+      return null;
+    }
+    takeBulk(b) {
+      if (b.w === 'NBLOCK') { const N = this.node; let top = 0; for (let i = 0; i < b.n; i++) if (b.id[i] > top) top = b.id[i]; N.at = grow(N.at, top + 1); N.id = grow(N.id, N.n + b.n); N.X = grow(N.X, 3 * (N.n + b.n)); for (let i = 0; i < b.n; i++) { const id = b.id[i]; let s = N.at[id] - 1; if (s < 0) { s = N.n++; N.id[s] = id; N.at[id] = s + 1; N.size++; } N.X[3 * s] = b.X[3 * i]; N.X[3 * s + 1] = b.X[3 * i + 1]; N.X[3 * s + 2] = b.X[3 * i + 2]; if (this.sel.node) this.sel.node.add(id); } for (const [i, x, y, z] of b.turn) this.turn(i, { R: zxy([x, y, z].map((v) => (v * Math.PI) / 180)) }); if (top > (this.maxN || 0)) this.maxN = top; b.id = b.X = null; } else if (b.w === 'EBLOCK') {
+        const E = this.elem, h = b.head, c = b.con; let top = 0, q = 0; for (let i = 0; i < b.n; i++) if (h[7 * i] > top) top = h[7 * i]; E.room(E.n + b.n, E.nc + b.nc, top);
+        for (let i = 0; i < b.n; i++) {
+          const o = 7 * i, id = h[o], m = h[o + 6]; let s = E.at[id] - 1; if (s < 0) { s = E.n++; E.id[s] = id; E.at[id] = s + 1; E.size++; }
+          const ty = b.solid || (this.front && this.et.has(h[o + 1])) || (this.et.has(h[o + 1]) && this.typeAt <= this.etAt) || !this.et.has(this.cur.type) ? h[o + 1] : this.cur.type; E.type[s] = ty; E.mat[s] = h[o + 2]; E.real[s] = h[o + 3]; E.sec[s] = h[o + 4]; E.esys[s] = h[o + 5]; E.tag[s] = this.tag; E.p[s] = E.nc; E.q[s] = m; for (let j = 0; j < m; j++) E.con[E.nc++] = c[q++]; if (this.sel.elem) this.sel.elem.add(id);
+          if (this.head && !this.tag && !this.typeHead.has(ty)) this.typeHead.set(ty, this.head);
+        }
+        b.head = b.con = null;
+      } else if (b.w === 'CMBLOCK') { this.comp.set(b.name, { type: b.type, ids: b.ids }); this.setHead.set(b.name, this.head); } else if (b.w === 'BFBLOCK') { b.id.forEach((i, k) => this.bf.put([i], { [b.lab.slice(0, 4)]: b.v[k] })); } else if (b.w === 'RLBLOCK') for (const r of b.rows) this.real.set(r[0], r.slice(2)); else if (b.w === 'ETBLOCK') for (const r of b.rows) { const key = {}; r.slice(2).forEach((v, i) => { if (v) key[i + 1] = v; }); this.et.set(r[0], { num: r[1], key }); this.etAt = ++this.stamp; } else if (b.w === 'SECBLOCK') { const q = this.sec.get(this.secNow); if (q && q.type === 'SHELL') { q.layers = b.rows.map((r) => r.slice()); if (q.layers.length > 1) this.say('changed', 'Layers are not kept; the shell gets their total thickness.'); } }
+    }
+    addElem(id, n, c) {
+      id = id || this.top('elem') + 1; c = c || this.cur; while (n.length > 1 && !n[n.length - 1]) n.pop(); this.elem.add(id, n, c, this.tag); if (this.sel.elem) this.sel.elem.add(id);
+      if (this.shape.startsWith('PIL')) this.pilotOf.add(id); if (this.head && !this.tag && !this.typeHead.has(c.type)) this.typeHead.set(c.type, this.head); return id;
+    }
+    top(k) { const m = this[k]; if (!(m.at instanceof Int32Array)) return super.top(k); let i = m.at.length - 1; while (i > 0 && !m.at[i]) i--; return Math.max(0, i); }
+    /* turned node axes: {R} for one direction, {cs} for cylindrical ones */
+    turn(id, q) { const c = q.cs, k = JSON.stringify(c ? [c.type, c.o, c.R] : q.R.map((v) => Math.round(v * 1e6) + 0)); let i = this.turnKey.get(k); if (i === undefined) { i = this.turns.length; this.turns.push(q); this.turnKey.set(k, i); } this.turned.set(id, i); }
+    select(k, a, spot) {
+      const how = this.word(a[1]) || 'S', item = this.word(a[2]), E = this.elem, q = { MAT: 'mat', TYPE: 'type', REAL: 'real', SEC: 'sec', SECN: 'sec', ESYS: 'esys' }[item];
+      if ((k === 'elem' || k === 'node') && (item === '' || item === 'NODE' || item === 'ELEM') && ['S', 'A', 'R', 'U'].includes(how) && /^\s*[\w+*\-/.() ]+$/.test(a[4] || '') && this.word(a[4]) !== 'ALL' && !this.comp.has(this.word(a[4]))) { // by number: no need to look at every one
+        const lo = this.int(a[4]), hi = a[5] ? this.int(a[5]) : lo, inc = Math.max(1, a[6] ? this.int(a[6]) : 1), top = Math.min(hi, this.top(k)), out = []; for (let i = lo; i <= top; i += inc) if (this[k].has(i)) out.push(i); return this.choose(k, how, out);
+      }
+      if (k !== 'elem' || (!q && item !== 'ENAM' && item !== 'ENAME') || !['S', 'R', 'A', 'U'].includes(how)) return super.select(k, a, spot);
+      const lo = this.num(a[4]), hi = this.num(a[5], lo), out = [], num = new Map([...this.et].map(([i, t]) => [i, t.num])), v = q ? E[q] : null, set = this.sel.elem;
+      for (let s = 0; s < E.n; s++) { const x = v ? v[s] : num.get(E.type[s]); if (x >= lo && x <= hi && E.live(s) && (how === 'S' || how === 'A' || !set || set.has(E.id[s]))) out.push(E.id[s]); }
+      this.choose(k, how, out);
+    }
+    load(s) {
+      const m = /^%\s*([A-Za-z_]\w*)\s*%$/.exec((s || '').trim()); if (!m) return this.num(s); const w = m[1].toUpperCase(), p = this.par.get(w); if (w === '_FIX') return { hold: true }; if (!(p instanceof Arr)) return this.num(s);
+      if (p.dim[1] > 1 || p.dim[2] > 1) this.say('changed', 'A table that depends on two things at once keeps only its first column.');
+      const tab = p.column(1), by = (p.vars && p.vars[0]) || 'TIME'; if (by === 'TEMP') { this.say('changed', 'A value that depends on temperature is replaced by its average.'); return tab.reduce((q, r) => q + r[1], 0) / (tab.length || 1); }
+      return ['X', 'Y', 'Z'].includes(by) ? { tab, by } : { tab };
+    }
+    snapshot() {
+      const t = this.isHeat();
+      return { line: this.n, an: Object.assign({}, this.an), set: Object.assign({}, this.set), d: this.d.copy(), f: this.f.copy(), sf: this.sf.copy(), sfn: this.sfn.copy(), bf: this.bf.copy(), bfe: this.bfe.copy(), accel: this.accel.slice(), omega: this.omega.slice(), dom: this.dom.slice(), spin: new Map(this.spin), spinUp: new Map(this.spinUp), sload: new Map(this.sload), tunif: this.tunif, heat: t, from: this.thermalFrom, post: [] };
+    }
+    onlySurf() { const q = this.sel.elem; if (!q || !q.size) return false; for (const i of q) { const s = this.elem.slot(i), t = s < 0 ? null : this.et.get(this.elem.type[s]); if (!t || (ET[t.num] || [])[0] !== 'surf') return false; } return true; }
+    here(ids, set, what) { const h = this.head; return { set: set || ids.length > 1, name: h && (what || /./).test(h.t) && !/contact|elements for|construct|point mass|materials|named selection|coordinate|pretension/i.test(h.t) ? h : null, line: this.n, text: this.text }; }
+  }
+  const byNumber = (deck, a) => /^\s*\d+\s*$/.test(a || '') && !deck.comp.has((a || '').trim());
+  /* what matters most to the result comes first */
+  const RANK = { D: 9, F: 9, SF: 9, SFE: 9, SFBEAM: 9, SLOAD: 9, PSMESH: 9, ACEL: 8, OMEGA: 8, CMOMEGA: 8, BF: 8, BFE: 8, LDREAD: 9, ANTYPE: 7, SOLVE: 7, TB: 6, MP: 6, CE: 7, CP: 7, ET: 8 };
+  const rankOf = (h, level) => (level === 'skipped' ? 100 : level === 'changed' ? 50 : 0) + (RANK[h] || (h[0] === '*' || h[0] === '/' ? 1 : 3));
+
+  const HELD = /support|displacement|fixed|frictionless|cylindrical|rotation|symmetr|constrain|temperature|velocity/i, WARM = /temperature|thermal condition|heat gen/i;
+  const triple = (deck, a, i) => [0, 1, 2].map((k) => (a[i + k] ? deck.load(a[i + k]) : 0));
+  const OWN = {
+    ET(a) { const id = this.int(a[1]), w = this.word(a[2]), num = +(/(\d+)\s*$/.exec(w) || [])[1]; if (!num) throw new Skip('“' + a[2] + '” is not an element type.'); const e = { num, key: {} }; a.slice(3).forEach((v, i) => { if (v) e.key[i + 1] = this.num(v); }); this.et.set(id, e); this.typeHead.delete(id); this.etAt = this.stamp = (this.stamp || 0) + 1; const q = ET[num]; if (q && q[2] && !['mass', 'spring', 'contact'].includes(q[0])) this.say('changed', 'Type ' + num + ': ' + q[2] + '.'); },
+    TYPE(a) { this.cur.type = this.int(a[1]); this.typeAt = this.stamp = (this.stamp || 0) + 1; }, ESYS(a) { this.cur.esys = this.int(a[1]); }, SECNUM(a) { this.cur.sec = this.int(a[1]); },
+    ETCHG(a) { const d = this.d; this.d = new Map(); try { H.ETCHG.call(this, a); } finally { this.d = d; this.sf = new Cond(true); this.f = new Cond(true); } d.drop([...d.one.keys(), ...d.sets.flatMap((q) => [...q.ids])], (k) => k === 'TEMP'); },
+    TSHAP(a) { this.shape = this.word(a[1]); }, ETDELE() {}, KEYOPT(a) { const e = this.et.get(this.int(a[1])); if (e) e.key[this.int(a[2])] = this.num(a[3]); },
+    N(a) { if (/^(LOC|UNBL|ANG)$/i.test(a[1] || '')) return; const id = a[1] ? this.int(a[1]) : 0; if (id < 0) return; const n = this.addNode(id, this.toGlobal([this.num(a[2]), this.num(a[3]), this.num(a[4])])); if (a[5] || a[6] || a[7]) this.turn(n, { R: zxy([5, 6, 7].map((i) => (this.num(a[i]) * Math.PI) / 180)) }); },
+    NMODIF(a) { H.NMODIF.call(this, a); if (a[5] || a[6] || a[7]) for (const i of this.ids('node', a[1])) this.turn(i, { R: zxy([5, 6, 7].map((k) => (this.num(a[k]) * Math.PI) / 180)) }); },
+    NROTAT(a) { const c = this.csOf(this.csys); for (const i of this.ids('node', a[1], a[2], a[3])) if (!c) this.turned.delete(i); else this.turn(i, c.type === 1 ? { cs: c } : { R: c.R || [1, 0, 0, 0, 1, 0, 0, 0, 1] }); if (c && c.type > 1) this.say('changed', 'Spherical node axes are not kept.'); },
+    '/WB'() { this.front = true; this.hush = (this.hush || 0) + 1; },
+    LOCAL(a) { const w = this.word(a[1]); if (w === 'PRM') return; if (w === 'LOC' || w === 'ANG') { const id = this.int(a[2]), c = this.cs.get(id) || { type: 0, o: [0, 0, 0], R: null }; if (w === 'LOC') Object.assign(c, { type: this.int(a[3]), o: [this.num(a[4]), this.num(a[5]), this.num(a[6])] }); else c.R = zxy([4, 5, 6].map((i) => (this.num(a[i]) * Math.PI) / 180)); this.cs.set(id, c); return; } H.LOCAL.call(this, a); this.cs.get(this.csys).head = this.head; },
+    NSLE(a) { const E = this.elem, set = this.sel.elem, o = new Set(), one = (s) => { for (let j = E.p[s], e = j + E.q[s]; j < e; j++) if (E.con[j]) o.add(E.con[j]); }; if (set) for (const i of set) { const s = E.slot(i); if (s >= 0) one(s); } else for (let s = 0; s < E.n; s++) if (E.live(s)) one(s); this.choose('node', this.word(a[1]) || 'S', o); },
+    ESLN(a) { const N = this.sel.node, all = this.word(a[2]) === '1', E = this.elem, o = []; for (let s = 0; s < E.n; s++) { if (!E.live(s)) continue; let hit = !N, every = true; if (N) for (let j = E.p[s], e = j + E.q[s]; j < e; j++) if (E.con[j]) { if (N.has(E.con[j])) hit = true; else every = false; } if (all ? every : hit) o.push(E.id[s]); } this.choose('elem', this.word(a[1]) || 'S', o); },
+    CM(a) { H.CM.call(this, a); this.setHead.set(this.str(a[1]).toUpperCase(), this.head); }, CMGRP() {}, CMSEL(a) { const w = this.word(a[1]); if (w === 'NONE' || w === 'ALL') { for (const c of this.comp.values()) if (this.sel[c.type] !== undefined) { if (w === 'NONE') this.choose(c.type, 'U', c.ids); else this.choose(c.type, 'A', c.ids); } return; } H.CMSEL.call(this, a); },
+    MP(a) { const l = this.word(a[1]).slice(0, 4), m = this.matOf(this.int(a[2], 1)); if (NOUSE.has(l)) return; if (l === 'MU') { m.MU = this.num(a[3]); return; } a[1] = l; H.MP.call(this, a); },
+    MPDATA(a) { const l = this.word(a[1]).slice(0, 4); if (NOUSE.has(l)) return; a[1] = l; H.MPDATA.call(this, a); }, UIMP(a) { const id = this.int(a[1]); [2, 3, 4].forEach((k) => { if (a[k] && a[k + 3]) OWN.MP.call(this, ['MP', a[k], String(id), a[k + 3]]); }); },
+    D(a) {
+      const v = this.load(a[3]), labs = [a[2] || 'ALL', ...a.slice(7)].filter(Boolean).flatMap((l) => dofs(this, this.word(l))), ids = this.ids('node', a[1], a[5], a[6]); if (!ids.length) { this.say('note', 'Nothing is selected here.'); return; } const o = {};
+      if (a[4] && this.num(a[4])) this.say('changed', 'The imaginary part of this displacement is not kept.'); for (const l of labs) o[l] = v; this.d.put(ids, o, byNumber(this, a[1]) && !a[5] ? null : this.here(ids, true, HELD));
+    },
+    F(a) { const l = this.word(a[2]); if (!(l in FORCES)) throw new Skip('A load of type “' + l + '” has no counterpart here.'); const v = this.load(a[3]), im = a[4] ? this.load(a[4]) : 0, ids = this.ids('node', a[1], a[5], a[6]); this.f.put(ids, { [l]: im ? { re: v, im } : v }, byNumber(this, a[1]) && !a[5] ? null : this.here(ids, true, /force|moment|heat flow|nodal/i)); },
+    SF(a) {
+      const lab = this.word(a[2]).slice(0, 4), v = this.load(a[3]), v2 = a[4] ? this.load(a[4]) : 0, ids = this.ids('node', a[1]);
+      if (this.onlySurf()) { this.sf.put([...this.sel.elem], { [lab + ':1']: { v: [v], v2: [v2], grad: this.grad } }, this.here(ids, true)); return; }
+      this.sfn.put(ids, { [lab]: { v, v2, grad: this.grad } }, this.here(ids, true));
+    },
+    SFE(a) {
+      const lab = this.word(a[3]).slice(0, 4), key = lab + ':' + (this.int(a[2], 1) || 1), kv = this.int(a[4], 0), vals = [5, 6, 7, 8].map((i) => (a[i] != null && a[i] !== '' ? this.load(a[i]) : null)); while (vals.length > 1 && vals[vals.length - 1] == null) vals.pop(); if (vals[0] == null) vals[0] = 0;
+      const ids = this.word(a[1]) === 'ALL' ? this.picked('elem') : this.ids('elem', a[1]), one = ids.length === 1 && byNumber(this, a[1]), was = one ? this.sf.one.get(ids[0]) : this.sf.sets.find((q) => q.key === keyOf(Int32Array.from(ids).sort())), had = (was && (one ? was : was.v)[key]) || {};
+      this.sf.put(ids, { [key]: Object.assign({ grad: this.grad }, had, kv === 2 ? { v2: vals } : { v: vals }) }, one ? null : this.here(ids, true));
+    },
+    SFBEAM(a) { if (this.word(a[3]) !== 'PRES') throw new Skip('Only pressures on beams are read.'); const v = this.load(a[4]), w = a[5] ? this.load(a[5]) : v; if (w !== v) this.say('changed', 'A line load that changes along the beam is replaced by its value at the first end.'); const ids = this.ids('elem', a[1]); this.sf.put(ids, { ['BEAM:' + this.int(a[2], 1)]: { v: [v] } }, byNumber(this, a[1]) ? null : this.here(ids, true)); },
+    SFFUN() { throw new Skip('A pressure per node from an array is not read.'); }, SFCONTROL() {},
+    BF(a) { const l = this.word(a[2]).slice(0, 4); if (l !== 'TEMP' && l !== 'HGEN') throw new Skip('A body load of type “' + l + '” has no counterpart here.'); const ids = this.ids('node', a[1]); this.bf.put(ids, { [l]: this.load(a[3]) }, byNumber(this, a[1]) ? null : this.here(ids, true, WARM)); },
+    BFE(a) { const l = this.word(a[2]).slice(0, 4), v = this.load(a[4] || a[3]); if (l !== 'TEMP' && l !== 'HGEN') throw new Skip('A body load of type “' + l + '” has no counterpart here.'); const ids = this.ids('elem', a[1]); this.bfe.put(ids, { [l]: v }, byNumber(this, a[1]) ? null : this.here(ids, true, WARM)); },
+    BFUNIF(a) { if (/_TINY/i.test(a[2] || '')) return; if (this.word(a[1]) !== 'TEMP') throw new Skip('Only an even temperature is read.'); this.tunif = this.load(a[2]); }, TUNIF(a) { this.tunif = this.load(a[1]); },
+    DDELE(a) { const l = this.word(a[2] || 'ALL'), labs = l === 'ALL' ? null : new Set(dofs(this, l)); this.d.drop(this.ids('node', a[1], a[3], a[4]), (k) => !labs || labs.has(k)); }, FDELE(a) { const l = this.word(a[2] || 'ALL'); this.f.drop(this.ids('node', a[1], a[3], a[4]), (k) => l === 'ALL' || k === l); },
+    SFEDELE(a) { const k = this.word(a[2] || 'ALL'), l = this.word(a[3] || 'ALL').slice(0, 4); this.sf.drop(this.ids('elem', a[1]), (q) => (l === 'ALL' || q.startsWith(l)) && (k === 'ALL' || q.endsWith(':' + k))); }, SFDELE(a) { this.sfn.drop(this.ids('node', a[1]), () => true); }, BFDELE(a) { this.bf.drop(this.ids('node', a[1]), () => true); }, BFEDELE(a) { this.bfe.drop(this.ids('elem', a[1]), () => true); },
+    LSCLEAR() { for (const k of ['d', 'f', 'sf', 'sfn', 'bf', 'bfe']) this[k] = new Cond(k.length < 3 && k !== 'bf'); this.accel = [0, 0, 0]; this.omega = [0, 0, 0]; this.dom = [0, 0, 0]; this.spin = new Map(); this.spinUp = new Map(); this.sload = new Map(); },
+    DSYM(a) { const s = this.word(a[1]), c = 'XYZ'.indexOf(this.word(a[2])), other = [0, 1, 2].filter((k) => k !== c), o = {}; if (this.int(a[3], 0)) throw new Skip('Symmetry in turned axes is not read.'); for (const l of s.startsWith('ASYM') ? [DOF[other[0]], DOF[other[1]], DOF[3 + c]] : [DOF[c], DOF[3 + other[0]], DOF[3 + other[1]]]) o[l] = 0; const ids = this.picked('node'); this.d.put(ids, o, this.here(ids, true)); },
+    ACEL(a) { this.accel = triple(this, a, 1); }, OMEGA(a) { this.omega = triple(this, a, 1); }, DOMEGA(a) { this.dom = triple(this, a, 1); },
+    CMOMEGA(a) { this.spin.set(this.str(a[1]).toUpperCase(), { w: triple(this, a, 2), p: [5, 6, 7].map((i) => this.num(a[i])), q: a[8] || a[9] || a[10] ? [8, 9, 10].map((i) => this.num(a[i])) : null, name: this.head && /rota|veloc|omega|spin/i.test(this.head.t) ? this.head : null }); }, CMDOMEGA(a) { this.spinUp.set(this.str(a[1]).toUpperCase(), { w: triple(this, a, 2), p: [5, 6, 7].map((i) => this.num(a[i])), q: a[8] || a[9] || a[10] ? [8, 9, 10].map((i) => this.num(a[i])) : null, name: this.head && /rota|accel|omega|spin/i.test(this.head.t) ? this.head : null }); },
+    CMACEL(a) { const c = this.comp.get(this.str(a[1]).toUpperCase()), n = c ? c.ids.length || c.ids.size : 0; let solid = 0; for (const e of this.elem.values()) { const t = this.et.get(e.type); if (t && ['solid', 'shell', 'beam', 'plane'].includes((ET[t.num] || [])[0])) solid++; } if (n < solid) throw new Skip('An acceleration on only some parts is not kept; here it acts on everything.'); this.accel = triple(this, a, 2); }, CGOMGA() { throw new Skip('A second centre of rotation is not kept.'); },
+    LDREAD(a) { if (this.word(a[1]) === 'TEMP' && !this.runs.some((r) => r.heat)) throw new Skip('The temperatures come from the result file of another analysis. Open the input file of that thermal analysis too, or add a thermal analysis here and link it.'); H.LDREAD.call(this, a); },
+    SLOAD(a) { const id = this.int(a[1]), l = this.word(a[2]); if (l === 'DELETE') { this.sload.delete(id); return; } const o = { how: this.word(a[4]) || 'FORC', v: this.load(a[5]), step: this.int(a[6], 1), lock: a[7] ? this.int(a[7]) : 0, line: this.n, name: this.head }, was = this.sload.get(id) || []; this.sload.set(id, was.filter((q) => q.l !== l).concat(Object.assign(o, { l }))); },
+    PSMESH(a) { const id = this.int(a[1]), kcn = this.int(a[6], 0), c = this.csOf(kcn), k = 'XYZ'.indexOf(this.word(a[7]) || 'X'), R = (c && c.R) || [1, 0, 0, 0, 1, 0, 0, 0, 1], n = [R[k], R[3 + k], R[6 + k]], at = [0, 0, 0]; at[k] = this.num(a[8]); const w = this.word(a[4]), es = w === 'ALL' || w === 'P' || !w ? this.picked('elem') : this.comp.has(this.word(a[12] || a[5])) ? [...this.comp.get(this.word(a[12] || a[5])).ids] : this.picked('elem'); this.psm.push({ id, name: this.str(a[2]) || '', k: a[3] ? this.int(a[3]) : 0, n, p: v3.add(TR.mv(R, at), c ? c.o : [0, 0, 0]), es, head: this.head }); },
+    SECJOINT(a) { const s = this.sec.get(this.secNow), w = this.word(a[1]); if (!s) return; if (w === '' || w === 'LSYS') s.cs = [a[2] ? this.int(a[2]) : 0, a[3] ? this.int(a[3]) : 0]; }, SECSTOP() { this.say('skipped', 'Stops on a joint are not kept; it can move without limits.'); }, SECLOCK() { this.say('skipped', 'A lock on a joint is not kept.'); }, SECSTIFF() {}, DJ() { throw new Skip('Driving a joint to a position is not read; use a remote displacement in Cribwork.'); }, FJ() { throw new Skip('A force or torque inside a joint is not read; put a moment on the part instead.'); },
+    CERIG(a) { const m = this.int(a[1]), s = this.word(a[2]) === 'ALL' ? this.picked('node') : this.ids('node', a[2]); this.rigid.push({ hub: m, nodes: s.filter((i) => i !== m), behave: 'rigid', head: this.head }); if (a[3] && !/^(ALL|UXYZ|RXYZ|)$/.test(this.word(a[3]))) this.say('changed', 'A rigid region that ties only some directions is tied in all of them.'); },
+    RBE3(a) { const m = this.int(a[1]), s = this.word(a[3]) === 'ALL' ? this.picked('node') : this.par.get(this.word(a[3])) instanceof Arr ? this.par.get(this.word(a[3])).column(1).map((q) => q[1]) : this.ids('node', a[3]); this.rigid.push({ hub: m, nodes: s.filter((i) => i && i !== m), behave: 'deform', head: this.head }); },
+    CP(a) { if (/^(LOC|DEFI)$/i.test(a[1] || '')) a.splice(1, 1); const id = this.word(a[1]) === 'NEXT' ? this.cps.size + 1 : this.int(a[1]), l = this.word(a[2]), v = this.cps.get(id) || { l, nodes: [], line: this.n }; a.slice(3).forEach((x) => { if (this.word(x) === 'ALL') v.nodes.push(...this.picked('node')); else if (x) v.nodes.push(this.int(x)); }); this.cps.set(id, v); }, CPNGEN() { throw new Skip('Generated couplings are not read.'); }, CE() { throw new Skip('Constraint equations between nodes have no counterpart here.'); },
+    ANTYPE(a) { const st = this.word(a[2]); if (st.startsWith('REST')) { if (!this.runs.length) this.restart = true; return; } const w = this.word(a[1]); if (!w && this.runs.length) return; H.ANTYPE.call(this, w ? a : ['ANTYPE', '0']); this.set = { weak: this.weak }; }, PERTURB(a) { const w = this.word(a[1]).slice(0, 4), t = { MODA: 'modal', BUCK: 'buckling', HARM: 'harmonic', STAT: 'static' }[w]; if (!t) throw new Skip('A restart of type “' + a[1] + '” is not supported.'); this.an = { type: t, id: ++this.anN }; this.set = { pstres: true, weak: this.weak }; },
+    SOLVE(a) { if (this.word(a[1]) === 'ELFORM') return; if (!this.set.weak && this.weak) this.set.weak = true; this.runs.push(this.snapshot()); }, STABILIZE(a) { const w = this.word(a[1]); if (!w || w === 'OFF') { this.set.stabil = 0; return; } this.set.stabil = a[3] && this.word(a[2]) === 'ENERGY' ? this.num(a[3]) : 1e-4; }, EQSLV() {}, LUMPM() {}, NROPT() {}, PSTRES(a) { this.set.pstres = this.word(a[1]) !== 'OFF'; },
+    HROPT(a) { this.set.method = /^(MSUP|KRYL)/.test(this.word(a[1])) ? 'msup' : 'full'; if (a[2]) this.set.nModes = this.int(a[2]); }, DMPSTR(a) { const g = this.load(a[1]); if (typeof g === 'number') this.set.zeta = g / 2; }, SPCTEMP(a) { this.space = this.load(a[2] || a[1]); }, STEF(a) { this.stef = this.num(a[1]); },
+    '*DIM'(a) { H['*DIM'].call(this, a); const p = this.par.get(a[1].toUpperCase()); if (p instanceof Arr) p.vars = [6, 7, 8].map((i) => this.word(a[i] || '')); },
+    '*GET'(a) {
+      const e = this.word(a[2]), it = this.word(a[4]), c = this.word(a[5]), m = { ETYP: this.et, REAL: this.real, RCON: this.real, MAT: this.mp, SECP: this.sec, CDSY: this.cs, CP: this.cps }[e.slice(0, 4)], put = (v) => this.assign(a[1], /\(/.test(a[1]) ? a[1].slice(a[1].indexOf('(')) : null, String(v));
+      if (m) { put(it === 'COUN' || it === 'COUNT' ? m.size : Math.max(0, ...m.keys())); return; } if (e === 'ACTIVE' || e === 'PARM' || e === 'COMMON') { put(0); return; }
+      if ((e === 'NODE' || e === 'ELEM') && !this.sel[e.toLowerCase()]) { if (it.startsWith('COUN')) return put(this[e.toLowerCase()].size); if (it === 'NUM' && /^MAX/.test(c)) return put(this.top(e.toLowerCase())); }
+      H['*GET'].call(this, a);
+    }
+  };
+  const OWN4 = {}; for (const k of Object.keys(OWN)) if (k.length >= 4 && !(k.slice(0, 4) in OWN4)) OWN4[k.slice(0, 4)] = k; Object.assign(OWN4, { '*GET': '*GET', '*DIM': '*DIM', SFED: 'SFEDELE', SFDE: 'SFDELE', CMDO: 'CMDOMEGA', CMOM: 'CMOMEGA', SECS: 'SECSTIFF' });
+
+  /* =============================== 3  from the deck to a project =============================== */
+  const zeroish = (v) => (typeof v === 'number' ? Math.abs(v) < 1e-300 : v && v.hold ? true : v && v.tab ? v.tab.every((r) => !r[1]) : !v);
+  const plainNum = (v) => (typeof v === 'number' ? v : v && v.tab ? v.tab[v.tab.length - 1][1] : 0);
+  /* least squares for a smooth field: value = sum of c * x^i y^j z^k in centred, scaled coordinates -> { fn(scale, shift), worst } */
+  function smooth(P, v, deg) {
+    const n = v.length, lo = [1e300, 1e300, 1e300], hi = [-1e300, -1e300, -1e300]; for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) { const x = P[3 * i + k]; if (x < lo[k]) lo[k] = x; if (x > hi[k]) hi[k] = x; }
+    const size = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1, c = [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2), h = [0, 1, 2].map((k) => (hi[k] - lo[k] > 1e-6 * size ? (hi[k] - lo[k]) / 2 : 0)), T = [];
+    for (let a = 0; a <= deg; a++) for (let b = 0; a + b <= deg; b++) for (let d = 0; a + b + d <= deg; d++) if ((h[0] || !a) && (h[1] || !b) && (h[2] || !d)) T.push([a, b, d]);
+    const m = T.length, A = new Float64Array(m * m), r = new Float64Array(m), row = new Float64Array(m), step = Math.max(1, Math.floor(n / 20000)); if (n < m) return null;
+    const fill = (i) => { const u = [0, 1, 2].map((k) => (h[k] ? (P[3 * i + k] - c[k]) / h[k] : 0)); for (let j = 0; j < m; j++) row[j] = u[0] ** T[j][0] * u[1] ** T[j][1] * u[2] ** T[j][2]; };
+    for (let i = 0; i < n; i += step) { fill(i); for (let p = 0; p < m; p++) { r[p] += row[p] * v[i]; for (let q = 0; q < m; q++) A[p * m + q] += row[p] * row[q]; } }
+    let tr = 0; for (let p = 0; p < m; p++) tr += A[p * m + p]; for (let p = 0; p < m; p++) A[p * m + p] += 1e-12 * tr;
+    for (let p = 0; p < m; p++) { let b = p; for (let q = p + 1; q < m; q++) if (Math.abs(A[q * m + p]) > Math.abs(A[b * m + p])) b = q; if (b !== p) { for (let q = 0; q < m; q++) { const t = A[p * m + q]; A[p * m + q] = A[b * m + q]; A[b * m + q] = t; } const t = r[p]; r[p] = r[b]; r[b] = t; } const d = A[p * m + p] || 1e-300; for (let q = p + 1; q < m; q++) { const f = A[q * m + p] / d; if (f) { for (let j = p; j < m; j++) A[q * m + j] -= f * A[p * m + j]; r[q] -= f * r[p]; } } }
+    for (let p = m - 1; p >= 0; p--) { for (let q = p + 1; q < m; q++) r[p] -= A[p * m + q] * r[q]; r[p] /= A[p * m + p] || 1e-300; }
+    let worst = 0, a = 1e300, b = -1e300; for (let i = 0; i < n; i++) { fill(i); let s = 0; for (let j = 0; j < m; j++) s += r[j] * row[j]; worst = Math.max(worst, Math.abs(s - v[i])); a = Math.min(a, v[i]); b = Math.max(b, v[i]); }
+    const big = Math.max(...r.map(Math.abs)), g = (x) => String(+x.toPrecision(10));
+    const fn = (k, L) => T.map(([p, q, d], j) => [r[j] * k, p, q, d]).filter((t) => Math.abs(t[0]) > 1e-10 * big * Math.abs(k)).map(([x, p, q, d]) => '(' + g(x) + ')' + [p, q, d].map((e, i) => (e ? '*((' + 'xyz'[i] + ' - (' + g(c[i] * L) + '))/' + g(h[i] * L) + ')' + (e > 1 ? '^' + e : '') : '')).join('')).join(' + ') || '0';
+    return { fn, worst, range: b - a, most: Math.max(Math.abs(a), Math.abs(b)) };
+  }
+
+  Carry.prototype.build = function () {
+    const me = this, { how, Un, L, F, P, kT, W, T, heatAny, note: note0, doc, scale: scale0, material } = this.toolkit(), assets = {}, N = this.node, E = this.elem;
+    const note = (level, why, line, text, rank) => { const n = me.issues.length; note0(level, why, line, text); if (me.issues.length > n) { const q = me.issues[n]; q.count = q.count || 1; q.rank = (level === 'skipped' ? 100 : level === 'changed' ? 50 : 0) + (rank || 5); } };
+    const FL = W / (L * L); // heat per area
+    /* a value with its factor: a number, a table against time or a formula of place */
+    const along = (v, f) => { // straight pieces between the rows, written as a formula
+      const t = v.tab, x = v.by.toLowerCase(), g = (q) => num12(q); let s = num12(f(t[t.length - 1][1])); for (let i = t.length - 2; i >= 0; i--) { const a = t[i][0] * L, b = t[i + 1][0] * L, p = f(t[i][1]), q = f(t[i + 1][1]); s = 'if(' + x + ' < ' + g(b) + ', ' + g(p) + ' + (' + g((q - p) / (b - a || 1)) + ')*(' + x + ' - (' + g(a) + ')), ' + s + ')'; } return { fn: 'if(' + x + ' < ' + g(t[0][0] * L) + ', ' + g(f(t[0][1])) + ', ' + s + ')' };
+    };
+    const scale = (v, k) => (v && v.hold ? 0 : v && v.by ? along(v, (x) => x * k) : scale0(v || 0, k)), temp = (v) => (v && v.by ? along(v, T) : v && v.tab ? { tab: v.tab.map(([t, x]) => [t, T(x)]) } : T(v || 0));
+    const clsOf = new Map(), cls = (ty) => { let q = clsOf.get(ty); if (q === undefined) { const t = me.et.get(ty), e = t ? ET[t.num] : null; q = t ? { ty, t, num: t.num, k: t.key, cls: e ? e[0] : null, heat: !!(e && e[1]), why: e ? null : 'their type ' + t.num + ' has no counterpart here' } : { ty, t: null, num: 0, k: {}, cls: null, why: 'their type ' + ty + ' is not defined' }; if (q.num === 201) q.cls = 'follow'; if (q.num === 179) q.cls = 'cut'; clsOf.set(ty, q); } return q; };
+    const dist = (a, b) => Math.hypot(N.X[3 * a] - N.X[3 * b], N.X[3 * a + 1] - N.X[3 * b + 1], N.X[3 * a + 2] - N.X[3 * b + 2]), posL = (s) => N.pos(s).map((v) => v * L);
+
+    /* ---- nodes that are one: the two faces of a pretension cut, and coupled pairs at one place ---- */
+    const same = new Int32Array(N.n); for (let i = 0; i < same.length; i++) same[i] = i; const root = (i) => { while (same[i] !== i) i = same[i] = same[same[i]]; return i; };
+    const cuts = new Map(); let glued = 0;
+    for (let s = 0; s < E.n; s++) { if (!E.live(s) || cls(E.type[s]).cls !== 'cut') continue; const [i, j, k] = E.nodes(s).map((x) => N.slot(x)); if (i < 0 || j < 0) continue; const id = me.sec.has(E.sec[s]) && /^PRET/.test(me.sec.get(E.sec[s]).type) ? E.sec[s] : E.real[s] || E.sec[s]; if (!cuts.has(id)) { const q = me.sec.get(id); cuts.set(id, { id, k, at: [], n: q && q.data.length > 3 ? v3.unit(q.data.slice(1, 4)) : null, name: (q && q.sub) || '', head: me.typeHead.get(E.type[s]) }); } cuts.get(id).at.push(i); if (i !== j) same[root(j)] = root(i); }
+    { const tie = new Map(); for (const c of me.cps.values()) { const a = c.nodes.map((x) => N.slot(x)).filter((x) => x >= 0), size = 1e-6 * (Math.max(...a.map((x) => Math.hypot(...N.pos(x)))) || 1); if (a.length === 2 && dist(a[0], a[1]) <= size + 1e-9) { const k = Math.min(a[0], a[1]) + ',' + Math.max(a[0], a[1]), q = tie.get(k) || { a, l: new Set(), c: [] }; (c.l === 'ALL' ? ['UX', 'UY', 'UZ'] : [c.l]).forEach((x) => q.l.add(x)); q.c.push(c); tie.set(k, q); } } for (const q of tie.values()) if (['UX', 'UY', 'UZ'].every((x) => q.l.has(x)) || q.l.has('TEMP')) { same[root(q.a[1])] = root(q.a[0]); glued++; q.c.forEach((c) => (c.done = true)); } const left = [...me.cps.values()].filter((c) => !c.done); if (left.length) note('skipped', left.length + ' coupled set' + (left.length > 1 ? 's' : '') + ' of nodes (CP) ' + (left.length > 1 ? 'have' : 'has') + ' no counterpart here.', left[0].line, 'CP', 7); if (glued) note('changed', glued + ' pairs of coupled nodes at the same place became shared nodes.'); }
+
+    /* ---- elements into bodies ---- */
+    const groups = [], byKey = new Map(), out = new Map(), lone = { mass: [], spring: [], joint: [], follow: [] }, pairs = new Map(), surfs = [], elGroup = new Int32Array(E.n).fill(-1), elAt = new Int32Array(E.n);
+    const pairOf = (r) => { let q = pairs.get(r); if (!q) pairs.set(r, (q = { r, con: [], tar: [], pil: [] })); return q; };
+    const raw = new Int32Array(64), cur = { n: 0 }, fetch = (s) => { let m = E.q[s]; if (m > 60) m = 60; for (let i = 0, p = E.p[s]; i < m; i++) { const id = E.con[p + i]; if (!id) { raw[i] = -1; continue; } const q = N.slot(id); if (q < 0) return false; raw[i] = same[q] === q ? q : root(q); } cur.n = m; return true; };
+    const X3 = (a, b, c, d) => { const X = N.X; a *= 3; b *= 3; c *= 3; d *= 3; const x1 = X[b] - X[a], y1 = X[b + 1] - X[a + 1], z1 = X[b + 2] - X[a + 2], x2 = X[c] - X[a], y2 = X[c + 1] - X[a + 1], z2 = X[c + 2] - X[a + 2], x3 = X[d] - X[a], y3 = X[d + 1] - X[a + 1], z3 = X[d + 2] - X[a + 2]; return x3 * (y1 * z2 - z1 * y2) + y3 * (z1 * x2 - x1 * z2) + z3 * (x1 * y2 - y1 * x2); };
+    const made = new Map(), mid = (m, a, b) => { if (m >= 0 && m !== undefined) return m; const k = a < b ? a * 1e8 + b : b * 1e8 + a; let q = made.get(k); if (q === undefined) { const X = N.X; q = N.extra([0, 1, 2].map((i) => (X[3 * a + i] + X[3 * b + i]) / 2)); made.set(k, q); me.filled = (me.filled || 0) + 1; } return q; };
+    const TM = D._.TETMID, HE = TR.ET.hex20.edges;
+    /* raw nodes -> [{type, n}] of ours, or null */
+    const shape = (tc) => {
+      const n = cur.n, k = tc.cls, num = tc.num;
+      if (k === 'solid') {
+        if (TETS.has(num) || n === 4 || n === 10) { let c = [raw[0], raw[1], raw[2], raw[3]], m = n >= 10 ? [raw[4], raw[5], raw[6], raw[7], raw[8], raw[9]] : null; if (c.some((x) => !(x >= 0)) || n < 4) return null; if (m && m.every((x) => x < 0)) m = null; if (X3(...c) < 0) { c = [c[0], c[2], c[1], c[3]]; if (m) m = [m[2], m[1], m[0], m[3], m[5], m[4]]; } return [{ type: m ? 'tet10' : 'tet4', n: m ? c.concat(TM.map(([a, b], i) => mid(m[i], c[a], c[b]))) : c }]; }
+        const c = []; for (let i = 0; i < Math.min(8, n); i++) c.push(raw[i]); while (c.length < 8) c.push(c[c.length - 1]); if (c.some((x) => x < 0)) return null; let q = false; const M = []; for (let i = 8; i < 20; i++) { const x = i < n ? raw[i] : -1; M.push(x); if (x >= 0) q = true; }
+        const m = (i, a, b) => mid(M[i], a, b), apex = c[4] === c[5] && c[5] === c[6] && c[6] === c[7];
+        if (apex && c[2] === c[3]) { const v = [c[0], c[1], c[2], c[4]]; return [{ type: q ? 'tet10' : 'tet4', n: q ? v.concat([m(0, v[0], v[1]), m(1, v[1], v[2]), m(3, v[2], v[0]), m(8, v[0], v[3]), m(9, v[1], v[3]), m(10, v[2], v[3])]) : v }]; }
+        if (apex) { const v = c.slice(0, 5); return [{ type: q ? 'pyr13' : 'pyr5', n: q ? v.concat([m(0, v[0], v[1]), m(1, v[1], v[2]), m(2, v[2], v[3]), m(3, v[3], v[0]), m(8, v[0], v[4]), m(9, v[1], v[4]), m(10, v[2], v[4]), m(11, v[3], v[4])]) : v }]; }
+        if (c[2] === c[3] && c[6] === c[7]) { const v = [c[0], c[1], c[2], c[4], c[5], c[6]], r = { type: q ? 'wedge15' : 'wedge6', n: q ? v.concat([m(0, v[0], v[1]), m(1, v[1], v[2]), m(3, v[2], v[0]), m(4, v[3], v[4]), m(5, v[4], v[5]), m(7, v[5], v[3]), m(8, v[0], v[3]), m(9, v[1], v[4]), m(10, v[2], v[5])]) : v, sides: [] }; return [X3(v[0], v[1], v[2], v[3]) < 0 ? flipWedge(r) : r]; }
+        if (new Set(c).size !== 8) return null; const r = { type: q ? 'hex20' : 'hex8', n: q ? c.concat(HE.map(([a, b], i) => m(i, c[a], c[b]))) : c, sides: [] }; return [X3(c[0], c[1], c[3], c[4]) < 0 ? flipHex(r) : r];
+      }
+      if (k === 'plane' || k === 'shell') {
+        const six = num === 2 || num === 35, tri = n === 3 || raw[2] === raw[3] || six || raw[3] < 0, l = tri ? 3 : 4; let c = Array.from(raw.subarray(0, l)); if (c.some((x) => x < 0) || new Set(c).size !== l) return null; let M = six ? [raw[3], raw[4], raw[5]] : n > 4 ? (tri ? [raw[4], raw[5], n > 7 ? raw[7] : -1] : [4, 5, 6, 7].map((i) => (i < n ? raw[i] : -1))) : null; if (M && M.every((x) => x < 0)) M = null;
+        if (k === 'plane') { const X = N.X, a = (i, j) => X[3 * c[i] + j]; if ((a(1, 0) - a(0, 0)) * (a(2, 1) - a(0, 1)) - (a(1, 1) - a(0, 1)) * (a(2, 0) - a(0, 0)) < 0) { c = [c[0], ...c.slice(1).reverse()]; if (M) M = M.slice().reverse(); } return [{ type: tri ? (M ? 'tri6' : 'tri3') : M ? 'quad8' : 'quad4', n: M ? c.concat(c.map((x, i) => mid(M[i], x, c[(i + 1) % l]))) : c }]; }
+        if (!M) return [{ type: tri ? 'shl3' : 'shl4', n: c }]; me.split = (me.split || 0) + 1; const m = c.map((x, i) => mid(M[i], x, c[(i + 1) % l]));
+        if (tri) return [[c[0], m[0], m[2]], [m[0], c[1], m[1]], [m[2], m[1], c[2]], [m[0], m[1], m[2]]].map((x) => ({ type: 'shl3', n: x }));
+        const X = N.X, o = N.extra([0, 1, 2].map((q) => m.reduce((s, x) => s + 0.5 * X[3 * x + q], 0) - c.reduce((s, x) => s + 0.25 * X[3 * x + q], 0))); return c.map((x, i) => ({ type: 'shl4', n: [x, m[i], o, m[(i + 3) % 4]] }));
+      }
+      if (raw[0] === raw[1] || raw[1] < 0 || raw[0] < 0) return null; if ((num === 189 || num === 289) && n > 2 && raw[2] >= 0) { me.split = (me.split || 0) + 1; return [{ type: 'beam2', n: [raw[0], raw[2]] }, { type: 'beam2', n: [raw[2], raw[1]] }]; } return [{ type: 'beam2', n: [raw[0], raw[1]] }];
+    };
+    const beamUp = (tc) => { const x = v3.unit(v3.sub(N.pos(raw[1]), N.pos(raw[0]))), k = raw[tc.num === 189 || tc.num === 289 ? 3 : 2], two = /2d$/.test(tc.cls); let up; if (/^link/.test(tc.cls)) up = Math.abs(x[2]) > 0.999 ? [1, 0, 0] : [0, 0, 1]; else if (two) up = v3.unit(v3.cross([0, 0, 1], x)); else if (cur.n > (tc.num === 189 || tc.num === 289 ? 3 : 2) && k >= 0) { up = v3.sub(N.pos(k), N.pos(raw[0])); up = v3.unit(v3.sub(up, v3.mul(x, v3.dot(up, x)))); } else up = Math.abs(x[2]) > 0.9999 ? [-Math.sign(x[2]), 0, 0] : [0, 0, 1]; if (!(v3.len(up) > 0.5) || v3.len(v3.cross(x, up)) < 1e-3) up = v3.perp(x); return up.map((v) => Math.round(v * 1e4) / 1e4 + 0); };
+    const LAB = { solid: 'Solid', plane: 'Plane part', shell: 'Shell', beam: 'Beam', beam2d: 'Beam', pipe: 'Pipe', link: 'Truss', link2d: 'Truss' }, ways = new Map(); let last = null, lg = null;
+    for (let s = 0; s < E.n; s++) {
+      if (!E.live(s)) continue; const tc = cls(E.type[s]), miss = (w) => out.set(w, (out.get(w) || 0) + 1);
+      if (tc.why) { miss(tc.why); continue; } if (tc.cls === 'none' || tc.cls === 'cut') continue; if (tc.cls in lone) { lone[tc.cls].push(s); continue; } if (tc.cls === 'surf') { surfs.push(s); continue; }
+      if (tc.cls === 'contact') { const q = pairOf(E.real[s]), n = new Set(E.nodes(s).filter(Boolean)).size, tar = tc.num === 169 || tc.num === 170; if (tar && (n === 1 || me.pilotOf.has(E.id[s]))) q.pil.push(s); else (tar ? q.tar : q.con).push(s); continue; }
+      if (!fetch(s)) { miss('some of their nodes are missing'); continue; }
+      const k0 = last !== null && E.type[s] === E.type[last] && E.mat[s] === E.mat[last] && E.sec[s] === E.sec[last] && E.real[s] === E.real[last] && E.tag[s] === E.tag[last] && !LINE.has(tc.cls); let g = k0 ? lg : null;
+      if (!g) {
+        const re = me.real.get(E.real[s]) || [], sc = me.sec.get(E.sec[s]), o = { cls: tc.cls, mat: E.mat[s], heat: tc.heat, tag: E.tag[s], ty: tc.ty, conn: new Map(), own: new Map(), els: [], esys: E.esys[s] }, key = [E.tag[s] || 't' + tc.ty, tc.cls, E.mat[s]];
+        if (tc.cls === 'plane') { const k3 = tc.k[3] || 0; o.flat = k3 === 1 ? 'axi' : k3 === 2 || k3 === 5 ? 'pstrain' : 'pstress'; o.th = (o.flat === 'pstress' && k3 === 3 && re[0] ? re[0] : 1) * L; key.push(o.flat, o.th); } else if (tc.cls === 'shell') { o.th = (sc && sc.layers ? sc.layers.reduce((q, x) => q + x[0], 0) : re[0] || 0) * L; o.off = (sc && sc.off) || 'mid'; if (!o.th) { o.th = L; note('changed', 'Shell elements without a thickness get 1 unit of length.'); } if (tc.k[1] === 1) note('changed', 'Shells that only stretch (membranes) also bend here.'); key.push(o.th, o.off); } else if (tc.cls !== 'solid') { const S1 = section(tc.cls, tc.t, re, sc, note, L); Object.assign(o, { sec: S1.sec, dims: S1.dims, link: /^link/.test(tc.cls), two: /2d$/.test(tc.cls), up: beamUp(tc) }); const k = key.concat(S1.sec, S1.dims.join()).join('|'); let u = ways.get(k); if (!u) ways.set(k, (u = [])); let w = u.find((q) => v3.dot(q, o.up) > 0.99999); if (!w) u.push((w = o.up)); o.up = w; key.push(S1.sec, S1.dims.join(), w.join()); }
+        const k = key.join('|'); g = byKey.get(k); if (!g) { byKey.set(k, (g = o)); g.i = groups.length; groups.push(g); } last = s; lg = g;
+      }
+      const q = shape(tc); if (!q) { miss('they fold up on themselves'); continue; }
+      elGroup[s] = g.i; g.els.push(s);
+      for (let i = 0; i < q.length; i++) { const r = q[i]; let b = g.conn.get(r.type); if (!b) { g.conn.set(r.type, (b = new Ints(4096))); b.npe = r.n.length; b.type = r.type; } if (!i) elAt[s] = b.n / b.npe; for (const x of r.n) b.push(x); }
+      g.many = Math.max(g.many || 1, q.length); if (!g.blk) g.blk = new Map(); if (g.conn.size > 1) g.blk.set(s, q[0].type);
+    }
+    for (const [w, n] of out) note('skipped', n + ' element' + (n > 1 ? 's are' : ' is') + ' left out: ' + w + '.', 0, '', 9);
+    if (me.split) note('changed', me.split + ' quadratic shells and beams were split into linear ones through their midside nodes, so no accuracy is lost where the mesh is fine.');
+    if (me.filled) note('changed', me.filled + ' missing midside nodes were put halfway between their corners.');
+
+    /* local numbers, skins and parts */
+    const own = new Int32Array(N.n).fill(-1), loc = new Int32Array(N.n), more = new Map(), bodies = [], tagUse = new Map(); for (const g of groups) tagUse.set(g.tag, (tagUse.get(g.tag) || 0) + 1);
+    const stamp = new Int32Array(N.n).fill(-1), at = new Int32Array(N.n);
+    groups.forEach((g, bi) => {
+      const slots = new Ints(4096), blocks = [], first0 = new Map(); let e0 = 0;
+      for (const b of g.conn.values()) { const c = new Int32Array(b.n); for (let i = 0; i < b.n; i++) { const s = b.a[i]; if (stamp[s] !== bi) { stamp[s] = bi; at[s] = slots.n; slots.push(s); if (own[s] < 0) { own[s] = bi; loc[s] = at[s]; } else { let l = more.get(s); if (!l) more.set(s, (l = [])); l.push([bi, at[s]]); } } c[i] = at[s]; } first0.set(b.type, e0); e0 += b.n / b.npe; blocks.push({ type: b.type, conn: c }); b.a = null; }
+      if (g.conn.size > 1) for (const s of g.els) elAt[s] += first0.get(g.blk.get(s)) || 0; g.blk = null;
+      const ids = slots.done(), n = ids.length, X = new Float64Array(3 * n), id = new Int32Array(n); for (let i = 0; i < n; i++) { const s = ids[i]; X[3 * i] = N.X[3 * s] * L; X[3 * i + 1] = N.X[3 * s + 1] * L; X[3 * i + 2] = N.X[3 * s + 2] * L; id[i] = N.id[s]; }
+      const tag = me.tags[g.tag], base = tag && tag.name ? tag.name + (tagUse.get(g.tag) > 1 && bodies.some((b) => b.g.tag === g.tag) ? ' ' + (bodies.filter((b) => b.g.tag === g.tag).length + 1) : '') : LAB[g.cls] + (groups.filter((q) => q.cls === g.cls).length > 1 ? ' ' + (bodies.filter((b) => b.g.cls === g.cls).length + 1) : '');
+      const kind = g.cls === 'solid' ? 'solid' : g.cls === 'plane' || g.cls === 'shell' ? 'surface' : 'line', part = S.newPart(kind, { type: 'mesh', asset: 'deck', body: bi }, { name: base, mat: material(g.mat) });
+      if (g.th) part.thick = g.th; if (g.flat) part.flat = g.flat; if (g.off) part.shellOff = g.off; if (g.sec) { part.sec = g.sec; part.dims = g.dims.map((v) => [v]); part.up = g.up; }
+      const m = doc.materials.find((q) => q.id === part.mat); if (g.esys && m && m.ortho) note('changed', 'Directional material axes that are turned with the element system are not kept; they follow the global axes.', 0, '', 8);
+      bodies.push({ g, part, named: !!(tag && tag.name), slots: ids, raw: { name: base, X, blocks, ids: id, nodeSets: [], facetSets: [], edgeSets: [], skin: kind === 'line' ? null : TR.femSkin(blocks) } }); doc.parts.push(part);
+    });
+    if (bodies.length && bodies.every((b) => b.named) === false) for (const [name, c] of me.comp) { // archives name bodies by element components
+      if (c.type !== 'elem' || name[0] === '_') continue; const hit = new Map(); let n = 0; for (const i of c.ids) { const s = E.slot(i), g = s < 0 ? -1 : elGroup[s]; if (g >= 0) { hit.set(g, (hit.get(g) || 0) + 1); n++; } } if (hit.size === 1 && n) { const [g] = hit.keys(), b = bodies[g]; if (!b.named && n === b.g.els.length) { b.named = true; b.part.name = b.raw.name = name; } }
+    }
+    /* the file numbers its materials; say which common one they look like */
+    for (const m of doc.materials) { const l = S.library.find((q) => typeof m.E === 'number' && Math.abs(m.E - q.E) < 0.01 * q.E && Math.abs(m.rho - q.rho) < 0.01 * q.rho && Math.abs(m.nu - q.nu) < 0.011); if (l) m.name += ' (like ' + l.name.toLowerCase() + ')'; }
+    if (doc.materials.some((m) => m.plastic === 'none' && m.hyper === 'none') && !heatAny) note('note', 'Yield and ultimate strengths and fatigue curves are not part of such files. Fill them in under the materials before you use safety factors or fatigue results.');
+    if (!doc.materials.length) doc.materials.push(JSON.parse(JSON.stringify(S.library[0])));
+    const inBody = (s) => (s >= 0 && s < own.length ? own[s] : -1), localIn = (s, bi) => { if (own[s] === bi) return loc[s]; const l = more.get(s); if (l) for (const q of l) if (q[0] === bi) return q[1]; return -1; }, bodiesOf = (s) => (own[s] < 0 ? [] : [own[s], ...(more.get(s) || []).map((q) => q[0])]);
+    const slotOf = (id) => { const s = N.slot(id); return s < 0 ? -1 : root(s); };
+
+    /* ---- places: sets of nodes, facets or borders that become selections once the bodies have faces ---- */
+    const reg = new Map(), sideSets = new Map();
+    const placeNodes = (slots, o) => {
+      o = o || {}; const a = Int32Array.from(new Set(slots)).filter((s) => inBody(s) >= 0).sort(); if (!a.length) return null; const k = (o.vertex ? 'v' : o.faces ? 'g' : 'n') + keyOf(a); if (reg.has(k)) return reg.get(k);
+      const by = new Map(); for (const s of a) { const l = o.vertex ? [own[s]] : bodiesOf(s); for (const bi of l) { let q = by.get(bi); if (!q) by.set(bi, (q = [])); q.push(localIn(s, bi)); } }
+      for (const [bi, l] of by) bodies[bi].raw.nodeSets.push({ name: k, nodes: l, kind: o.vertex ? 'vertex' : 'auto', split: true, faces: !!o.faces && bodies[bi].g.cls === 'shell' }); const pl = { set: k, n: a.length, bodies: [...by.keys()], slots: a }; reg.set(k, pl); return pl;
+    };
+    /* corner nodes of an overlay element -> [[body, facet, sign]] */
+    const cornersOf = (s, two) => { const n = E.nodes(s).map((i) => (i ? slotOf(i) : -1)); if (two) return n.slice(0, 2); if (n.length === 6 && new Set(n).size === 6) return n.slice(0, 3); return n.length === 3 || n[2] === n[3] || n[3] < 0 ? n.slice(0, 3) : n.slice(0, 4); };
+    const quads = new Map(), quadMap = (bi) => { let m = quads.get(bi); if (!m) { m = new Map(); const g = bodies[bi].g; for (const s of g.els) m.set(cornersOf(s).sort((a, b) => a - b).join(), [elAt[s], E.q[s] > 4 && cls(E.type[s]).num !== 181 ? 4 : 1]); quads.set(bi, m); } return m; };
+    const facetsAt = (c) => {
+      if (c.some((s) => inBody(s) < 0)) return []; const o = [];
+      for (const bi of bodiesOf(c[0])) { const b = bodies[bi], l = c.map((s) => localIn(s, bi)); if (l.some((x) => x < 0) || !b.raw.skin) continue;
+        if (b.g.cls === 'solid') { const f = b.raw.skin.find(l[0], l[1], l[2], l[3]); if (f >= 0) { o.push([bi, f, turnOf(b, f, l)]); break; } } else if (b.g.cls === 'shell') { const q = quadMap(bi).get(c.slice().sort((x, y) => x - y).join()); if (q) { const sg = turnOf(b, q[0], l), n = q[1] > 1 && b.raw.skin.nt[q[0]] ? 4 : 1; for (let i = 0; i < n; i++) o.push([bi, q[0] + i, sg]); break; } } }
+      return o;
+    };
+    const normal = (X, a, b, c) => v3.cross([0, 1, 2].map((k) => X[3 * b + k] - X[3 * a + k]), [0, 1, 2].map((k) => X[3 * c + k] - X[3 * a + k]));
+    function turnOf(b, f, l) { const n = b.raw.skin.nodes, X = b.raw.X; return v3.dot(normal(X, n[8 * f], n[8 * f + 1], n[8 * f + 2]), normal(X, l[0], l[1], l[2])) < 0 ? -1 : 1; }
+    const placeFacets = (list) => { // [[body, facet]]
+      if (!list.length) return null; const by = new Map(); for (const [b, f] of list) { if (!by.has(b)) by.set(b, new Set()); by.get(b).add(f); } const k = 's' + [...by].sort((a, b) => a[0] - b[0]).map(([b, q]) => b + '/' + keyOf([...q].sort((x, y) => x - y))).join('+'); if (reg.has(k)) return reg.get(k);
+      for (const [b, q] of by) bodies[b].raw.facetSets.push({ name: k, at: [...q] }); const pl = { set: k, bodies: [...by.keys()], facets: list }; reg.set(k, pl); return pl;
+    };
+    const placeSegs = (segs) => { const by = new Map(); for (const [a, b] of segs) for (const bi of bodiesOf(a)) { const p = localIn(a, bi), q = localIn(b, bi); if (p < 0 || q < 0) continue; if (!by.has(bi)) by.set(bi, []); by.get(bi).push([p, q]); } if (!by.size) return null; const k = 'e' + [...by].map(([b, l]) => b + '/' + keyOf(l.flat())).join('+'); if (reg.has(k)) return reg.get(k); for (const [b, l] of by) bodies[b].raw.edgeSets.push({ name: k, segs: l }); const pl = { set: k, bodies: [...by.keys()], segs }; reg.set(k, pl); return pl; };
+    const areaOf = (pl) => { let a = 0; for (const [bi, f] of pl.facets || []) { const b = bodies[bi], q = b.raw.skin, n = q.nodes, c = q.nc[f], X = b.raw.X, t = q.nt[f] > c ? (c === 3 ? [0, 3, 5, 3, 1, 4, 5, 4, 2, 3, 4, 5] : [0, 4, 7, 4, 1, 5, 5, 2, 6, 6, 3, 7, 4, 5, 6, 4, 6, 7]) : c === 3 ? [0, 1, 2] : [0, 1, 2, 0, 2, 3]; for (let i = 0; i < t.length; i += 3) a += v3.len(normal(X, n[8 * f + t[i]], n[8 * f + t[i + 1]], n[8 * f + t[i + 2]])) / 2; } return a; };
+    /* overlay elements -> a place; what they cover may also be single nodes or borders */
+    const placeOf = (els, fall) => {
+      const fac = [], seg = [], pts = []; let miss = 0;
+      for (const s of els) { const tc = cls(E.type[s]), num = tc.num, two = [151, 153, 156, 169, 171, 172, 176, 177].includes(num); if (num === 175) { pts.push(slotOf(E.nodes(s)[0])); continue; } const c = cornersOf(s, two); if (two) { if (c.every((x) => inBody(x) >= 0)) seg.push(c); else miss++; continue; } const f = facetsAt(c); if (f.length) fac.push(...f); else { miss++; if (fall) pts.push(...c); } }
+      const o = []; if (fac.length) o.push(placeFacets(fac)); if (seg.length) o.push(placeSegs(seg)); if (pts.length && (!fac.length || fall)) { const p = placeNodes(pts); if (p && !(fac.length && miss < 0.02 * els.length)) o.push(p); } return { pl: o.filter(Boolean), miss, fac };
+    };
+    const join = (l) => (l.length === 1 ? l[0] : l.length ? { list: l, bodies: [...new Set(l.flatMap((p) => p.bodies))] } : null);
+
+    /* ---- remote points: pilot nodes tied to faces, rigid links, rigid regions ---- */
+    const remote = new Map(), toRemote = (s, o) => { const q = remote.get(s); if (q) { q.pls.push(...o.pls); q.els.push(...(o.els || [])); if (o.behave === 'rigid') q.behave = 'rigid'; return q; } const r = Object.assign({ s, p: posL(s), els: [], used: 0 }, o); remote.set(s, r); return r; };
+    const lineOf = (h) => (h ? h.n : 0), nameOf = (h, d) => (h && h.name ? h.name : d);
+    const contacts = [], grounded = [];
+    for (const q of pairs.values()) {
+      if (!q.con.length) { if (q.tar.length) note('changed', 'Target surface ' + q.r + ' has no contact side, so it does nothing.', 0, '', 4); continue; }
+      const tc = cls(E.type[q.con[0]]), k = tc.k, k12 = k[12] || 0, k2 = k[2] || 0, tt = q.pil.length ? cls(E.type[q.pil[0]]) : null, head = me.typeHead.get(tc.ty) || null;
+      if (q.pil.length && !q.tar.length) {
+        const s = slotOf(E.nodes(q.pil[0])[0]); if (s < 0) continue; const c = placeOf(q.con, true); if (!c.pl.length) { note('skipped', 'A remote point' + (head && head.name ? ' (' + head.name + ')' : '') + ' is tied to faces that are not in the file.', lineOf(head), '', 9); continue; }
+        const k4 = k[4] || 0, soft = tc.num === 175 ? k4 === 1 : k4 === 1; if (k4 === 3 && tc.num !== 175) note('changed', 'A coupled remote point is taken as rigid.', lineOf(head), '', 6); const code = tt.k[4] || 0; if (code && code !== 111111 && code !== 111) note('changed', 'A remote point that ties only some directions (' + code + ') is tied in all of them.', lineOf(head), '', 6);
+        toRemote(s, { pls: c.pl, els: q.con.slice(), behave: soft ? 'deform' : 'rigid', head: me.typeHead.get(tt.ty) || head }); continue;
+      }
+      if (!q.tar.length) { note('skipped', 'Contact surface ' + q.r + ' has no target side.', lineOf(head), '', 8); continue; }
+      const A = placeOf(q.con, true), B = placeOf(q.tar, true); if (!A.pl.length) { note('skipped', 'Contact' + (head && head.name ? ' “' + head.name + '”' : ' pair ' + q.r) + ' covers faces that are not in the file.', lineOf(head), '', 9); continue; }
+      const mt = me.mp.get(E.mat[q.con[0]]) || {}, fr = (me.tb.get(E.mat[q.con[0]]) || []).find((x) => x.lab.startsWith('FRIC')), mu = fr && fr.data[0] != null ? fr.data[0] : m0(mt.MU), re = me.real.get(q.r) || [], rv = (i) => re[i - 1] || 0;
+      const type = k12 === 0 ? (mu > 0 ? 'frictional' : 'frictionless') : k12 === 1 ? 'rough' : k12 === 2 || k12 === 4 ? 'nosep' : 'bonded', o = { type, mu: mu > 0 ? mu : 0.2, form: k2 === 1 ? 'penalty' : k2 === 2 ? 'mpc' : k2 === 0 ? 'auglag' : 'auto', kn: rv(3) > 0 ? rv(3) : 1, pinball: rv(6) < 0 ? -rv(6) * L : rv(6) > 0 && A.fac.length ? rv(6) * Math.sqrt(A.pl.reduce((x, p) => x + areaOf(p), 0) / A.fac.length) : 0, tcc: rv(14) > 0 ? (rv(14) * FL) / kT : 0 };
+      if (k2 > 2) note('changed', 'Contact held exactly by Lagrange multipliers is solved with an augmented method here; expect a tiny penetration.', lineOf(head), '', 6); if (rv(3) < 0) note('changed', 'A contact stiffness given as an absolute number is left to Cribwork.', lineOf(head), '', 5);
+      if (type !== 'bonded' && type !== 'nosep') { if (rv(10)) { o.offset = 'offset'; o.offBy = rv(10) * L; } else if ([1, 3].includes(k[5]) || k[9] === 1) o.offset = 'touch'; }
+      if (!B.pl.length) { // a target that belongs to no part stands still
+        const pil = q.pil.length ? slotOf(E.nodes(q.pil[0])[0]) : -1; grounded.push({ pl: join(A.pl), type, pil, name: nameOf(head, null), els: q.con }); continue;
+      }
+      contacts.push({ o, a: join(A.pl), b: join(B.pl), name: nameOf(head, null), real: q.r }); if (A.miss + B.miss > 0.02 * (q.con.length + q.tar.length)) note('changed', 'Part of contact ' + (head && head.name ? '“' + head.name + '”' : q.r) + ' lies on no face of a part and is left out.', lineOf(head), '', 6);
+    }
+    function m0(v) { return v == null ? 0 : first(v); }
+    /* the same two faces written both ways round is one symmetric pair */
+    const key2 = (p) => (p.set || p.list.map((q) => q.set).join('&')), pairSeen = new Map();
+    for (const c of contacts.slice()) { const k = key2(c.a) + '>' + key2(c.b), back = key2(c.b) + '>' + key2(c.a); if (pairSeen.has(back)) contacts.splice(contacts.indexOf(c), 1); else pairSeen.set(k, c); }
+
+    /* node-to-node links */
+    const link = new Map(), up = (s) => { while (link.get(s) !== s) { link.set(s, link.get(link.get(s))); s = link.get(s); } return s; }, deg = new Map(), joints = [];
+    for (const s of lone.joint) { const tc = cls(E.type[s]), k1 = tc.k[1] || 0, n = E.nodes(s).filter(Boolean).map(slotOf); if (k1 > 1) { joints.push([s, tc, n]); continue; } if (n.length < 2 || n[0] < 0 || n[1] < 0) continue; for (const x of n.slice(0, 2)) { if (!link.has(x)) link.set(x, x); deg.set(x, (deg.get(x) || 0) + 1); } link.set(up(n[0]), up(n[1])); }
+    { const c = new Map(); for (const s of link.keys()) { const r = up(s); if (!c.has(r)) c.set(r, []); c.get(r).push(s); }
+      for (const l of c.values()) { const free = l.filter((s) => inBody(s) < 0), hub = (free.length ? free : l).slice().sort((a, b) => deg.get(b) - deg.get(a))[0], on = l.filter((s) => inBody(s) >= 0), pl = placeNodes(on, { vertex: on.length < 3 }); if (pl) { const r = toRemote(hub, { pls: [pl], behave: 'rigid', head: null, links: true }); for (const s of free) if (s !== hub) { remote.set(s, Object.assign({}, r, { s, p: posL(s) })); } } } }
+    for (const q of me.rigid) { const s = slotOf(q.hub), pl = placeNodes(q.nodes.map(slotOf)); if (s >= 0 && pl) toRemote(s, { pls: [pl], behave: q.behave, head: q.head, links: q.behave === 'rigid' }); }
+
+    /* ---- bolts ---- */
+    const bolts = []; for (const c of cuts.values()) { const s = c.at[0]; bolts.push(Object.assign(c, { bi: inBody(root(s)), c: [0, 1, 2].map((k) => (c.at.reduce((q, i) => q + N.X[3 * i + k], 0) / c.at.length) * L) })); }
+    for (const p of me.psm) { const n = new Map(); for (const i of p.es) { const s = E.slot(i), g = s < 0 ? -1 : elGroup[s]; if (g >= 0) n.set(g, (n.get(g) || 0) + 1); } for (const bi of n.keys()) { const c = [0, 0, 0], sl = bodies[bi].slots; for (const s of sl) for (let k = 0; k < 3; k++) c[k] += N.X[3 * s + k] / sl.length; const d = v3.dot(v3.sub(p.p, c), p.n); bolts.push({ id: p.id, k: p.k ? N.slot(p.k) : -1, n: p.n, bi, c: v3.mul(v3.add(c, v3.mul(p.n, d)), L), name: p.name, head: p.head }); } }
+    const boltNode = new Map(bolts.filter((b) => b.k >= 0).map((b) => [b.k, b]));
+
+    /* ---- axes ---- */
+    const coordOf = new Map(), addCoord = (c, name) => { const k = JSON.stringify([c.type === 1 ? 1 : 0, c.o, c.R]); if (coordOf.has(k)) return coordOf.get(k); const R = c.R || [1, 0, 0, 0, 1, 0, 0, 0, 1], id = TR.uid('c'); doc.coords.push(Object.assign(S.defaults(S.coord), { id, name: name || 'Axes ' + (doc.coords.length + 1), type: c.type === 1 ? 'cyl' : 'cart', o: c.o.map((v) => v * L), x: [R[0], R[3], R[6]], z: [R[2], R[5], R[8]] })); coordOf.set(k, id); return id; };
+    const unitR = (R) => !R || (Math.abs(R[0] - 1) < 1e-7 && Math.abs(R[4] - 1) < 1e-7 && Math.abs(R[8] - 1) < 1e-7);
+    for (const [id, c] of me.cs) if (id > 10 && c.head && /user defined|coordinate system/i.test(c.head.t) && c.type < 2) addCoord(c, nameOf(c.head, 'Axes ' + id));
+    const csFor = (i) => { const q = me.turns[i]; if (!q) return null; if (q.cs) return addCoord(q.cs); return unitR(q.R) ? null : addCoord({ type: 0, o: [0, 0, 0], R: q.R }); };
+
+    /* ================= conditions of one solution ================= */
+    const feat = (pl) => { const g = pl.bodies.map((b) => bodies[b].g); return { rot: g.some((x) => !['solid', 'plane'].includes(x.cls)), flat: g.every((x) => x.cls === 'plane'), two: g.every((x) => x.two || x.cls === 'plane'), link: g.every((x) => x.link), solid: g.every((x) => x.cls === 'solid') }; };
+    const extraT = new Map(); // temperatures of nodes that belong to no part: rooms and air
+    const loadsOf = (r) => {
+      const O = [], push = (kind, pl, f, name) => { if (pl) for (const p of pl.list || [pl]) O.push({ kind, pl: p, f: Object.assign({}, f), name: name || null }); };
+      const pil = new Map(), ground = new Set(), jobs = []; r.held = ground; r.fixedPil = pil;
+      /* held and moved nodes */
+      for (const q of r.d.list()) {
+        const mesh = []; for (const id of q.ids) { const s = slotOf(id); if (s < 0) continue; if (remote.has(s)) { pil.set(s, { v: Object.assign({}, (pil.get(s) || {}).v, q.v), turn: me.turned.get(id) || 0, name: q.name }); continue; } if (boltNode.has(s)) { continue; } if (inBody(s) >= 0) { mesh.push(s); continue; } ground.add(s); if ('TEMP' in q.v) extraT.set(s, q.v.TEMP); }
+        if (mesh.length) jobs.push(Object.assign({}, q, { slots: mesh }));
+      }
+      /* where two of them disagree on a node, the later one wins */
+      for (const l of [...DOF, 'TEMP']) { const who = new Map(); jobs.forEach((q, i) => { if (!(l in q.v)) return; const v = JSON.stringify(q.v[l]); for (const s of q.slots) { const w = who.get(s); if (w && w[1] !== v) { const e = jobs[w[0]]; (e.lose = e.lose || new Map()).set(s, 1); } who.set(s, [i, v]); } }); }
+      for (const q of jobs) {
+        let slots = q.slots; if (q.lose) { slots = slots.filter((s) => !q.lose.has(s)); if (!slots.length) continue; }
+        /* turned axes: one system for all, or a direction of its own at every node */
+        const by = new Map(), rep = new Map(), same1 = new Map(); for (const s of slots) { const t0 = me.turned.get(N.id[s]) || 0; let t = rep.get(t0); if (t === undefined) { const k = facing(t0, q.v); if (!same1.has(k)) same1.set(k, k === facing(0, q.v) ? 0 : t0); rep.set(t0, (t = same1.get(k))); } if (!by.has(t)) by.set(t, []); by.get(t).push(s); }
+        const title = q.name ? q.name.t : '', nm = q.name && q.name.name ? q.name.name : null, keys = Object.keys(q.v), own1 = by.size > 1 || /frictionless/i.test(title);
+        if (own1 && keys.filter((k) => k[0] === 'U').length === 1 && zeroish(q.v[keys.find((k) => k[0] === 'U')])) {
+          const pl = placeNodes(slots, { faces: true }), c = 'XYZ'.indexOf(keys.find((k) => k[0] === 'U')[1]); if (pl && normalTo(slots, c)) { push('frictionless', pl, {}, nm); continue; }
+        }
+        if (by.size > 24) { note('skipped', 'A condition whose direction changes from node to node is not kept.', q.line, q.text, 9); continue; }
+        for (const [t, list] of by) support(placeNodes(list), Object.assign({}, q.v), t, q, title, nm);
+      }
+      /* two node systems are the same when the directions that are held agree */
+      function facing(t, v) { const q = me.turns[t], l = ['UX', 'UY', 'UZ'].filter((x) => x in v), R = q ? (q.cs ? q.cs.R : q.R) || [1, 0, 0, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 1, 0, 0, 0, 1]; if (!l.length || (l.length === 3 && l.every((x) => zeroish(v[x])))) return 'any'; if (q && q.cs && (l.length > 1 || l[0] !== 'UZ')) return 'c' + t; return l.map((x) => { const c = 'XYZ'.indexOf(x[1]); return [R[c], R[3 + c], R[6 + c]].map((y) => Math.round(y * 1e5) + 0).join(); }).join('/'); }
+      function normalTo(slots, c) { // is the held direction square to the faces these nodes lie on?
+        const set = new Set(slots), nrm = new Map(); for (const bi of new Set(slots.map((s) => own[s]))) { const b = bodies[bi], q = b.raw.skin; if (!q || b.g.cls !== 'solid') continue; for (let f = 0; f < q.n; f++) { let all = true; for (let k = 0; k < q.nt[f] && all; k++) all = set.has(b.slots[q.nodes[8 * f + k]]); if (!all) continue; const n = normal(b.raw.X, q.nodes[8 * f], q.nodes[8 * f + 1], q.nodes[8 * f + 2]); for (let k = 0; k < q.nt[f]; k++) { const s = b.slots[q.nodes[8 * f + k]], a = nrm.get(s) || [0, 0, 0]; nrm.set(s, v3.add(a, n)); } } }
+        let good = 0, n = 0; for (const [s, a] of nrm) { const t = me.turns[me.turned.get(N.id[s]) || 0], R = t ? (t.cs ? cylAt(t.cs, N.pos(s)) : t.R) : [1, 0, 0, 0, 1, 0, 0, 0, 1]; n++; if (Math.abs(v3.dot(v3.unit(a), [R[c], R[3 + c], R[6 + c]])) > 0.94) good++; } return n > 2 && good > 0.6 * n; // rims shared with another support may point its way
+      }
+      function cylAt(c, p) { const R = c.R || [1, 0, 0, 0, 1, 0, 0, 0, 1], d = v3.sub(p, c.o), x = [R[0], R[3], R[6]], y = [R[1], R[4], R[7]], a = Math.atan2(v3.dot(d, y), v3.dot(d, x)); return matMul(R, [Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1]); }
+      function support(pl, v, t, q, title, nm) {
+        if (!pl) return; const ft = feat(pl), cs = t ? csFor(t) : null; if (ft.flat || ft.two) { delete v.UZ; delete v.ROTX; delete v.ROTY; } if (!ft.rot || ft.link) { delete v.ROTX; delete v.ROTY; delete v.ROTZ; }
+        if ('TEMP' in v) { push('temp', pl, { T: temp(v.TEMP) }, nm); delete v.TEMP; } if (Object.values(v).some((x) => x && x.hold)) note('changed', 'A place held where it is at that moment is held at its starting position here.', q.line, q.text, 7);
+        const u = DOF.slice(0, ft.flat || ft.two ? 2 : 3), rots = ft.rot && !ft.link ? (ft.two ? ['ROTZ'] : DOF.slice(3)) : [], has = u.filter((l) => l in v);
+        if (u.every((l) => l in v && zeroish(v[l])) && rots.every((l) => l in v && zeroish(v[l]))) { push('fixed', pl, {}, nm); return; }
+        const cyl = cs && doc.coords.find((c) => c.id === cs).type === 'cyl'; if (cyl && /cylindrical/i.test(title) && has.length && has.every((l) => zeroish(v[l])) && ft.solid) { push('cylSup', pl, { radial: 'UX' in v ? 'fixed' : 'free', tangential: 'UY' in v ? 'fixed' : 'free', axial: 'UZ' in v ? 'fixed' : 'free' }, nm); return; }
+        if (has.length) push('disp', pl, { ux: 'UX' in v ? scale(v.UX, L) : null, uy: 'UY' in v ? scale(v.UY, L) : null, uz: 'UZ' in v ? scale(v.UZ, L) : null, cs: cs || 'global' }, nm);
+        const R = rots.filter((l) => l in v); if (R.length) { if (R.every((l) => zeroish(v[l]))) push('fixedRot', pl, { rx: 'ROTX' in v, ry: 'ROTY' in v, rz: 'ROTZ' in v }, nm); else note('skipped', 'A rotation other than zero on nodes is not read; use a remote displacement.', q.line, q.text, 9); }
+      }
+      for (const [s, q] of pil) { const R = remote.get(s), v = q.v, cs = q.turn ? csFor(q.turn) : null, val = (l, k) => (l in v ? scale(v[l], k) : null); if (!DOF.some((l) => l in v)) continue; R.used++; push('remoteDisp', join(R.pls), { at: R.p, behave: R.behave, cs: cs || 'global', ux: val('UX', L), uy: val('UY', L), uz: val('UZ', L), rx: val('ROTX', 1), ry: val('ROTY', 1), rz: val('ROTZ', 1) }, nameOf(q.name, R.head && R.head.name) || null); }
+
+      /* forces on nodes */
+      const pf = new Map(), bf = new Map(), fj = [];
+      for (const q of r.f.list()) { const on = []; for (const id of q.ids) { const s = slotOf(id); if (s < 0) continue; if (boltNode.has(s)) { bf.set(s, q.v.FX || Object.values(q.v)[0]); continue; } if (remote.has(s)) { pf.set(s, { v: Object.assign({}, (pf.get(s) || {}).v, q.v), name: q.name, turn: me.turned.get(id) || 0 }); continue; } if (inBody(s) >= 0) on.push(s); else lost('A force acts on a node that belongs to no part.', q); } if (on.length) fj.push([q, on]); }
+      r.boltF = bf;
+      const split = (v, l, k) => { const q = v[l]; if (q == null) return [0, 0]; if (q.im != null) return [Math.hypot(plainNum(q.re), plainNum(q.im)) * k, Math.atan2(plainNum(q.im), plainNum(q.re))]; return [scale(q, k), 0]; };
+      const three = (v, labs, k) => { const a = labs.map((l) => split(v, l, k)); const ph = a.filter((q) => q[1]).map((q) => q[1]); let phase = ph.length ? ph[0] : 0; const c = a.map((q) => { if (!ph.length || typeof q[0] !== 'number' || !q[0]) return q[0]; const d = q[1] - phase; if (Math.abs(Math.cos(d)) < 0.9999) note('changed', 'Forces along different axes that are out of step get the phase of the first one.', 0, '', 7); return Math.cos(d) < 0 ? -q[0] : q[0]; }); return { c, phase, any: c.some((x) => !zeroish(x)) }; };
+      for (const [s, q] of pf) { const R = remote.get(s), cs = (q.turn && csFor(q.turn)) || 'global', f = three(q.v, ['FX', 'FY', 'FZ'], F), m = three(q.v, ['MX', 'MY', 'MZ'], F * L), nm = nameOf(q.name, R.head && R.head.name) || null; R.used++; if (f.any) push('remoteForce', join(R.pls), { at: R.p, behave: R.behave, by: 'comp', x: f.c[0], y: f.c[1], z: f.c[2], cs, phase: f.phase }, nm); if (m.any) push('moment', join(R.pls), { behave: R.behave, by: 'comp', x: m.c[0], y: m.c[1], z: m.c[2], cs, phase: m.phase }, nm); if ('HEAT' in q.v) push('heatFlow', join(R.pls), { Q: scale(q.v.HEAT, W) }, nm); }
+      for (const [q, on] of fj) { const n = new Set(on).size, pl = placeNodes(on, { vertex: true }), nm = q.name && q.name.name, cs = (me.turned.get(N.id[on[0]]) && csFor(me.turned.get(N.id[on[0]]))) || 'global', f = three(q.v, ['FX', 'FY', 'FZ'], n * F), m = three(q.v, ['MX', 'MY', 'MZ'], n * F * L); if (f.any) push('force', pl, { by: 'comp', x: f.c[0], y: f.c[1], z: f.c[2], cs, phase: f.phase }, nm); if (m.any) push('moment', pl, { by: 'comp', x: m.c[0], y: m.c[1], z: m.c[2], cs, phase: m.phase }, nm); if ('HEAT' in q.v) push('heatFlow', pl, { Q: scale(q.v.HEAT, n * W) }, nm); }
+
+      surfaces(r, push);
+      /* weight, spin */
+      const A = r.accel, still = A.every((v) => typeof v === 'number'), a = still ? v3.len(A) * L : 1; if (a && !(still && !a)) { if (still && Math.abs(a - TR.g0) < 7e-4 * TR.g0) push('gravity', {}, { dir: v3.mul(v3.unit(A), -1) }); else push('accel', {}, { by: 'comp', x: scale(A[0], L), y: scale(A[1], L), z: scale(A[2], L) }); }
+      const turning = (kind, k, w, p, q, scope, nm) => { const c = w.map((v, i) => [v, i]).filter(([v]) => !zeroish(v)); if (!c.length) return; let mag, dir; if (q) { mag = w[0]; dir = v3.unit(v3.sub(q, p)); } else if (c.length === 1) { mag = c[0][0]; dir = [0, 0, 0]; dir[c[0][1]] = 1; } else { const n = w.map(plainNum); mag = v3.len(n); dir = v3.unit(n); if (w.some((v) => typeof v !== 'number')) note('changed', 'A spin about a slanted axis that changes with time keeps its final value.', r.line, '', 8); } push(kind, scope, { [k]: mag, dir, o: p.map((v) => v * L) }, nm); };
+      turning('rotvel', 'w', r.omega, [0, 0, 0], null, { all: 1 }); turning('rotacc', 'a', r.dom, [0, 0, 0], null, { all: 1 }); for (const [m, kind, k] of [[r.spin, 'rotvel', 'w'], [r.spinUp, 'rotacc', 'a']]) for (const [c, q] of m) { const b = wholeBodies(me.comp.get(c)); if (!b.length) { note('skipped', me.comp.has(c) ? 'The spinning component “' + c + '” isn’t made of whole parts.' : 'The spinning component “' + c + '” is not in the file.', r.line, '', 8); continue; } turning(kind, k, q.w, q.p, q.q, b.length === bodies.length ? { all: 1 } : bodyPl(b), nameOf(q.name, null)); }
+      heatOrTemp(r, push);
+      for (const s of lone.follow) { const q = r.sf.one.get(E.id[s]) || (r.sf.sets.find((x) => x.ids.includes(E.id[s])) || {}).v, R = remote.get(slotOf(E.nodes(s)[0])), re = me.real.get(E.real[s]) || []; if (!q) continue; if (!R) { note('skipped', 'A follower load sits on a node that belongs to no part.', r.line, '', 9); continue; } R.used++; for (const [k, d, kind] of [['PRES:1', re.slice(0, 3), 'remoteForce'], ['PRES:2', re.slice(3, 6), 'moment']]) if (q[k] && d.length === 3 && v3.len(d)) push(kind, join(R.pls), Object.assign({ behave: R.behave, by: 'vector', mag: scale(q[k].v[0], kind === 'moment' ? F * L : F), dir: v3.unit(d) }, kind === 'moment' ? {} : { at: R.p }), nameOf(me.typeHead.get(E.type[s]), null)); if (r.set.large) note('changed', 'A load that turns with the part keeps its direction here.', r.line, '', 6); }
+      for (const g of grounded) { const fixed = g.pil < 0 || !pil.has(g.pil) || Object.values(pil.get(g.pil).v).every(zeroish); if (!fixed) { note('skipped', 'Contact with a rigid surface that moves is not kept.', r.line, '', 9); continue; } push(g.type === 'bonded' ? 'fixed' : g.type === 'nosep' ? 'frictionless' : 'compOnly', g.pl, {}, g.name); if (g.type === 'frictional' || g.type === 'rough') note('changed', 'Friction on a fixed rigid surface is left out; the face can only push on it.', 0, '', 6); }
+      for (const g of springsOn) push('elasticSup', g.pl, { k: g.k }, g.name);
+      return O;
+    };
+    const lost = (why, q) => note('skipped', why, q.line || 0, q.text || '', 8);
+    const wholeBodies = (c) => { if (!c) return []; const n = new Map(); if (c.type === 'elem') for (const i of c.ids) { const s = E.slot(i), g = s < 0 ? -1 : elGroup[s]; if (g >= 0) n.set(g, (n.get(g) || 0) + 1); } else { const st = new Set(c.ids); bodies.forEach((b, bi) => { let k = 0; for (const s of b.slots) if (N.id[s] < 0 || st.has(N.id[s])) k++; if (k === b.slots.length) n.set(bi, b.g.els.length); }); } return [...n].filter(([g, k]) => k === bodies[g].g.els.length).map(([g]) => g); };
+    const bodyPl = (l) => ({ kind: 'body', items: l.map((b) => [bodies[b].part.id, 0]), bodies: l });
+    const allowed = Object.fromEntries(Object.entries(S.load).map(([k, d]) => [k, (d.fields.find((x) => x.k === 'scope') || { allow: '' }).allow || '']));
+    /* ---- what lies on overlay elements and on sides of elements ---- */
+    const BRICK = [[1, 0, 3, 2], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7], [4, 5, 6, 7]], TETF = [[1, 0, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    /* elements and a side number -> { pl:[places], sign, miss } */
+    const sideOf = (els, tc, k) => {
+      if (tc.cls === 'surf') { const c = placeOf(els), neg = c.fac.filter((f) => f[2] < 0).length; return { pl: c.pl, sign: neg > c.fac.length / 2 ? -1 : 1, miss: c.miss }; }
+      const fac = [], seg = []; let miss = 0;
+      for (const s of els) {
+        const n = E.nodes(s).map((i) => (i ? slotOf(i) : -1));
+        if (tc.cls === 'solid') { const f = (TETS.has(tc.num) || n.length === 4 || n.length === 10 ? TETF : BRICK)[k - 1], c = f ? [...new Set(f.map((i) => n[Math.min(i, n.length - 1)]))] : []; const q = c.length > 2 ? facetsAt(c) : []; if (q.length) fac.push(...q); else miss++; } else if (tc.cls === 'plane') { const c = n.length === 3 || tc.num === 2 || tc.num === 35 ? n.slice(0, 3) : n.slice(0, 4), l = c.length, a = c[(k - 1) % l], b = c[k % l]; if (k > l || a === b) miss++; else seg.push([a, b]); } else if (tc.cls === 'shell' && k < 3) { const q = facetsAt(cornersOf(s)); if (q.length) fac.push(...q); else miss++; } else miss++;
+      }
+      return { pl: [fac.length ? placeFacets(fac) : null, seg.length ? placeSegs(seg) : null].filter(Boolean), sign: tc.cls === 'shell' && k === 1 ? -1 : 1, miss };
+    };
+    const field = (P3, val) => { let best = null; for (const d of [1, 2, 3, 4, 5]) { if (d > 2 && val.length < 60 * d) break; const q = smooth(P3, val, d); if (!q) break; if (!best || q.worst < 0.7 * best.worst) best = q; if (best.worst <= 1e-3 * q.range || best.worst <= 1e-6 * q.most) break; } return best && (best.worst <= 0.03 * best.range || best.worst <= 1e-4 * best.most) ? best : null; }; // the simplest formula that is close enough
+    function surfaces(r, push) {
+      const jobs = []; for (const q of r.sf.sets) for (const key in q.v) jobs.push([q, key, q.v[key], [...q.ids]]);
+      /* values given element by element: a few different ones stay as they are, many are fitted with a formula */
+      const by = new Map(); for (const [id, v] of r.sf.one) for (const key in v) { const s = E.slot(id); if (s < 0) continue; const k = E.type[s] + '|' + key; if (!by.has(k)) by.set(k, []); by.get(k).push([id, v[key]]); }
+      for (const [k, l] of by) {
+        const key = k.split('|')[1], vals = new Map(); for (const [id, x] of l) { const j = JSON.stringify(x); if (!vals.has(j)) vals.set(j, [x, []]); vals.get(j)[1].push(id); } const info = { v: {}, name: null, line: r.line, text: '' };
+        if (vals.size <= 24 && ![...vals.values()].some(([x]) => varied(x.v))) { for (const [x, ids] of vals.values()) jobs.push([Object.assign({}, info, { line: r.sf.at.get(ids[0]) || r.line }), key, x, ids]); continue; }
+        const P3 = [], val = []; for (const [id, x] of l) { const s = E.slot(id), tc = cls(E.type[s]), n = tc.cls === 'surf' ? cornersOf(s, [151, 153, 156].includes(tc.num)) : faceNodes(s, tc, +key.split(':')[1]); n.forEach((c, i) => { if (c < 0) return; P3.push(...posL(c)); val.push(plainNum(x.v.length > 1 ? (x.v[i] == null ? x.v[0] : x.v[i]) : x.v[0])); }); }
+        const q = field(Float64Array.from(P3), Float64Array.from(val)), ids = l.map((x) => x[0]);
+        if (q) { jobs.push([info, key, { v: [{ fit: q }], v2: l[0][1].v2 }, ids]); if (q.worst > 1e-6 * q.most) note('changed', 'A load that differs from element to element became a formula of position; it is off by at most ' + (100 * q.worst / (q.most || 1)).toFixed(1) + ' %.', r.line, '', 8); } else { let a = Infinity, b = -Infinity; for (const x of val) { if (x < a) a = x; if (x > b) b = x; } const bins = Array.from({ length: 12 }, () => [0, []]), avg = (x) => { const w = x.v.filter((y) => y != null).map(plainNum); return w.reduce((p, y) => p + y, 0) / w.length; }; for (const [id, x] of l) { const y = avg(x), i = Math.min(11, Math.floor((12 * (y - a)) / (b - a || 1))); bins[i][0] += y; bins[i][1].push(id); } for (const [sum, ids2] of bins) if (ids2.length) jobs.push([info, key, { v: [sum / ids2.length], v2: l[0][1].v2 }, ids2]); note('changed', 'A load that differs from element to element was rounded to 12 levels.', r.line, '', 9); }
+      }
+      const vec = new Map();
+      for (const [q, key, x, ids] of jobs) {
+        const [lab, n0] = key.split(':'), k = +n0, types = new Map(); for (const id of ids) { const s = E.slot(id); if (s < 0 || !E.live(s)) continue; const t = E.type[s]; if (!types.has(t)) types.set(t, []); types.get(t).push(s); }
+        for (const [ty, els] of types) {
+          const tc = cls(ty), head = q.name && q.name.name ? q.name : me.typeHead.get(ty) || q.name, title = head ? head.t : '', nm = tc.cls === 'surf' && head && head.name ? head.name : (q.name && q.name.name) || null, k2 = tc.k[2] || 0, surf = tc.cls === 'surf';
+          if (lab === 'BEAM') { beamLoad(els, k, x.v[0], push, nm, q); continue; }
+          if (tc.cls === 'follow') continue;
+          if (surf && lab === 'PRES' && (k2 === 1 ? k <= 3 : (k === 2 || k === 3) && tc.num !== 156)) { // parts of a vector in the element's own system
+            if (k2 !== 1) { if (!zeroish(x.v[0])) note('skipped', 'A load that rubs along a face in the direction of its elements is not read.', q.line, q.text, 9); continue; }
+            const vk = ty + '|' + keyOf(els); if (!vec.has(vk)) vec.set(vk, { els, tc, v: [0, 0, 0], im: [0, 0, 0], title, nm, q }); const o = vec.get(vk); o.v[k - 1] = x.v[0]; if (x.v2) o.im[k - 1] = x.v2[0]; continue;
+          }
+          const w = sideOf(els, tc, k); if (w.miss) note('skipped', w.miss + ' of ' + els.length + ' elements that carry a ' + (NAMES[lab] || 'load') + ' lie on no face of a part.', q.line, q.text, 9); if (!w.pl.length) continue;
+          for (const pl of w.pl) {
+            if (lab === 'PRES') {
+              if (surf && k === 5) { const d = x.v.slice(1, 4).map((y) => plainNum(y || 0)); if (!v3.len(d)) continue; const u = v3.unit(d); let f = 1; if ((tc.k[11] || 0) < 2) { f = lean(pl, u); if (f < 0.999) note('changed', 'A load counted on the projected area is spread over the true area with the same total.', q.line, q.text, 5); } vector(pl, [scale(x.v[0], u[0] * f), scale(x.v[0], u[1] * f), scale(x.v[0], u[2] * f)], 'global', title, nm, push, x.v[0], u, f); continue; }
+              const phase = x.v2 && r.an.type === 'harmonic' && !zeroish(x.v2[0]) ? Math.atan2(plainNum(x.v2[0]), plainNum(x.v[0])) : 0; let p;
+              if (surf && k === 4) { const [a, b, c, d] = [0, 1, 2, 3].map((i) => plainNum(x.v[i] || 0)); p = { fn: num12(a * P * w.sign) + [b, c, d].map((y, i) => (y ? ' + (' + num12((y * P * w.sign) / L) + ')*' + 'xyz'[i] : '')).join('') }; } else if (x.v[0] && x.v[0].fit) p = { fn: x.v[0].fit.fn(P * w.sign, 1) }; else if (x.grad && x.grad.s && typeof x.v[0] === 'number') p = { fn: num12(x.v[0] * P * w.sign) + ' + (' + num12((x.grad.s * P * w.sign) / L) + ')*(' + 'xyz'[x.grad.k] + ' - (' + num12(x.grad.z * L) + '))' }; else { p = scale(x.v[0], P * w.sign); if (varied(x.v)) note('changed', 'A pressure that differs between the corners of an element is replaced by its value at the first one.', q.line, q.text, 7); if (phase && typeof p === 'number') p = Math.hypot(p, plainNum(x.v2[0]) * P); }
+              if (!zeroish(p) || p.fn) push(tc.num === 156 ? 'linePressure' : 'pressure', pl, tc.num === 156 ? { by: 'vector', mag: p, dir: [0, 0, -1] } : { p, phase }, nm);
+            } else if (lab === 'CONV') { let T1 = x.v2 ? x.v2[0] : null; if (T1 == null || (surf && tc.k[5] === 1)) { const n = E.nodes(els[0]), e = extraT.get(slotOf(n[n.length - 1])); if (e !== undefined) T1 = e; else if (T1 == null) { note('changed', 'Air next to a face has no temperature in the file; 22 °C is used.', q.line, q.text, 9); T1 = Un.f ? 71.6 : 22; } } push('convection', pl, { h: x.v[0] && x.v[0].fit ? { fn: x.v[0].fit.fn(FL / kT, 1) } : scale(x.v[0], FL / kT), T: temp(T1) }, nm); } else if (lab === 'HFLU') push('heatFlux', pl, { q: x.v[0] && x.v[0].fit ? { fn: x.v[0].fit.fn(FL, 1) } : scale(x.v[0], FL) }, nm); else if (lab === 'RDSF') { const T1 = me.space != null ? me.space : x.v2 && plainNum(x.v2[0]); if (T1 == null) { note('skipped', 'Faces that shine on each other are not kept, only radiation to the surroundings.', q.line, q.text, 9); continue; } push('radiation', pl, { eps: plainNum(x.v[0]), T: temp(T1) }, nm); } else note('skipped', 'A surface load of type “' + lab + '” has no counterpart here.', q.line, q.text, 8);
+          }
+        }
+      }
+      for (const o of vec.values()) {
+        const w = sideOf(o.els, o.tc, 1); if (!w.pl.length) { note('skipped', 'A ' + (o.nm || 'load') + ' lies on no face of a part.', o.q.line, o.q.text, 9); continue; } const es = E.esys[o.els[0]], c = es ? me.csOf(es) : null, R = (c && c.R) || [1, 0, 0, 0, 1, 0, 0, 0, 1], cs = c && (c.type === 1 || !unitR(R)) ? addCoord(c) : 'global'; if (o.im.some((v) => !zeroish(v))) note('changed', 'The phase of a surface load given in components is not kept.', o.q.line, o.q.text, 7);
+        const on = o.v.map((v, i) => [v, i]).filter(([v]) => !zeroish(v)); if (!on.length) continue; const one = on.length === 1 ? on[0] : null, dir = one ? [R[one[1]], R[3 + one[1]], R[6 + one[1]]].map((v) => (Math.abs(v) < 1e-12 ? 0 : v)) : null; for (const pl of w.pl) vector(pl, o.v.map((v) => scale(v, 1)), cs, o.title, o.nm, push, one ? one[0] : null, c && c.type === 1 ? null : dir, 1);
+      }
+      /* pressures and films given on nodes: they act where whole faces are covered */
+      for (const q of r.sfn.list()) for (const lab in q.v) {
+        const x = q.v[lab], slots = [...q.ids].map(slotOf), pl = placeNodes(slots, { faces: true }); if (!pl) { note('skipped', 'No whole face is covered by the selected nodes.', q.line, q.text, 9); continue; } const nm = q.name && q.name.name, sh = pl.bodies.every((b) => bodies[b].g.cls === 'shell');
+        if (lab === 'PRES') { const g = x.grad; push('pressure', Object.assign({}, pl, { need: 'face edge' }), { p: g && g.s && typeof x.v === 'number' ? { fn: num12(x.v * P) + ' + (' + num12((g.s * P) / L) + ')*(' + 'xyz'[g.k] + ' - (' + num12(g.z * L) + '))' } : scale(x.v, sh ? -P : P) }, nm); } else if (lab === 'CONV') push('convection', Object.assign({}, pl, { need: 'face edge' }), { h: scale(x.v, FL / kT), T: temp(x.v2) }, nm); else if (lab === 'HFLU') push('heatFlux', Object.assign({}, pl, { need: 'face edge' }), { q: scale(x.v, FL) }, nm); else if (lab === 'RDSF') push('radiation', Object.assign({}, pl, { need: 'face edge' }), { eps: plainNum(x.v), T: temp(me.space != null ? me.space : x.v2) }, nm); else note('skipped', 'A surface load of type “' + lab + '” has no counterpart here.', q.line, q.text, 8);
+      }
+      /* overlay elements that shine at the surroundings */
+      const shine = new Map(); for (const s of surfs) { const tc = cls(E.type[s]); if ((tc.num === 151 || tc.num === 152) && tc.k[9]) { const k = E.type[s] + '|' + E.real[s]; if (!shine.has(k)) shine.set(k, []); shine.get(k).push(s); } }
+      for (const l of shine.values()) { const m = me.mp.get(E.mat[l[0]]) || {}, re = me.real.get(E.real[l[0]]) || [], n = E.nodes(l[0]), T1 = extraT.get(slotOf(n[n.length - 1])); for (const pl of sideOf(l, cls(E.type[l[0]]), 1).pl) if (T1 !== undefined) push('radiation', pl, { eps: (m.EMIS == null ? 1 : first(m.EMIS)) * (re[0] || 1), T: temp(T1) }, nameOf(me.typeHead.get(E.type[l[0]]), null)); }
+    }
+    function varied(v) { return v.length > 1 && v.slice(1).some((x) => x != null && JSON.stringify(x) !== JSON.stringify(v[0])); }
+    function faceNodes(s, tc, k) { const n = E.nodes(s).map((i) => (i ? slotOf(i) : -1)); if (tc.cls === 'solid') { const f = (TETS.has(tc.num) || n.length === 4 || n.length === 10 ? TETF : BRICK)[k - 1]; return f ? f.map((i) => n[i]) : []; } return cornersOf(s); }
+    function lean(pl, u) { let a = 0, t = 0; for (const [bi, f] of pl.facets || []) { const b = bodies[bi], q = b.raw.skin.nodes, n = normal(b.raw.X, q[8 * f], q[8 * f + 1], q[8 * f + 2]); a += Math.abs(v3.dot(n, u)); t += v3.len(n); } return t ? a / t : 1; }
+    /* an even traction: a force when the file calls it one, else a pressure along a vector */
+    function vector(pl, comp, cs, title, nm, push, one, dir, f) {
+      if (one != null && dir && !/force/i.test(title) && pl.facets) { push('pressure', pl, { p: scale(one, P * f), dirBy: 'vector', dir }, nm); return; }
+      const a = pl.facets ? areaOf(pl) : pl.segs.reduce((q, [i, j]) => q + dist(i, j) * L, 0) * (bodies[pl.bodies[0]].g.cls === 'plane' ? bodies[pl.bodies[0]].g.th : 1), k = pl.facets || bodies[pl.bodies[0]].g.cls === 'plane' ? P * a : (F / L) * a; const v = comp.map((x) => (typeof x === 'number' ? x * k : x.tab ? { tab: x.tab.map(([t, y]) => [t, y * k]) } : { fn: '(' + num12(k) + ')*(' + x.fn + ')' }));
+      push('force', pl, { by: 'comp', x: v[0], y: v[1], z: v[2], cs }, nm);
+    }
+    function beamLoad(els, k, v, push, nm, from) {
+      const by = new Map(); for (const s of els) { const g = elGroup[s]; if (g < 0) continue; if (!by.has(g)) by.set(g, []); by.get(g).push(s); }
+      for (const [bi, l] of by) { const g = bodies[bi].g, dirs = new Map(); if (!g.up) { note('skipped', 'A load for beams is put on elements that are not beams.', from.line, from.text, 8); continue; } for (const s of l) { const n = E.nodes(s).map((i) => (i ? slotOf(i) : -1)), x = v3.unit(v3.sub(N.pos(n[1]), N.pos(n[0]))), z = v3.unit(v3.sub(g.up, v3.mul(x, v3.dot(g.up, x)))), y = v3.cross(z, x), d = g.two ? (k === 1 ? v3.mul(z, -1) : x) : k === 1 ? v3.mul(z, -1) : k === 2 ? v3.mul(y, -1) : k === 3 ? x : null; if (!d) continue; const key = d.map((c) => Math.round(c * 1e5)).join(); if (!dirs.has(key)) dirs.set(key, [d, []]); const q = cls(E.type[s]).num === 189 && n[2] >= 0 ? [[n[0], n[2]], [n[2], n[1]]] : [[n[0], n[1]]]; dirs.get(key)[1].push(...q); } for (const [d, seg] of dirs.values()) push('linePressure', placeSegs(seg), { by: 'vector', mag: scale(v, F / L), dir: d }, nm); }
+    }
+
+    /* ---- temperatures and heat in the material ---- */
+    function heatOrTemp(r, push) {
+      const lab = r.heat ? 'HGEN' : 'TEMP', emit = (b, v, nm) => { const pl = b.length === bodies.length && !r.heat ? { all: 1 } : bodyPl(b); if (r.heat) push('heatGen', pl, { g: v.fit ? { fn: v.fit.fn(W / L ** 3, 1) } : scale(v, W / L ** 3) }, nm); else push('tempLoad', pl, { T: v.fit ? { fn: '(' + v.fit.fn(kT, 1) + ') + ' + num12(T(0)) } : temp(v) }, nm); };
+      if (!r.heat && r.tunif != null && r.tunif !== (me.tref != null ? me.tref : 0)) push('tempLoad', { all: 1 }, { T: temp(r.tunif) });
+      for (const q of r.bfe.list()) if (lab in q.v) { const b = wholeBodies({ type: 'elem', ids: q.ids }), n = b.reduce((x, i) => x + bodies[i].g.els.length, 0); if (b.length) emit(b, q.v[lab], q.name && q.name.name); if (n < q.ids.length) note('skipped', 'A temperature or heat on only some elements of a part is not kept.', q.line || r.line, q.text, 8); }
+      const single = new Map(); for (const [i, v] of r.bf.one) if (lab in v) single.set(i, v[lab]);
+      for (const q of r.bf.sets) if (lab in q.v) { const b = wholeBodies({ type: 'node', ids: q.ids }); if (b.length) emit(b, q.v[lab], q.name && q.name.name); else if (bodies.length) { for (const i of q.ids) if (!single.has(i)) single.set(i, q.v[lab]); } }
+      if (!single.size) return;
+      bodies.forEach((b, bi) => {
+        const P3 = [], val = []; let n = 0; for (let i = 0; i < b.slots.length; i++) { const id = N.id[b.slots[i]]; if (id < 0) continue; n++; if (single.has(id)) { P3.push(b.raw.X[3 * i], b.raw.X[3 * i + 1], b.raw.X[3 * i + 2]); val.push(plainNum(single.get(id))); } } if (!val.length) return;
+        if (val.length < 0.12 * n) { note('skipped', 'A temperature on only some nodes of “' + b.part.name + '” is not kept; a part has one temperature or a formula of position here.', r.line, '', 8); return; } if (val.every((x) => x === val[0])) { emit([bi], val[0]); return; }
+        const q = field(Float64Array.from(P3), Float64Array.from(val)); if (q) { emit([bi], { fit: q }); note('changed', 'The temperatures of “' + b.part.name + '”, given node by node, became a formula of position; it is off by at most ' + (q.worst * (Un.f ? 1 / 1.8 : 1)).toPrecision(2) + ' K.', r.line, '', 7); } else note('skipped', 'The temperatures of “' + b.part.name + '” change too unevenly to be written as a formula. Add the thermal analysis here and link it.', r.line, '', 9);
+      });
+    }
+    const NAMES = { PRES: 'pressure', CONV: 'convection', HFLU: 'heat flux', RDSF: 'radiation' }, springsOn = [];
+    { const by = new Map(); for (const s of surfs) { const re = me.real.get(E.real[s]); if ([153, 154].includes(cls(E.type[s]).num) && re && re[3]) { const k = E.type[s] + '|' + E.real[s]; if (!by.has(k)) by.set(k, []); by.get(k).push(s); } } for (const l of by.values()) for (const pl of placeOf(l).pl) springsOn.push({ pl, k: me.real.get(E.real[l[0]])[3] * (F / L ** 3), name: nameOf(me.typeHead.get(E.type[l[0]]), null) }); }
+
+    const runs = this.runs.length ? this.runs : [Object.assign(this.snapshot(), { ghost: true })], list = runs.map(loadsOf);
+
+    /* ================= connections ================= */
+    const conn = [], uniq = (name, l) => { let n = name, k = 2; while (l.some((x) => x.name === n)) n = name + ' ' + k++; return n; }, add = (kind, name, o, a, b) => conn.push([S.newConnection(kind, Object.assign({ name: uniq(name, conn.map((c) => c[0])) }, o)), a, b]);
+    const centre = (pl) => { const c = [0, 0, 0]; let t = 0; for (const p of pl.list || [pl]) { if (p.facets) for (const [bi, f] of p.facets) { const b = bodies[bi], q = b.raw.skin, X = b.raw.X, m = q.nc[f], n = []; for (let i = 0; i < m; i++) n.push(q.nodes[8 * f + i]); const w = v3.len(normal(X, n[0], n[1], n[2])) + (m > 3 ? v3.len(normal(X, n[0], n[2], n[3])) : 0); for (let k = 0; k < 3; k++) c[k] += (w * n.reduce((s, i) => s + X[3 * i + k], 0)) / m; t += w; } else for (const s of p.slots || []) { const q = posL(s); for (let k = 0; k < 3; k++) c[k] += q[k]; t++; } } return c.map((x) => x / (t || 1)); };
+    const size = (() => { let m = 0; for (const b of bodies) for (const x of b.raw.X) m = Math.max(m, Math.abs(x)); return m || 1; })(), off = (R, what) => { if (v3.len(v3.sub(centre(join(R.pls)), R.p)) > 0.01 * size) note('changed', what + ' is attached at the middle of its face here, not at its remote point.', lineOf(R.head), '', 7); };
+    const endOf = (s) => { const R = remote.get(s); if (R) { R.used++; return { pl: join(R.pls), p: R.p, behave: R.behave, R }; } if (inBody(s) >= 0) return { pl: placeNodes([s], { vertex: true }), p: posL(s) }; return { pl: null, p: posL(s) }; };
+    for (const c of contacts) add('contact', c.name || (bodies[c.a.bodies[0]] && bodies[c.b.bodies[0]] ? 'Contact ' + bodies[c.a.bodies[0]].part.name + ' to ' + bodies[c.b.bodies[0]].part.name : 'Contact'), c.o, c.a, c.b);
+    for (const s of lone.mass) { const tc = cls(E.type[s]), re = me.real.get(E.real[s]) || [], k3 = tc.k[3] || 0, e = endOf(slotOf(E.nodes(s)[0])), m = k3 < 1 ? Math.max(re[0] || 0, re[1] || 0, re[2] || 0) : re[0] || 0, J = F * L; if (!e.pl) { note('skipped', 'A mass sits on a node that belongs to no part.', 0, '', 8); continue; } if (tc.heat) { note('skipped', 'A lumped heat capacity is not kept.', 0, '', 7); continue; } if (k3 < 1 && [0, 1, 2].some((i) => (re[i] || 0) !== m) && re[1] != null) note('changed', 'A mass that differs by direction gets its largest value.', 0, '', 6); add('pointMass', nameOf(me.typeHead.get(E.type[s]), 'Point mass'), Object.assign({ m: (m * F) / L, Ix: k3 ? 0 : (re[3] || 0) * J, Iy: k3 ? 0 : (re[4] || 0) * J, Iz: k3 === 3 ? (re[1] || 0) * J : k3 ? 0 : (re[5] || 0) * J }, e.R ? { at: e.p, behave: e.behave } : {}), e.pl, null); }
+    for (const s of lone.spring) {
+      const tc = cls(E.type[s]), re = me.real.get(E.real[s]) || [], sc = me.sec.get(E.sec[s]), head = me.typeHead.get(E.type[s]), n = E.nodes(s).filter(Boolean).map(slotOf); if (head && /weak spring/i.test(head.t)) { me.weak = true; continue; } if (n.length < 2) { note('skipped', 'A spring with a single node is not read.', lineOf(head), '', 8); continue; }
+      const A = endOf(n[0]), B = endOf(n[1]), len = v3.len(v3.sub(A.p, B.p)) / L; if (tc.k[3] === 1 || (tc.k[2] || 0) > 3) { note('skipped', 'A spring that resists turning is not kept.', lineOf(head), '', 9); continue; } if (len * L < 1e-9 * size) { note('skipped', 'A spring without length has no direction here; use an elastic support or a beam connection instead.', lineOf(head), '', 9); continue; } if (!A.pl && !B.pl) continue;
+      let k = re[0] || 0, works = 'both', pre = 0; if (tc.num === 39) { const c = []; for (let i = 0; i + 1 < re.length; i += 2) if (i === 0 || re[i] || re[i + 1]) c.push([re[i], re[i + 1]]); const on = c.filter((q) => q[0] && q[1]), slope = on.map((q) => q[1] / q[0]); k = slope[0] || 0; if (on.length && on.every((q) => q[0] > 0) && c.some((q) => q[0] < 0)) works = 'tension'; if (on.length && on.every((q) => q[0] < 0)) works = 'compression'; if (slope.some((q) => Math.abs(q - k) > 0.01 * Math.abs(k))) note('changed', 'A spring with a curved force line keeps its first slope.', lineOf(head), '', 8); } else { if (sc && sc.data.length && !re.length) k = sc.data[0]; if (re[4]) pre = re[4] * F; else if (re[3]) pre = (len - re[3]) * k * F; }
+      const g = !A.pl || !B.pl, on = A.pl ? A : B; for (const e of [A, B]) if (e.R) off(e.R, 'A spring'); add('spring', nameOf(head, 'Spring'), Object.assign({ k: (k * F) / L, c: tc.num === 14 ? ((re[1] || 0) * F) / L : 0, preload: pre, works }, g ? { ground: true, gp: (A.pl ? B : A).p } : {}), g ? null : A.pl, g ? on.pl : B.pl);
+    }
+    const JOINT = { 6: 'revolute', 7: 'universal', 10: 'translational', 11: 'cylindrical', 12: 'planar', 13: 'fixed', 15: 'spherical' };
+    for (const [s, tc, n] of joints) {
+      const k1 = tc.k[1], head = me.typeHead.get(E.type[s]), type = JOINT[k1], sc = me.sec.get(E.sec[s]) || {}; if (!type) { note('skipped', 'Joint' + (head && head.name ? ' “' + head.name + '”' : '') + ' is of a kind (' + (sc.sub || k1) + ') that has no counterpart here.', lineOf(head), '', 9); continue; }
+      const c = sc.cs && sc.cs[0] ? me.csOf(sc.cs[0]) : null, R = (c && c.R) || [1, 0, 0, 0, 1, 0, 0, 0, 1], col = (i) => [R[i], R[3 + i], R[6 + i]].map((v) => (Math.abs(v) < 1e-12 ? 0 : v)), ax = k1 === 7 ? col(1) : tc.k[4] === 1 && k1 !== 10 ? col(2) : col(0), A = n[0] >= 0 ? endOf(n[0]) : { pl: null }, B = n[1] >= 0 && n.length > 1 ? endOf(n[1]) : { pl: null }; if (!A.pl && !B.pl) continue;
+      const g = !A.pl || !B.pl, on = B.pl ? B : A; if (on.R) off(on.R, 'Joint' + (head && head.name ? ' “' + head.name + '”' : '')); add('joint', nameOf(head, S.connection.joint.fields.find((f) => f.k === 'type').opts.find((o) => o[0] === type)[1] + ' joint'), { type, axis: ax, behave: on.behave === 'deform' ? 'deform' : 'rigid', ground: g }, g ? null : A.pl, g ? on.pl : B.pl);
+    }
+    for (const R of new Set(remote.values())) if (!R.used && R.behave === 'rigid' && (R.links ? ![...remote.values()].some((q) => q.pls === R.pls && q.used) : true)) add('pointMass', nameOf(R.head, 'Rigid region'), { m: 0, at: R.p, behave: 'rigid' }, join(R.pls), null);
+    if (me.weak) note('note', 'The file adds weak springs to hold loose parts; Cribwork’s own are switched on instead.');
+
+    /* ---- named selections ---- */
+    const named = []; for (const [name, c] of this.comp) { if (name[0] === '_' || !['node', 'elem'].includes(c.type)) continue; const b = c.type === 'elem' ? wholeBodies(c) : []; if (b.length) { named.push([name, bodyPl(b)]); continue; } if (c.type === 'elem') { const l = [...c.ids].map((i) => E.slot(i)).filter((s) => s >= 0), sf = l.filter((s) => ['surf', 'contact'].includes(cls(E.type[s]).cls)); const p = sf.length === l.length && sf.length ? placeOf(sf).pl[0] : null; if (p) named.push([name, p]); else if (l.length) note('skipped', 'The selection “' + name + '” holds some elements of a part; only whole parts and faces can be named.', 0, '', 3); continue; } const slots = [...c.ids].map(slotOf).filter((s) => inBody(s) >= 0); if (slots.length) named.push([name, placeNodes(slots)]); }
+
+    /* ================= the bodies get faces, and places become selections ================= */
+    let sets = []; if (bodies.length) { const r = TR.femAsset('deck', bodies.map((b) => b.raw), { shared: more.size > 0 }); assets.deck = r.asset; sets = r.sets; bodies.forEach((b, i) => { b.gp = r.asset.bodies[i]; b.raw = { X: b.raw.X, skin: b.raw.skin }; }); }
+    const setAt = new Map(); for (const s of sets) { if (!setAt.has(s.name)) setAt.set(s.name, []); setAt.get(s.name).push(s); }
+    const scopesOf = (pl) => { if (!pl) return []; if (pl.all) return [{ kind: 'all' }]; if (pl.bolt) return [boltScope(pl.bolt)].filter(Boolean); if (pl.items) return [{ kind: pl.kind, items: pl.items }]; const by = {}; for (const p of pl.list || [pl]) for (const s of setAt.get(p.set) || []) (by[s.kind] = by[s.kind] || []).push(...s.ids.map((i) => [bodies[s.body].part.id, i])); const rank = { face: 0, body: 1, edge: 2, vertex: 3 }; return Object.entries(by).sort((a, b) => rank[a[0]] - rank[b[0]]).map(([kind, items]) => ({ kind, items })).filter((s) => !pl.need || pl.need.includes(s.kind)); };
+    function boltScope(b) { // the round face the cut goes through
+      const B = bodies[b.bi]; if (!B || B.g.cls !== 'solid') return null; let best = null; const hit = [];
+      for (const f of B.gp.faces) {
+        if (f.type !== 'cylinder' || !f.axis || !(f.r > 0)) continue; const d = v3.unit(f.axis.d), o = f.axis.o; if (b.n && Math.abs(v3.dot(d, b.n)) < 0.99) continue; const w = v3.sub(b.c, o), h = v3.dot(w, d); if (v3.len(v3.sub(w, v3.mul(d, h))) > 0.6 * f.r) continue;
+        let lo = Infinity, hi = -Infinity; const X = B.gp.fem.X; for (const q of B.gp.fem.facets[f.id] || []) for (const i of q.conn) { const z = (X[3 * i] - o[0]) * d[0] + (X[3 * i + 1] - o[1]) * d[1] + (X[3 * i + 2] - o[2]) * d[2]; if (z < lo) lo = z; if (z > hi) hi = z; } if (h < lo - 1e-3 * f.r || h > hi + 1e-3 * f.r) continue; hit.push(f); if (!best || f.area > best.area) best = f;
+      }
+      return best ? { kind: 'face', items: hit.filter((f) => Math.abs(f.r - best.r) < 1e-3 * best.r).map((f) => [B.part.id, f.id]) } : { kind: 'body', items: [[B.part.id, 0]] }; // a shank may come in two halves
+    }
+    const oneScope = (pl) => { const s = scopesOf(pl); if (s.length > 1) note('changed', 'A connection that touches faces as well as loose edges or points keeps the ' + { face: 'faces', edge: 'edges', body: 'parts', vertex: 'points' }[s[0].kind] + '.', 0, '', 6); return s[0] || null; };
+    for (const [o, a, b] of conn) { if (o.kind === 'pointMass') o.a = oneScope(a); else { o.a = a ? oneScope(a) : null; o.b = oneScope(b); } doc.connections.push(o); }
+    for (const [name, pl] of named) { const s = scopesOf(pl); if (!s.length) continue; if (s[0].kind === 'vertex' && s[0].items.length > 2000) { note('skipped', 'The selection “' + name + '” is a cloud of ' + s[0].items.length + ' nodes that follow no face or edge.', 0, '', 2); continue; } s.forEach((q, i) => doc.named.push({ id: TR.uid('n'), name: name + (i ? ' (' + { face: 'faces', edge: 'edges', vertex: 'points', body: 'parts' }[q.kind] + ')' : ''), scope: q })); }
+
+    /* ================= analyses with their steps ================= */
+    const ids = [], heads = []; let prev = null;
+    runs.forEach((r, i) => { const type = r.heat ? (r.an.type === 'transient' ? 'thermalT' : 'thermal') : r.an.type; if (prev && prev.id === r.an.id && prev.type === type && type !== 'modal' && type !== 'buckling') { prev.runs.push(i); ids[i] = prev.a.id; return; } const a = S.newAnalysis(type); a.name = uniq(S.analysis[type].label, doc.analyses); doc.analyses.push(a); ids[i] = a.id; heads.push((prev = { id: r.an.id, type, a, runs: [i] })); });
+    const lastOf = (t, i) => { for (let k = i - 1; k >= 0; k--) { const a = doc.analyses.find((x) => x.id === ids[k]); if (a.type === t) return a.id; } return null; };
+    const boltsIn = new Set();
+    for (const h of heads) {
+      const a = h.a, z = a.set, i0 = h.runs[0], R = h.runs.map((i) => runs[i]), s0 = R[0].set, s = R[R.length - 1].set, many = R.length > 1, timed = a.type === 'transient' || a.type === 'thermalT', times = []; R.forEach((r, k) => times.push(r.set.time > (times[k - 1] || 0) ? r.set.time : (times[k - 1] || 0) + 1)); const put = (k, v) => { if (v != null && k in z) z[k] = v; }, end = times[times.length - 1];
+      if (a.type === 'static') { put('large', R.some((r) => r.set.large)); z.steps = R.length; if (many || Math.abs(end - 1) > 1e-9) z.endTimes = times.map((t) => [t]); const subs = R.map((r, k) => { const q = r.set, dt = times[k] - (times[k - 1] || 0); return q.nsub && q.nsub[0] ? q.nsub : q.deltim && q.deltim[0] ? [dt / q.deltim[0], q.deltim[1] ? dt / q.deltim[1] : 0, q.deltim[2] ? dt / q.deltim[2] : 0].map((x) => Math.max(0, Math.round(x))) : [1, 0, 0]; }), top = subs.reduce((p, q) => (q[0] > p[0] ? q : p)); z.sub0 = Math.max(1, top[0]); z.subMin = Math.max(1, Math.min(top[2] || top[0], top[0])); z.subMax = Math.max(z.sub0, top[1] || (s.auto === false ? top[0] : 100)); z.autoSub = s.auto !== false; for (const k of ['tolF', 'tolU', 'lineSearch', 'stabil', 'inertiaRelief', 'maxIt']) put(k, s[k]); if (me.weak) z.weak = 'on'; }
+      if (a.type === 'modal') { put('nModes', s.nModes); put('fMin', s.fMin); put('fMax', s.fMax >= 1e7 ? 0 : s.fMax); if (s.pstres) a.from = lastOf('static', i0); }
+      if (a.type === 'buckling') { put('nModes', s.nModes); a.from = lastOf('static', i0); if (!a.from) note('skipped', 'Buckling needs the static analysis that holds its loads, and this file doesn’t have one.', R[0].line, '', 9); }
+      if (a.type === 'harmonic') { put('f0', s.f0); put('f1', s.f1); z.nf = Math.max(1, (s.nsub && s.nsub[0]) || 20); z.method = s.method || 'full'; put('nModes', s.nModes); put('spacing', s.spacing); if (s.pstres) a.from = lastOf('static', i0); }
+      if (timed) { z.tEnd = end; const q = s0, first0 = times[0], dt = q.deltim && q.deltim[0] ? q.deltim[0] : q.nsub && q.nsub[0] ? first0 / q.nsub[0] : end / 50; z.dt = dt; if ('autoDt' in z) z.autoDt = s.auto !== false; if ('dtMax' in z) z.dtMax = Math.max(dt, (q.deltim && q.deltim[2]) || (q.nsub && q.nsub[2] ? first0 / q.nsub[2] : end / 10)); if (a.type === 'transient') { z.method = s.method || 'full'; put('large', !!s.large); } if (many) note('changed', 'The load steps of a run through time share one time step size here.', R[0].line, '', 4); }
+      if (heatType(a.type) && R[0].tunif != null) z.t0 = T(plainNum(R[0].tunif)); for (const k of ['maxIt', 'zeta', 'alpha', 'beta']) put(k, s[k]); if (R[R.length - 1].from != null && !heatType(a.type)) a.from = ids[R[R.length - 1].from];
+      if (!heatType(a.type)) { const pick = (f) => { const o = []; for (const b of bodies) if (f(b.g)) b.gp.edges.forEach((e) => o.push([b.part.id, e.id])); return o; }, two = pick((g) => g.two), lk = pick((g) => g.link), tb = pick((g) => g.two && !g.link); if (two.length) a.loads.push(S.newLoad('disp', { name: 'Stays in the XY plane', scope: { kind: 'edge', items: two }, uz: 0 })); if (tb.length) a.loads.push(S.newLoad('fixedRot', { name: 'Turns only about Z', scope: { kind: 'edge', items: tb }, rx: true, ry: true, rz: false })); if (lk.length) a.loads.push(S.newLoad('fixedRot', { name: 'Truss members don’t turn', scope: { kind: 'edge', items: lk } })); }
+      /* a load that lives through several steps becomes one with a table against time */
+      const all = new Map(); h.runs.forEach((i, k) => { const seen = new Map(); for (const l of list[i]) { let q = l.kind + '|' + (l.pl.set || JSON.stringify([l.pl.all, l.pl.items])) + '|' + (l.f.cs || '') + '|' + (l.name || '') + '|' + (l.f.at || ''); const n = (seen.get(q) || 0) + 1; seen.set(q, n); q += '#' + n; if (!all.has(q)) all.set(q, { l, f: [] }); all.get(q).f[k] = l.f; } });
+      const mute = a.type === 'modal' || a.type === 'buckling' || a.type === 'spectrum', kbc = (s0.kbc || 0) === 1;
+      for (const { l, f } of all.values()) {
+        const def = S.load[l.kind]; if (!def.on.includes(a.type)) { if (!mute && !(a.type === 'harmonic' && ['tempLoad', 'gravity', 'accel'].includes(l.kind))) note('skipped', def.label + ' can’t be used in a ' + S.analysis[a.type].label.toLowerCase() + ' analysis.', R[0].line, '', 7); continue; }
+        const v = Object.assign({}, f.filter(Boolean).pop());
+        for (const x of def.fields) { if (!x.load || !(x.k in v)) continue; const q = R.map((_, k) => (f[k] ? f[k][x.k] : undefined)), last1 = v[x.k]; if (last1 && last1.tab) { v[x.k] = flatten(last1, end, many || timed, x.q === 'temp'); continue; } if (last1 && last1.fn) continue;
+          if (x.free) { if (q.some((y) => (y == null) !== (last1 == null))) note('changed', 'A support that comes or goes between steps is kept through all of them.', R[0].line, '', 8); if (last1 == null) continue; }
+          if (!many && (!timed || kbc)) continue; if (!many && x.q === 'temp' && l.kind !== 'tempLoad') continue; const base = x.q === 'temp' ? (l.kind === 'tempLoad' ? T(me.tref || 0) : z.t0 || 0) : 0, val = q.map((y) => (typeof y === 'number' ? y : y && y.tab ? y.tab[y.tab.length - 1][1] : base)); if (many && val.every((y) => y === val[0])) continue; const tab = [[0, kbc ? val[0] : base]]; val.forEach((y, k) => { if (kbc && k) tab.push([times[k - 1] * (1 + 1e-6), y]); tab.push([times[k], y]); }); if (val.some((y) => y !== base)) v[x.k] = { tab }; }
+        if (!def.fields.some((x) => x.load) && f.filter(Boolean).length < R.length) note('changed', 'A support that comes or goes between steps is kept through all of them.', R[0].line, '', 8);
+        const sc = def.fields.some((x) => x.k === 'scope') ? scopesOf(l.pl) : [null]; if (!sc.length) { note('skipped', def.label + ' from the file covers no whole face, edge or point.', R[0].line, '', 9); continue; }
+        for (const q of sc) { const kinds = allowed[l.kind]; if (q && q.kind !== 'all' && kinds && !kinds.includes(q.kind) && !(['pressure', 'heatFlux', 'convection', 'radiation'].includes(l.kind) && q.kind === 'edge')) { if (sc.length === 1) note('skipped', def.label + ' from the file covers ' + { vertex: 'single points', edge: 'an edge', body: 'a whole part', face: 'a face' }[q.kind] + ', which it can’t be put on here.', R[0].line, '', 8); continue; } const o = S.newLoad(l.kind, v); o.name = uniq(l.name || def.label, a.loads); if (q) o.scope = q; a.loads.push(o); }
+      }
+      /* bolts */
+      if (a.type === 'static') for (const b of bolts) { const l = R.map((r) => r.sload.get(b.id)).filter(Boolean).pop() || [], k = R.map((r) => r.boltF.get(b.k)).filter((x) => x != null), use = l.filter((q) => q.how.startsWith('FORC') || q.how.startsWith('DISP')).sort((p, q) => p.step - q.step), q = use[0], v = q ? q.v : k[0]; if (v == null) continue; const sc = boltScope(b), name = uniq(nameOf(b.head, nameOf(q && q.name, '')) || 'Bolt pretension', a.loads); if (!sc) { note('skipped', 'Bolt pretension needs a solid bolt; this one is on another kind of part.', q ? q.line : 0, '', 9); continue; } if (plainNum(v) === 0) continue; const disp = q && q.how.startsWith('DISP'); a.loads.push(S.newLoad('bolt', Object.assign({ name, scope: sc, axis: b.n, lock: true }, disp ? { define: 'adjust', adj: plainNum(v) * L } : { define: 'load', F: plainNum(v) * F }))); boltsIn.add(b); if (use.length > 1 && use.slice(1).some((x) => plainNum(x.v) !== plainNum(v))) note('changed', 'A bolt whose preload changes in a later step keeps the first one.', q.line, '', 8); }
+      /* results */
+      const have = new Set(), res = (kind, o) => { if (!S.result[kind] || !S.result[kind].on.includes(a.type)) return; const k = kind + JSON.stringify(o || {}); if (have.has(k)) return; have.add(k); const q = S.newResult(kind, o); if (q.comp) q.name = S.result[kind].label + ' ' + q.comp.toUpperCase(); a.results.push(q); };
+      for (const r of R) for (const q of r.post) if (q.kind === 'plot') (plotOf(q.item, q.comp) || []).forEach(([k, o]) => res(k, o)); else if (q.kind === 'reaction') a.loads.filter((l) => S.load[l.kind].group === 'Supports').forEach((l) => res('reaction', { load: l.id, name: 'Reaction at ' + l.name }));
+      if (!a.results.length) { if (heatType(a.type)) { res('temperature'); res('heatFluxR'); } else if (a.type === 'modal' || a.type === 'buckling') res('deform'); else { res('deform'); res('vonMises'); if (a.type === 'static' && conn.some((c) => c[0].kind === 'contact' && !['bonded', 'nosep'].includes(c[0].type))) res('contactTool'); } }
+    }
+    for (const b of bolts) if (!boltsIn.has(b)) note('skipped', 'A bolt is cut for pretension but gets no preload.', 0, '', 8);
+    if (!this.runs.length) note('note', 'The file never solves; its loads are kept in an analysis ready to run.');
+    if (!bodies.length) note('skipped', 'No elements in this file could be used, so there is no part to show.', 0, '', 9);
+    note('note', 'Numbers are taken as ' + Un.name + ' (' + how + '). If that is wrong, open the file again and choose the units.');
+    this.doc = doc; this.assets = assets; return { doc, assets };
+
+    /* a table that only says "from nothing to this" is the plain number */
+    function flatten(v, end, keep, isT) { const t = v.tab.filter((r, i, l) => !i || r[0] !== l[i - 1][0]); if (t.every((r) => r[1] === t[0][1])) return t[0][1]; if (!keep && !isT && t.length === 2 && t[0][0] === 0 && !t[0][1] && Math.abs(t[1][0] - end) < 1e-9 * end) return t[1][1]; return { tab: t }; }
+  };
+  const LINE = new Set(['beam', 'beam2d', 'pipe', 'link', 'link2d']);
+
+  /* =============================== front door =============================== */
+  const BUILDS = /^\s*(k|l|a|v|al|va|block|rectng|cyl[45]|cylind|blc[45]|sph4|sphere|cone|con4|vmesh|amesh|lmesh|vsweep|vext|vgen)\s*,/i;
+  const words = (n, one, more) => n.toLocaleString('en-US') + ' ' + (n === 1 ? one : more || one + 's');
+  const finish = (d) => {
+    const { doc, assets } = d.build(), it = d.issues.sort((a, b) => b.rank - a.rank || a.line - b.line), n = (l) => it.filter((x) => x.level === l).length, sk = n('skipped'), ch = n('changed');
+    for (const i of it) if (i.count > 1) i.why += ' (' + i.count.toLocaleString('en-US') + ' times)';
+    const c = (k) => doc.connections.filter((x) => x.kind === k && !(k === 'pointMass' && !x.m)).length, seen = new Map(), met = new Set(); for (const a of doc.analyses) for (const l of a.loads) { const id = l.kind + l.name + JSON.stringify(l.scope || null); if (/^(Stays in|Turns only|Truss members)/.test(l.name) || met.has(id)) continue; met.add(id); const g = l.kind === 'bolt' ? 'bolt' : S.load[l.kind].group === 'Supports' ? 'support' : 'load'; seen.set(g, (seen.get(g) || 0) + 1); } // the same support in two analyses is one
+    const has = [words(doc.parts.length, 'body', 'bodies'), words(d.node.size, 'node'), ...[['contact', 'contact'], ['joint', 'joint'], ['spring', 'spring'], ['pointMass', 'point mass', 'point masses']].map(([k, a, b]) => (c(k) ? words(c(k), a, b) : '')), ...['bolt', 'support', 'load'].map((k) => (seen.get(k) ? words(seen.get(k), k) : ''))].filter(Boolean), steps = doc.analyses.reduce((s, a) => s + Math.max(1, a.set.steps || 1), 0);
+    const text = has.slice(0, -1).join(', ') + ' and ' + has[has.length - 1] + ' came across' + (steps > 1 ? ', in ' + words(doc.analyses.length, 'analysis', 'analyses') + (steps > doc.analyses.length ? ' with ' + steps + ' steps' : '') : '') + '. ' + (sk ? words(sk, 'thing') + ' didn’t.' : 'Nothing was left behind.') + (ch ? ' ' + words(ch, 'thing') + (ch === 1 ? ' was' : ' were') + ' adjusted.' : '') + (d.hush ? ' ' + words(d.hush, 'line') + ' about listings and speed ' + (d.hush === 1 ? 'was' : 'were') + ' passed over.' : '');
+    let script = ''; if (d.node.size < 20000 && TR.script && TR.script.fromDoc) try { script = TR.script.fromDoc(doc, { geom: doc.parts.length ? TR.geom.build(doc, assets) : null }) + asks(d); } catch (e) { /* a script is only an extra */ }
+    const say = (x) => (x.line ? 'Line ' + x.line.toLocaleString('en-US') + (x.text ? ' (' + x.text.slice(0, 60) + ')' : '') + ': ' : '') + x.why;
+    return { doc, assets, script, issues: it, requests: d.requests, summary: { nodes: d.node.size, elements: d.elem.size, parts: doc.parts.length, analyses: doc.analyses.length, contacts: c('contact'), joints: c('joint'), springs: c('spring'), masses: c('pointMass'), bolts: seen.get('bolt') || 0, supports: seen.get('support') || 0, loads: seen.get('load') || 0, skipped: sk, changed: ch, ignored: d.hush || 0, text }, warnings: [text, ...it.map(say)] };
+  };
+  const readShapes = D.read;
+  D.read = function (src, o) {
+    let u = null; if (typeof src === 'string') { if (!/^\s*[ne]block\s*,/im.test(src)) return readShapes(src, o); u = new TextEncoder().encode(src); } else u = src instanceof Uint8Array ? src : new Uint8Array(src);
+    if (u[0] === 0xff && u[1] === 0xfe) u = new TextEncoder().encode(new TextDecoder('utf-16le').decode(u));
+    const L = scan(u), mesh = ['NBLOCK', 'EBLOCK'].every((w) => L.some((l) => l.bulk && l.bulk.w === w && l.bulk.n));
+    if (!mesh && L.some((l) => /^\s*(antype\s*,[^,]*,\s*rest|perturb\s*,)/i.test(l.t)) && !L.some((l) => /^\s*(e|en|n|et)\s*,/i.test(l.t))) TR.fail('This file only carries on from a solution that another file began, so it has no mesh in it.', 'Write the input file of the analysis it starts from, and open that one.');
+    if (!mesh || L.some((l) => BUILDS.test(l.t))) return readShapes(typeof src === 'string' ? src : new TextDecoder().decode(u), o);
+    const d = new Carry(o); u = null; d.exec(L); return finish(d);
+  };
+  /* the file reader hands over bytes, so that a big file is never turned into one long text */
+  if (TR.io && TR.io.readers) TR.io.readers.apdl = async (name, u8, o) => D.read(u8, Object.assign({}, o, { name }));
+  D._scan = scan;
 })();

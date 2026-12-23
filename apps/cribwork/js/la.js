@@ -1,5 +1,6 @@
 /* Cribwork linear algebra. Everything a solver needs: sparse symmetric matrices, direct factorisation, iterative
-   solvers, eigenvalues, small dense helpers. Works in the page, a worker and Node. See the notes above each function. */
+   solvers, eigenvalues, small dense helpers. Works in the page, a worker and Node. See the notes above each function.
+   TR.la.backend says what does the heavy work: 'native' (all cores, the desktop app's engine in TR.native), 'wasm' (one core) or 'js'. */
 (function () {
   'use strict';
   const TR = (globalThis.TR = globalThis.TR || {});
@@ -143,6 +144,7 @@
 
   /* y = A x. A may be a Matrix or a diagonal (Float64Array). y is optional and returned. */
   la.mul = function (A, x, y) {
+    if (nat && A.P && A.a.length > 20000 && x !== y) { y = y || new Float64Array(A.n); nat.mul(handleOf(A.P), A.a, x, y); return y; }
     if (A instanceof Float64Array) { const n = A.length; y = y || new Float64Array(n); for (let i = 0; i < n; i++) y[i] = A[i] * x[i]; return y; }
     const n = A.n, { ptr, idx } = A.P, a = A.a;
     if (y) y.fill(0); else y = new Float64Array(n);
@@ -154,7 +156,8 @@
     }
     return y;
   };
-  const dot = (la.dot = (a, b) => { let s = 0, s1 = 0; const n = a.length, m = n & ~1; for (let i = 0; i < m; i += 2) { s += a[i] * b[i]; s1 += a[i + 1] * b[i + 1]; } if (m < n) s += a[m] * b[m]; return s + s1; });
+  const wide = 60000; // vectors from this length on are worth all cores
+  const dot = (la.dot = (a, b) => { if (nat && a.length > wide && a instanceof Float64Array && b instanceof Float64Array) return nat.dot(a, b); let s = 0, s1 = 0; const n = a.length, m = n & ~1; for (let i = 0; i < m; i += 2) { s += a[i] * b[i]; s1 += a[i + 1] * b[i + 1]; } if (m < n) s += a[m] * b[m]; return s + s1; });
   const norm = (la.norm = (a) => Math.sqrt(dot(a, a)));
   const axpy = (la.axpy = (s, x, y) => { for (let i = 0, n = x.length; i < n; i++) y[i] += s * x[i]; return y; });
 
@@ -554,29 +557,44 @@
   const accept = (m) => { mod = m; la.backend = 'wasm'; };
   /* Compiles the native kernels. Everything also works without it, only slower. */
   la.ready = async function () {
+    if (nat) return la.backend;
     if (!mod && la.backend !== 'off') try { const b = pickBytes(); if (b) accept(await WebAssembly.compile(b)); } catch (e) { la.note = String(e); }
     tried = true;
     return la.backend;
   };
   /* used when someone factors before ready(): workers and Node may compile on the spot */
   function needWasm() {
+    if (nat) return null;
     if (!tried) { tried = true; try { const b = pickBytes(); if (b) accept(new WebAssembly.Module(b)); } catch (e) { la.note = String(e); } }
     return la.backend === 'wasm' ? mod : null;
   }
-  /* for tests: force one backend */
-  la.use = (b) => { if (b === 'js') { tried = true; la.backend = 'js'; } else { tried = !!mod; if (mod) la.backend = 'wasm'; needWasm(); } return la.backend; };
+  /* the desktop app's engine, null in a browser */
+  let nat = null, spec = null;
+  const handleOf = (P) => P._nat || (P._nat = nat.pattern(P.n, P.ptr, P.idx));
+  /* picks an engine: 'native', 'wasm' or 'js'. Without a name, or when that one is missing, the fastest there is. Returns the one in use */
+  la.use = (b) => {
+    nat = null; la.maxBytes = 3.4e9;
+    if ((!b || b === 'native') && TR.native) { nat = TR.native; spec = nat.info(); la.backend = 'native'; la.maxBytes = 0.85 * spec.memory; }
+    else if (b === 'js') { tried = true; la.backend = 'js'; }
+    else { tried = !!mod; la.backend = mod ? 'wasm' : 'js'; needWasm(); }
+    return la.backend;
+  };
+  /* how many cores the solvers use. la.threads(n) sets it, 0 = all of them. Always 1 in a browser */
+  la.threads = (n) => (!nat ? 1 : n === undefined ? nat.threads() : nat.threads(n));
+  la.info = () => (nat ? Object.assign({}, spec, { threads: nat.threads() }) : { simd: la.variant || la.backend, cores: 1, threads: 1 });
   la.maxBytes = 3.4e9;
 
   const gb = (b) => (b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.ceil(b / 1e6) + ' MB');
-  const tooBig = (b) => fail('The direct solver needs about ' + gb(b) + ' of memory for this model, more than a browser tab can give it.', 'Use a coarser mesh or switch to the iterative solver.');
+  const tooBig = (b) => fail('The direct solver needs about ' + gb(b) + ' of memory for this model, more than ' + (nat ? 'this computer' : 'a browser tab') + ' can give it.', 'Use a coarser mesh or switch to the iterative solver.');
 
   /* What a direct factorisation of this pattern costs. bytes is the whole solver memory; ok = it fits; seconds is a rough guess. */
   la.symbolic = (P) => symbolic(P);
   la.estimate = function (P) {
     const S = symbolic(P), bytes = footprint(S, 1);
+    if (nat) return { n: P.n, nnz: S.nnz, bytes, flops: S.flops, ok: bytes < la.maxBytes, seconds: S.flops / (0.7 * spec.rate * nat.threads()) + S.nnz * 2e-9 };
     return { n: P.n, nnz: S.nnz, bytes, flops: S.flops, ok: bytes < la.maxBytes, seconds: S.flops / (la.backend === 'wasm' ? 9e9 : 1.2e9) + S.nnz * 4e-9 };
   };
-  const footprint = (S, z) => 8 * z * S.size + 4 * (6 * S.ns + 2 * S.rows.length + 2 * (S.n + S.maxB)) + 8 * z * 6 * S.n + 4e5;
+  const footprint = (S, z) => nat ? 8 * z * S.size + 4 * (6 * S.ns + 3 * S.rows.length + (nat.threads() + 6) * S.n) + 1e6 * nat.threads() : 8 * z * S.size + 4 * (6 * S.ns + 2 * S.rows.length + 2 * (S.n + S.maxB)) + 8 * z * 6 * S.n + 4e5;
 
   /* numeric storage and kernels, native */
   class NativeStore {
@@ -846,6 +864,59 @@
     }
     free() { this.st = null; this.a = null; this.ai = null; }
   }
+  /* the same factor on all cores: the engine holds the panels, this side only the pattern and a copy of the matrix for refinement.
+     It works in the background while this thread waits in short naps, so progress and Stop keep working. o.stop may be an Int32Array on
+     shared memory: set to anything but 0 it ends the factorisation. */
+  class NativeFactor extends Factor {
+    _load(A, Ai) {
+      const P = A.P, S = symbolic(P), z = Ai ? 2 : 1;
+      this.t0 = now();
+      if (!this.st || this.S !== S) {
+        if (this.st) this.free();
+        const need = footprint(S, z);
+        if (need > la.maxBytes) tooBig(need);
+        try { this.st = nat.ldl(S._nat || (S._nat = nat.symbolic(S)), z); } catch (e) { if (e.code === 'ENOMEM') tooBig(need); throw e; }
+        this.bytes = need;
+      }
+      this.S = S; this.P = P; this.n = S.n; this.nnz = S.nnz; this.flops = S.flops;
+      nat.ldlLoad(this.st, P.ptr, P.idx, A.a, Ai ? Ai.a : undefined);
+      this.a = this.o.keep === false ? A.a : A.a.slice(); this.ai = Ai ? Ai.a.slice() : null;
+    }
+    *_steps() {
+      const { st, o } = this, nap = o.chunk ? 12 : 40;
+      let f = 0;
+      nat.ldlStart(st, o.tol || 2e-11, 1e-8);
+      try {
+        for (;;) {
+          f = nat.ldlWait(st, nap);
+          if (f === 2 || f < 0) break;
+          if (o.stop && Atomics.load(o.stop, 0)) { const E = TR.Cancelled || Error; throw new E('Stopped.'); }
+          if (o.onProgress) o.onProgress(f);
+          yield;
+        }
+      } finally { if (f !== 2) nat.ldlCancel(st); }
+      if (f < 0) tooBig(this.bytes);
+      const r = nat.ldlResult(st);
+      if (r.minp !== r.minp) fail('The stiffness matrix contains numbers that are not finite.', 'Check material values and element shapes.');
+      if (!this.cz && r.minp < 1e-6) nat.ldlSuspects(st);
+      this._read();
+      this.minPivot = r.minp;
+      if (o.onProgress) o.onProgress(1);
+      this.time = (now() - this.t0) / 1000;
+    }
+    _read() { const r = nat.ldlResult(this.st), g = this.S.perm; this.neg = r.neg; this.redo = !!r.redo; this.tiny = Array.from(r.tiny, (i) => g[i]).sort((a, b) => a - b); }
+    _again() { nat.ldlAgain(this.st, this.P.ptr, this.P.idx, this.a, Int32Array.from(this.tiny)); this._read(); this.redo = false; }
+    _bare(b) { if (this.redo) this._again(); const x = new Float64Array(this.n); nat.ldlSolve(this.st, [b], [x]); return x; }
+    solveMany(bs, o) {
+      if (this.redo) this._again();
+      if (o && o.refine) return bs.map((b) => this.solve(b, null, o));
+      const out = bs.map(() => new Float64Array(this.n));
+      nat.ldlSolve(this.st, bs, out);
+      return out;
+    }
+    _bareZ(br, bi) { const xr = new Float64Array(this.n), xi = new Float64Array(this.n); nat.ldlSolveZ(this.st, br, bi || null, xr, xi); return [xr, xi]; }
+    free() { if (this.st) nat ? nat.ldlFree(this.st) : TR.native.ldlFree(this.st); super.free(); }
+  }
   const total3 = (S) => { let t = 0; for (let e = 0; e < S.ns; e++) { const w = S.fc[e + 1] - S.fc[e], h = w + S.rp[e + 1] - S.rp[e]; t += w * h * h; } return t; };
   /* copy the entries of A into their places in the panels */
   function scatter(S, P, a, sc, L, z, im) {
@@ -864,11 +935,11 @@
       }
     }
   }
-  la.factor = (A, o) => new Factor(A, o);
+  la.factor = (A, o) => (nat ? new NativeFactor(A, o) : new Factor(A, o));
   /* same, but gives way between chunks: await TR.la.factorAsync(A, {tick: ctx.tick, onProgress}) */
   la.factorAsync = async function (A, o) {
     o = Object.assign({ chunk: 6e8 }, o);
-    const F = Object.create(Factor.prototype);
+    const F = Object.create((nat ? NativeFactor : Factor).prototype);
     F.o = o; F.cz = false; F._load(A);
     for (const _ of F._steps()) if (o.tick) await o.tick();
     return F;
@@ -878,8 +949,8 @@
      FC = TR.la.factorC(Ar, Ai); [xr, xi] = FC.solve(br, bi); FC.refactor(Ar, Ai) for the next frequency; FC.free() */
   la.factorC = function (Ar, Ai, o) {
     if (Ai.P !== Ar.P) { const a = la.combine(1, Ar, 0, Ai); Ai = a.P === Ai.P ? Ai : new Matrix(a.P).axpy(1, Ai); Ar = a; }
-    if (!needWasm()) return new RealForm(Ar, Ai, o);
-    const F = new Factor(Ar, o, Ai);
+    if (!nat && !needWasm()) return new RealForm(Ar, Ai, o);
+    const F = nat ? new NativeFactor(Ar, o, Ai) : new Factor(Ar, o, Ai);
     F.solve = function (br, bi, o2) {
       const n = this.n, R = { P: this.P, n, a: this.a }, I = { P: this.P, n, a: this.ai }, t = new Float64Array(n), rr = new Float64Array(n), ri = new Float64Array(n), max = o2 && o2.refine != null ? o2.refine : 2;
       let [xr, xi] = this._bareZ(br, bi), res = NaN;
@@ -957,9 +1028,28 @@
   const icSafe = (A) => { if (stray.length < A.n) stray = new Int32Array(A.n); ns = 0; return ic0(A); };
   const jacobi = (A) => { const d = A instanceof Float64Array ? A : A.diag(), g = d.map((v) => (v ? 1 / Math.abs(v) : 1)); return (r, z) => { for (let i = 0; i < r.length; i++) z[i] = r[i] * g[i]; }; };
 
+  /* all cores: one incomplete factor per core, each on its own slice of the model, plus a small dense problem in which groups of nodes move
+     as rigid bodies; that one ties the slices together. For it the caller passes what TR.gpu.pcg takes too: o.nodes (Int32Array, node of
+     each equation), o.dirs (Uint8Array, 0-2 moves, 3-5 turns) and o.coords (xyz per node). Without them groups only shift.
+     onIter hears of every step, in small batches. */
+  function pcgNative(A, b, o) {
+    const n = b.length, H = handleOf(A.P), tol = o.tol || 1e-8, maxIter = o.maxIter || Math.max(1000, Math.min(20000, n)), x = new Float64Array(n), hist = new Float64Array(200);
+    let res = nat.cgStart(H, A.a, b, o.x0 ? (o.x0 instanceof Float64Array ? o.x0 : Float64Array.from(o.x0)) : null, o.precond === 'jacobi' ? 1 : 0, o.nodes, o.dirs, o.coords), it = 0, batch = 2;
+    if (res < 0) return null;
+    for (let go = true; go && res > tol && it < maxIter;) {
+      const t = now();
+      let k = nat.cgRun(H, Math.min(batch, maxIter - it), tol, hist);
+      if (k < 0) { k = -1 - k; go = false; }
+      for (let i = 0; i < k; i++) { res = hist[i]; it++; if (o.onIter && o.onIter(it, res) === false) go = false; }
+      if (now() - t < 25) batch = Math.min(200, batch * 2); else if (now() - t > 80) batch = Math.max(1, batch >> 1);
+    }
+    nat.cgAnswer(H, x);
+    return { x, iters: it, res, ok: res <= tol };
+  }
   /* conjugate gradients for a positive definite A. precond: 'ic' | 'jacobi' | 'amg' | function(r, z) */
   la.pcg = function (A, b, o) {
     o = o || {};
+    if (nat && A.P && b.length > 3000 && typeof o.precond !== 'function') { const r = pcgNative(A, b, o); if (r) return r; }
     const n = b.length, tol = o.tol || 1e-8, maxIter = o.maxIter || Math.max(1000, Math.min(20000, n)), x = o.x0 ? Float64Array.from(o.x0) : new Float64Array(n);
     const M = typeof o.precond === 'function' ? o.precond : (o.precond !== 'jacobi' && icSafe(A)) || jacobi(A);
     const r = new Float64Array(n), z = new Float64Array(n), q = new Float64Array(n);
@@ -1085,7 +1175,7 @@
     }
     const negAt = F.neg, inner = buckle ? K : M, rhs = buckle && sigma ? K : M;
     const toL = buckle ? (t) => (sigma ? (sigma * t) / (t - 1) : 1 / t) : (t) => sigma + 1 / t;
-    const bs = Math.min(o.block || 4, N), tmp = new Float64Array(N);
+    const bs = Math.min(o.block || (nat ? 8 : 4), N), tmp = new Float64Array(N);
     let goal = nev, mmax = 0, V = [], H = [], nq = 0, seed = 12345;
     const room = () => { mmax = Math.min(N, Math.max(2 * goal + 4 * bs, goal + 32)); };
     room();
@@ -1098,8 +1188,9 @@
       const n0 = Math.sqrt(Math.max(0, dot(w, tmp)));
       let nn = n0;
       for (let pass = 0; pass < 4; pass++) {
-        for (let i = 0; i < V.length; i++) { const d = dot(V[i], tmp); c[i] += d; if (pass) axpy(-d, V[i], w); else coef[i] = d; }
-        if (!pass) for (let i = 0; i < V.length; i++) axpy(-coef[i], V[i], w);
+        if (nat && V.length) { const d = new Float64Array(V.length); nat.mdot(V, tmp, d); nat.maxpy(V, d, -1, w); for (let i = 0; i < d.length; i++) c[i] += d[i]; }
+        else for (let i = 0; i < V.length; i++) { const d = dot(V[i], tmp); c[i] += d; if (pass) axpy(-d, V[i], w); else coef[i] = d; }
+        if (!nat && !pass) for (let i = 0; i < V.length; i++) axpy(-coef[i], V[i], w);
         la.mul(inner, w, tmp);
         const n1 = Math.sqrt(Math.max(0, dot(w, tmp)));
         if (pass && n1 > 0.5 * nn) { nn = n1; break; }
@@ -1144,7 +1235,7 @@
       const th = ord.map((i) => eg.w[i]), rs = ord.map((i) => { let s = 0; for (let r = 0; r < nw.length; r++) { let t = 0; for (let j = 0; j < last.nq; j++) t += (coup[j][r] || 0) * eg.V[(k0 + j) * base + i]; s += t * t; } return Math.sqrt(s); });
       ritz = { th, rs, eg, ord, base, nw };
     };
-    const vectors = (k) => { const { eg, ord, base } = ritz, X = []; for (let q = 0; q < k; q++) { const x = new Float64Array(N); for (let j = 0; j < base; j++) { const c = eg.V[j * base + ord[q]]; if (c) axpy(c, V[j], x); } X.push(x); } return X; };
+    const vectors = (k) => { const { eg, ord, base } = ritz, X = []; if (nat) { const C = new Float64Array(base * k); for (let j = 0; j < base; j++) for (let q = 0; q < k; q++) C[j * k + q] = eg.V[j * base + ord[q]]; for (let q = 0; q < k; q++) X.push(new Float64Array(N)); nat.comb(V.slice(0, base), C, X); return X; } for (let q = 0; q < k; q++) { const x = new Float64Array(N); for (let j = 0; j < base; j++) { const c = eg.V[j * base + ord[q]]; if (c) axpy(c, V[j], x); } X.push(x); } return X; };
     const restart = (keep) => { const X = vectors(keep), th = ritz.th, nw = ritz.nw; V = []; H = []; for (let q = 0; q < keep; q++) { push(X[q]); H[q][q] = th[q]; } for (const w of nw) push(w); nq = nw.length; };
 
     let checked = false, ok = false, muUsed = null;
@@ -1382,4 +1473,13 @@
     for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) T[j * n + i] = Q[i * n + j];
     return sortEig(d, T, n);
   };
+
+  /* the desktop app: Electron gives its workers require(), and the engine lies next to the app (desktop/native/index.js) */
+  if (typeof require === 'function' && typeof process === 'object' && process.versions && (process.versions.electron || process.env.CRIBWORK_NATIVE)) {
+    const path = require('path'), at = [globalThis.CRIBWORK_NATIVE, process.env.CRIBWORK_NATIVE], here = globalThis.TR_JS || globalThis.TR_BASE || '';
+    if (process.resourcesPath) for (const d of ['native', 'app/desktop/native', 'app.asar/desktop/native', 'app.asar.unpacked/desktop/native']) at.push(path.join(process.resourcesPath, d));
+    if (/^file:/.test(here)) at.push(path.join(require('url').fileURLToPath(here), '..', 'desktop', 'native'));
+    for (const d of at) if (d && !TR.native) try { require(path.join(d, 'index.js')).attach(TR); } catch (e) { la.note = String(e); }
+  }
+  if (TR.native) la.use('native');
 })();

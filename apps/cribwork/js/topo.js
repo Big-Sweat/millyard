@@ -178,19 +178,21 @@
     const bytes = blocks.reduce((s, b) => s + b.ne * b.m * b.m * 8, 0), store = bytes < 4e8 ? new Map() : null;
     const eachK = (cb) => { for (const b of blocks) { let S = store && store.get(b); const xe = new Float64Array(3 * b.npe), m2 = b.m * b.m; if (store && !S) { store.set(b, (S = new Float64Array(b.ne * m2))); for (let e = 0; e < b.ne; e++) TR.el.K(b.type, TR.fe.gather(sys.X, b, e, xe), b.mat, sys.elemO(b, e, null), S.subarray(e * m2, (e + 1) * m2)); } const T = S ? null : new Float64Array(m2); for (let e = 0; e < b.ne; e++) cb(b, e, S ? S.subarray(e * m2, (e + 1) * m2) : TR.el.K(b.type, TR.fe.gather(sys.X, b, e, xe), b.mat, sys.elemO(b, e, null), T) || T); } };
     const energies = (us) => { const w = new Float64Array(ne); eachK((b, e, K) => { const m = b.m; let s = 0; for (const u of us) for (let i = 0; i < m; i++) { const a = u[b.dofs[e * m + i]]; if (!a) continue; let r = 0; const q = i * m; for (let j = 0; j < m; j++) r += K[q + j] * u[b.dofs[e * m + j]]; s += a * r; } w[b.e0 + e] = s; }); return w; };
-    sys.assembler(); const est = la.estimate(sys.P), direct = set.solver === 'direct' || (sys.n < 60000 && est.bytes < 6e8) || (est.bytes < 1e9 && est.flops < 6e10); let Fk = null, x0 = F.map(() => null), cg = 0;
-    const solve = (rho) => {
+    sys.assembler(); const card = TR.gpu ? new TR.gpu.Card(set.solver, (t) => sys.warn(t)) : null; let est = null, direct = null; const pick = () => { if (!est) { est = la.estimate(sys.P); direct = set.solver === 'direct' || (sys.n < 60000 && est.bytes < 6e8) || (est.bytes < 1e9 && est.flops < 6e10); } }; let Fk = null, x0 = F.map(() => null), cg = 0;
+    const at = {}; if (TR.gpu) { const m = TR.gpu.map(sys); at.nodes = m.nodes; at.dirs = m.dirs; at.coords = m.coords; } // node and direction of every equation, which the grouped preconditioners use
+    const solve = async (rho) => {
       const sc = new Float64Array(ne).fill(1); for (const e of list) sc[e] = Emin + (1 - Emin) * rho[e] ** pen; const K = sys.Kmat({ scale: sc });
+      if (card && (await card.take(K, TR.gpu.map(sys)))) { const n0 = card.iters, us = []; for (let i = 0; i < F.length; i++) { const u = await card.solve(F[i], { tol: 1e-6, x0: x0[i] || undefined, tick: ctx.tick }); if (!u) break; us.push((x0[i] = u)); } cg += card.iters - n0; if (us.length === F.length) return us; } pick();
       if (direct) { if (Fk) Fk.refactor(K); else Fk = la.factor(K); return F.map((f) => Float64Array.from(Fk.solve(f))); }
-      return F.map((f, i) => { const r = la.pcg(K, f, { tol: 1e-6, maxIter: 3000, x0: x0[i], precond: 'ic' }); cg += r.iters; if (!r.ok && r.res > 1e-3) TR.fail('The equation solver did not settle on the thinned-out part.', 'Keep more material or use a coarser mesh.'); x0[i] = r.x; return r.x; });
+      return F.map((f, i) => { const r = la.pcg(K, f, { tol: 1e-6, maxIter: 3000, x0: x0[i], precond: 'ic', ...at }); cg += r.iters; if (!r.ok && r.res > 1e-3) TR.fail('The equation solver did not settle on the thinned-out part.', 'Keep more material or use a coarser mesh.'); x0[i] = r.x; return r.x; });
     };
 
     let x = new Float64Array(ne); { const free = V0 - Vs; for (const e of list) x[e] = solid[e] ? 1 : Math.max(0.01, (keep * V0 - Vs) / free); }
     const curve = [], volC = [], sets = [], stages = [0, 2, 4, 8, 16]; let stage = 0, beta = stages[0], since = 0, move = 0.2, c0 = 0, last = null, it = 0, still = 0, cFull = 0, q = null;
-    { const u = solve(new Float64Array(ne).fill(1)); cFull = u.reduce((s, v, i) => s + la.dot(v, F[i]), 0); await ctx.tick(); }
+    { const u = await solve(new Float64Array(ne).fill(1)); cFull = u.reduce((s, v, i) => s + la.dot(v, F[i]), 0); await ctx.tick(); }
     const perStage = Math.max(5, Math.floor((iters * 0.6) / (stages.length - 1)));
     for (it = 1; it <= iters; it++) {
-      const xf = filter(x), rho = shape(xf, beta), us = solve(rho); await ctx.tick(); const c = us.reduce((s, v, i) => s + la.dot(v, F[i]), 0), w = energies(us.map((v) => sys.expand(v))); if (it === 1) c0 = c; if (!isFinite(c)) TR.fail('The optimization broke down: the part came apart.', 'Keep more material or use a finer mesh.');
+      const xf = filter(x), rho = shape(xf, beta), us = await solve(rho); await ctx.tick(); const c = us.reduce((s, v, i) => s + la.dot(v, F[i]), 0), w = energies(us.map((v) => sys.expand(v))); if (it === 1) c0 = c; if (!isFinite(c)) TR.fail('The optimization broke down: the part came apart.', 'Keep more material or use a finer mesh.');
       let vol1 = 0; for (const e of list) vol1 += rho[e] * vol[e]; curve.push([it, c / cFull]); volC.push([it, vol1 / V0]); q = { rho, us, c, v: vol1 / V0 };
       ctx.progress({ phase: 'Optimizing', pct: 0.05 + (0.95 * it) / iters, text: 'Round ' + it + ', ' + ((100 * vol1) / V0).toFixed(1) + '% of the material, ' + (c / cFull).toFixed(3) + ' times the compliance of the full part', series: { 'Compliance against full part': curve, 'Material kept': volC } });
       if (it === 1 || it % Math.max(1, Math.round(iters / 8)) === 0) { const s = sys.split(sys.expand(us[0])); sets.push({ label: 'Round ' + it, t: it, factor: it, u: s.u, rot: s.rot, dens: Float64Array.from(rho), sig: null }); }
@@ -201,11 +203,11 @@
       let ch = 0; for (const e of list) ch = Math.max(ch, Math.abs(nx[e] - x[e])); x = nx; since++; const rel = last ? Math.abs(c - last) / last : 1; last = c;
       if (stage < stages.length - 1 ? since >= perStage || (since > 6 && (ch < 0.02 || rel < 1e-3)) : (since > 8 && ch < 0.01) || (rel < 3e-4 && ++still > 4)) { if (stage === stages.length - 1) break; stage++; beta = stages[stage]; since = 0; still = 0; last = null; move = Math.max(0.1, move * 0.85); }
     }
-    if (it > iters) it = iters; if (Fk) Fk.free();
+    if (it > iters) it = iters; if (Fk) Fk.free(); if (card) card.free();
     const s = sys.split(sys.expand(q.us[0])), grey = list.reduce((a, e) => a + 4 * q.rho[e] * (1 - q.rho[e]) * vol[e], 0) / V0; if (!sets.length || sets[sets.length - 1].t !== it) sets.push({ label: 'Round ' + it, t: it, factor: it, u: s.u, rot: s.rot, dens: Float64Array.from(q.rho), sig: null });
     if (grey > 0.15) sys.warn('Many elements ended half full (' + (100 * grey).toFixed(0) + ' percent grey). More rounds or a finer mesh give a clearer layout.');
     log.push(sys.n + ' unknowns, ' + nd + ' elements in the design', it + ' rounds, ' + (100 * q.v).toFixed(1) + ' percent of the material kept', 'Compliance is ' + (q.c / cFull).toFixed(3) + ' times that of the full part'); if (F.length > 1) log.push(F.length + ' load cases added together');
     ctx.progress({ phase: 'Done', pct: 1, text: log[1] });
-    return { analysis: an.id, type: 'topo', ok: true, sets, dens: Float64Array.from(q.rho), warnings: sys.warnings, log, curve: { compliance: curve, volume: volC }, conv: {}, stats: { eqs: sys.n, nnz: sys.P.nnz, method: direct ? 'direct' : 'iterative', iters: it, cg, compliance: q.c, full: cFull, volume: q.v, grey, rmin, time: (globalThis.performance ? performance.now() : Date.now()) / 1000 - t0 } };
+    return { analysis: an.id, type: 'topo', ok: true, sets, dens: Float64Array.from(q.rho), warnings: sys.warnings, log, curve: { compliance: curve, volume: volC }, conv: {}, stats: { eqs: sys.n, nnz: sys.P.nnz, method: card && card.used ? 'graphics card' : direct ? 'direct' : 'iterative', iters: it, cg, compliance: q.c, full: cFull, volume: q.v, grey, rmin, time: (globalThis.performance ? performance.now() : Date.now()) / 1000 - t0 } };
   };
 })();

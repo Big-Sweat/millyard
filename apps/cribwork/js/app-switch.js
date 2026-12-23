@@ -307,6 +307,11 @@
     };
     addEventListener('keydown', on, true); setTimeout(() => addEventListener('pointerdown', end, true));
   }
+  /* The test itself runs in the worker (js/speed.js). Shown: how many equations a second each engine gets through on the larger block. */
+  if (!TR.speedTest) TR.speedTest = async (o) => {
+    const { rows } = await app.rpc('speed', { opts: { tests: ['iterative'] } }, o && o.progress), big = rows.filter((r) => r.model === 'large' && r.seconds), at = (e) => { const r = big.find((x) => x.engine === e); return r ? { value: r.eqs / r.seconds / 1000, cores: r.engine === 'native' ? r.threads : 0 } : null; };
+    return { one: at('wasm'), all: at('native'), gpu: at('gpu'), unit: 'thousand equations/s' };
+  };
   /* js/speed.js gives {one, all, gpu} or a list; each entry a number or {value, unit, label, cores, name} */
   function speedBox() {
     const out = h('div', { class: 'speed' }), go = ui.button({ label: 'Test the speed', icon: 'play', onClick: async () => {

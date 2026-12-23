@@ -23,30 +23,42 @@
 
   /* ================================================================ choosing and running the equation solver */
   const LIMIT = { bytes: 1.3e9, flops: 1.2e12 }; // beyond this a direct factor is too big or too slow for a browser tab
+  /* the desktop engine has all cores and the computer's memory to work with, so there a direct factor stays the better choice for longer */
+  const limits = () => (TR.la.backend === 'native' ? { bytes: 0.55 * TR.la.maxBytes, flops: 1.2e12 * Math.min(12, 3 * TR.la.threads()), hard: TR.la.maxBytes, spare: 0.7 * TR.la.maxBytes } : { bytes: LIMIT.bytes, flops: LIMIT.flops, hard: 2.6e9, spare: 2.2e9 });
   class Solver {
     constructor(want, log) { this.want = want || 'auto'; this.log = log; this.F = null; this.P = null; this.iters = 0; this.nnz = 0; }
     pick(A) {
-      if (A.P === this.P) return; if (this.F) { this.F.free(); this.F = null; } this.P = A.P; const e = TR.la.estimate(A.P); this.est = e; this.nnz = A.P.nnz;
-      this.direct = this.want === 'direct' || (this.want !== 'iterative' && (A.P.n < 60000 || (e.bytes < LIMIT.bytes && e.flops < LIMIT.flops)));
-      if (this.want === 'direct' && e.bytes > 2.6e9) TR.fail(`The direct solver would need about ${(e.bytes / 1e9).toFixed(1)} GB for this model.`, 'Use the iterative solver, a coarser mesh, or linear elements.');
+      if (A.P === this.P) return; if (this.F) { this.F.free(); this.F = null; } this.P = A.P; const e = TR.la.estimate(A.P), lim = limits(); this.est = e; this.nnz = A.P.nnz;
+      this.direct = this.want === 'direct' || (this.want !== 'iterative' && (A.P.n < 60000 || (e.bytes < lim.bytes && e.flops < lim.flops)));
+      if (this.want === 'direct' && e.bytes > lim.hard) TR.fail(`The direct solver would need about ${(e.bytes / 1e9).toFixed(1)} GB for this model.`, 'Use the iterative solver, a coarser mesh, or linear elements.');
       this.method = this.direct ? 'direct (sparse)' : 'iterative (conjugate gradients)';
     }
+    /* set and solve with the graphics card in front: it is asked first, and whatever it can't or shouldn't do goes the usual way. sys names the node behind each equation. */
+    async load(A, sys, o) {
+      this.A = A; this.sys = sys; if (TR.gpu && !this.card) this.card = new TR.gpu.Card(this.want, (t) => (sys.warn ? sys.warn(t) : this.log && this.log.push(t)));
+      if (this.card && (await this.card.take(A, TR.gpu.map(sys)))) { this.nnz = A.P.nnz; this.direct = false; this.method = 'graphics card (multigrid conjugate gradients)'; return this; } if (this.method && this.method[0] === 'g') this.P = null; return this.set(A, o);
+    }
+    async run(b, o) {
+      if (this.card && this.card.on) { const n0 = this.card.iters, x = await this.card.solve(b, Object.assign({ tol: 1e-8 }, o)); this.iters += this.card.iters - n0; if (x) return x; this.P = null; this.set(this.A); } return this.solve(b, o);
+    }
+    /* which node every equation belongs to: with it the grouped preconditioners carry turning as well as shifting, which halves the iterations */
+    where(n) { const m = this.sys && TR.gpu && TR.gpu.map(this.sys); return m && m.nodes.length === n ? { nodes: m.nodes, dirs: m.dirs, coords: m.coords } : null; }
     set(A, o) { this.pick(A); this.A = A; if (this.direct) { this.pc = null; if (this.F) this.F.refactor(A); else this.F = TR.la.factor(A, o); } return this; }
     solve(b, o) {
       o = o || {}; const n = b.length;
       if (o.anti) { // unsymmetric tangent: the symmetric half makes a very good preconditioner
         const A = this.A, mul = (x, y) => { TR.la.mul(A, x, y); o.anti(x, y); return y; };
-        const pre = this.direct ? (r, z) => { z.set(this.F.solve(r)); } : (r, z) => { z.set(TR.la.pcg(A, r, { tol: 1e-3, maxIter: 400 }).x); };
+        const pre = this.direct ? (r, z) => { z.set(this.F.solve(r)); } : (r, z) => { z.set(TR.la.pcg(A, r, { tol: 1e-3, maxIter: 400, ...this.where(r.length) }).x); };
         let R = TR.la.gmres(mul, b, { tol: o.tol || 1e-8, maxIter: 80, precond: pre, restart: 40 }); if (!R.ok && R.res > 1e-3) R = TR.la.bicgstab(mul, b, { tol: 1e-6, maxIter: 80, precond: pre, x0: R.x }); this.iters += R.iters; if (R.ok || R.res < 1e-2) return R.x; // else fall back on the symmetric half
       }
       if (this.direct) return this.F.solve(b);
       if (!n || !norm(b)) return new Float64Array(n);
-      let R = TR.la.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'ic', x0: o.x0, onIter: o.onIter }); this.iters += R.iters; if (R.ok) return R.x;
-      R = TR.la.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'amg', x0: R.res < 1 ? R.x : undefined, onIter: o.onIter }); this.iters += R.iters; if (R.ok || R.res < 1e-6) return R.x;
-      if (this.est.bytes < 2.2e9) { if (this.log) this.log.push(`The iterative solver stalled at ${R.res.toExponential(1)}, so the direct solver took over.`); this.direct = true; this.method = 'direct (sparse)'; this.set(this.A); return this.F.solve(b); }
+      let R = TR.la.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'ic', x0: o.x0, onIter: o.onIter, ...this.where(n) }); this.iters += R.iters; if (R.ok) return R.x;
+      R = TR.la.pcg(this.A, b, { tol: o.tol || 1e-8, precond: 'amg', x0: R.res < 1 ? R.x : undefined, onIter: o.onIter, ...this.where(n) }); this.iters += R.iters; if (R.ok || R.res < 1e-6) return R.x;
+      if (this.est.bytes < limits().spare) { if (this.log) this.log.push(`The iterative solver stalled at ${R.res.toExponential(1)}, so the direct solver took over.`); this.direct = true; this.method = 'direct (sparse)'; this.set(this.A); return this.F.solve(b); }
       TR.fail(`The iterative solver stopped at a relative error of ${R.res.toExponential(1)}.`, 'Badly shaped elements, very thin parts or a part that is barely held slow it down. Refine the mesh there or switch to the direct solver.');
     }
-    free() { if (this.F) this.F.free(); this.F = null; }
+    free() { if (this.F) this.F.free(); this.F = null; if (this.card) this.card.free(); }
   }
   ST.Solver = Solver;
 
@@ -115,11 +127,11 @@
       if (k === 1 && j === 1 && sys.bolts.length && sys.lockBolts(u)) { A = null; log.push('Bolts were locked at the length they had after step 1.'); }
       if (!A || reK) {
         ctx.progress({ phase: 'matrix', pct: 0.1, text: `Building ${sys.n.toLocaleString('en-US')} equations` }); await ctx.tick();
-        A = sys.Kmat({ t }); S.pick(A); ctx.progress({ phase: 'factor', pct: 0.35, text: S.direct ? 'Factorising' : 'Solving by iteration' }); await ctx.tick(); S.set(A, { onProgress: (p) => ctx.progress({ phase: 'factor', pct: 0.35 + 0.35 * p }) });
+        A = sys.Kmat({ t }); ctx.progress({ phase: 'factor', pct: 0.35, text: 'Preparing the equation solver' }); await ctx.tick(); await S.load(A, sys, { onProgress: (p) => ctx.progress({ phase: 'factor', pct: 0.35 + 0.35 * p }) });
       }
       const full = sys.loadFull(t, { ramp }), g = sys.g(t, { ramp }); if (sys.relief) relieve(sys, full, res);
       const rhsF = Float64Array.from(full); let gmax = 0; if (g.any) { const kg = sys.Kmul(g); for (let i = 0; i < rhsF.length; i++) rhsF[i] -= kg[i]; gmax = amax(g); }
-      const b = sys.reduce(rhsF); const q = S.solve(b, { onIter: iterTalk(ctx) });
+      const b = sys.reduce(rhsF); const q = await S.run(b, { onIter: iterTalk(ctx), tick: ctx.tick });
       u = sys.addT(q, Float64Array.from(g)); await ctx.tick();
       const ku = sys.Kmul(u), resid = new Float64Array(sys.nf); for (let i = 0; i < resid.length; i++) resid[i] = ku[i] - full[i];
       if (sys.weakVal) for (let d = 0; d < sys.off[sys.nn]; d++) { const e = sys.eqOf[d]; if (e >= 0 && d - sys.off[sys.dofNode[d]] < 3) resid[d] += sys.weakVal * q[e]; }
@@ -227,6 +239,8 @@
       const ue = new Float64Array(12); for (let i = 0; i < 12; i++) ue[i] = u[x.dofs[i]]; const n = TR.el.ns('beam2'), fe = new Float64Array(12), Ke = want ? new Float64Array(144) : null; if (!x.h) { x.h = new Float64Array(n); TR.el.init('beam2', x.mat, x.h); x.h1 = new Float64Array(n); }
       TR.el.nl('beam2', x.xe, ue, x.h, x.h1, x.mat, Object.assign({}, x.o, { large: true }), fe, Ke); for (let i = 0; i < 12; i++) f[x.dofs[i]] += fe[i]; if (want) { asm.add(A, k, e, Ke, 1); if (times) times(Ke, x.dofs, 0, 12); }
     }
+    /* the same with the graphics card allowed. Friction makes the tangent unsymmetric, and that stays on the processor. */
+    async run(b, o) { if (this.anti.length) return this.solve(b, o); await this.S.load(this.A, this.sys); return this.S.run(b, o); }
     solve(b, o) {
       const sys = this.sys, L = this.anti; this.S.set(this.A); let anti = null;
       if (L.length) { const xf = new Float64Array(sys.nf), yf = new Float64Array(sys.nf); anti = (x, y) => { xf.fill(0); yf.fill(0); sys.addT(x, xf); for (let q = 0; q < L.length; q += 2) { const d = L[q], K = L[q + 1], m = d.length; for (let i = 0; i < m; i++) if (d[i] >= 0) { let s = 0; for (let j = 0; j < m; j++) if (d[j] >= 0) s += K[i * m + j] * xf[d[j]]; yf[d[i]] += s; } } const r = sys.reduce(yf); for (let i = 0; i < r.length; i++) y[i] += r[i]; }; }
@@ -258,7 +272,7 @@
         if (t + dt > ends[k] - 1e-6 * span) dt = ends[k] - t; else if (t + 2 * dt > ends[k] && t + dt < ends[k]) dt = Math.min(dt, (ends[k] - t) / 2 + 1e-12 * span);
         const t1 = t + dt, ramp = k ? 1 : t1 / ends[0]; M.step(t1, ramp, dt / span); let uu = Float64Array.from(u), it = 0, good = false, r0 = 0, best = Infinity, worse = 0, aug = 0, du = 0, e0 = 0, refIt = 0, bad = ''; const dSub = new Float64Array(sys.nf);
         M.prime = !!M.weak && !sub; const begun = M.eval(uu, { K: true }); M.prime = false; if (!begun) { bad = 'an element turned inside out'; } else for (it = 1; it <= maxIt; it++) {
-          await ctx.tick(); total++; let dq; try { dq = M.solve(M.rhs); } catch (e) { if (e.cancelled) throw e; bad = e.message; break; }
+          await ctx.tick(); total++; let dq; try { dq = await M.run(M.rhs, { tick: ctx.tick }); } catch (e) { if (e.cancelled) throw e; bad = e.message; break; }
           if (!dq || !isFinite(dq[0]) || !isFinite(norm(dq))) { bad = 'the equations became singular'; break; }
           const step = sys.addT(dq, Float64Array.from(M.gd)); e0 = Math.abs(dot(dq, M.rhs)); const first = it === 1, r1 = norm(M.r);
           if (amax(step) > 50 * size) { bad = 'part of the model flew off'; break; }
