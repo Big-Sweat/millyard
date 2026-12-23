@@ -1254,7 +1254,7 @@
       notes.push(
         'The file marks repeating boundaries (' +
           list(pl.map(q => nm(q[1]) + ' and ' + nm(q[2]))) +
-          '). Join them with "Pair periodic boundaries" if you want that.',
+          '). To join them, use Make Periodic under Geometry and Mesh.',
       );
     }
     return mesh;
@@ -1611,7 +1611,7 @@
     const lone = Object.values(perZones).map(z => z.name);
     if (lone.length)
       notes.push(
-        'Repeating boundaries without their partner list were left as walls: ' + list(lone) + '. Join them with "Pair periodic boundaries".',
+        'Repeating boundaries without their partner list were left as walls: ' + list(lone) + '. To join them, use Make Periodic under Geometry and Mesh.',
       );
     if (!dim) dim = faces.every(F => F.off[1] === 2) ? 2 : 3;
     return finish({
@@ -1988,7 +1988,7 @@
         ? 'The wedge-shaped mesh was turned back into an axisymmetric one, with the axis on y = 0.'
         : 'The one-cell-thick mesh was turned back into a 2D one.',
     );
-    if ((raw.pairs || []).length) notes.push('Its repeating boundaries were left separate: join them with "Pair periodic boundaries".');
+    if ((raw.pairs || []).length) notes.push('Its repeating boundaries were left separate. To join them, use Make Periodic under Geometry and Mesh.');
     return fromElements(
       2,
       nodes,
@@ -2053,7 +2053,7 @@
   }
   // boundary pieces in a VTK file carry their name through a whole-number column such as "CellEntityIds"
   const TAGNAME =
-    /^(gmsh:physical|cellentityids|boundary[_ -]?(id|marker)?s?|patch(id)?s?|marker|zone(_?id)?|region(_?id)?|material(_?ids?)?|physical.*|tag|medit:ref|rillwork_zone)$/i;
+    /^(gmsh:physical|cellentityids|boundary[_ -]?(id|marker)?s?|patch(id)?s?|marker|zone(_?id)?|region(_?id)?|material(_?ids?)?|physical.*|tag|medit:ref|millrace_zone)$/i;
   function vtkMesh(nodes, types, off, conn, streams, cell, node, info, own) {
     const E = new Elements(types.length),
       ne = types.length,
@@ -2434,10 +2434,10 @@
     // our own files keep the boundary names beside the grid
     let own = null;
     const fd = [...file.kids, ...grid.kids].filter(k => k.tag === 'FieldData').flatMap(k => k.kids),
-      mine = fd.find(k => k.at.Name === 'rillwork_zones');
+      mine = fd.find(k => k.at.Name === 'millrace_zones');
     if (mine) {
       own = JSON.parse(utf8(Uint8Array.from(await read(mine))));
-      const q = fd.find(k => k.at.Name === 'rillwork_faces');
+      const q = fd.find(k => k.at.Name === 'millrace_faces');
       own.faces = q ? await read(q) : null;
     }
     for (const pc of pieces) {
@@ -2670,9 +2670,13 @@
   };
   I.cgns = no('CGNS', 'Convert the mesh to Gmsh, SU2 or a text .msh first.');
   I.h5 = no('HDF5 mesh', 'Save the mesh as a text (ASCII) .msh, or as Gmsh, SU2 or OpenFOAM.');
-  I.dat = no('Data', 'To compare with measured or computed values, open Results, Compare with data, and paste the columns there.');
+  I.dat = no('Data', 'To compare with measured or computed values, open XY Plot under Results and paste the columns there.');
   // solid parts: the heat add-on keeps the surface between fluid and solid as two walls joined by heat, in imported meshes too
-  const parts = m => (MR.splitSolids && m && m.cellZones ? MR.splitSolids(m) : m);
+  const parts = m => {
+    if (!MR.splitSolids || !m || !m.cellZones) return m;
+    if (m.cellZones.length > 1 && !m.cellZones.some(z => z.type === 'solid') && m.notes && !m.typed) m.notes.push('Every cell zone was read as fluid. If one of them is a solid part, set its Type under Cell Zone Conditions.');
+    return MR.splitSolids(m);
+  };
   for (const k of ['msh', 'su2', 'vtk', 'vtu', 'zip', 'tar', 'tgz', 'gz', 'cas', 'foam']) {
     const read = I[k];
     I[k] = (...a) => {
@@ -3342,8 +3346,8 @@
       s += '<FieldData>\n';
       if (time !== undefined) s += '<DataArray type="Float64" Name="TimeValue" NumberOfTuples="1" format="ascii">' + time + '</DataArray>\n';
       if (own) {
-        arr('rillwork_zones', 1, enc.encode(JSON.stringify(own.info)), true);
-        if (own.faces) arr('rillwork_faces', 1, own.faces, true);
+        arr('millrace_zones', 1, enc.encode(JSON.stringify(own.info)), true);
+        if (own.faces) arr('millrace_faces', 1, own.faces, true);
       }
       s += '</FieldData>\n';
     }
@@ -3382,7 +3386,7 @@
         for (let k = m.fOff[f]; k < m.fOff[f + 1]; k++) F.push(m.fN[k]);
       }
     });
-    const cell = [{ name: 'rillwork_zone', n: 1, data: Int32Array.from(m.cellZone) }];
+    const cell = [{ name: 'millrace_zone', n: 1, data: Int32Array.from(m.cellZone) }];
     return buf(vtu({ points: m.nodes, ...E, cell, own: { info: { zones, cellZones: m.cellZones, axi: !!m.axi }, faces: F.done() } }));
   }
 
@@ -3403,9 +3407,10 @@
       seen.add(f.id);
       out.push({ id: f.id, label: f.label || f.id, unit: f.unit || '', wall: WALLONLY.has(f.id) || !!f.wall });
     };
-    const known = [...((MR.schema && MR.schema.fields) || []), ...(MR.schemaExt || []).flatMap(x => x.results || [])];
-    if (known.length) known.forEach(add);
-    else {
+    const own = (MR.schema && MR.schema.fields) || [];
+    own.forEach(add);
+    if (!own.length) {
+      // without the settings lists: the solver's own fields, by name
       const M = setup.models || {},
         vm = M.visc,
         t = !['laminar', 'inviscid', undefined].includes(vm),
@@ -3430,6 +3435,7 @@
       ])
         on(i, u, i !== 'wall-heat-flux' || M.energy, true);
     }
+    for (const x of MR.schemaExt || []) (x.results || []).forEach(add);
     return out;
   }
   const VEL = /^([xyz])-velocity$/;
@@ -3766,7 +3772,7 @@
      options: what a dialog can offer, as schema fields ('fields' and 'zones' are lists of names). */
   const X = (MR.exporters = MR.exporters || {}),
     oFields = { path: 'fields', label: 'Fields', type: 'fields', help: 'Leave empty for the usual ones.' },
-    oZones = { path: 'zones', label: 'Boundaries', type: 'zones', help: 'Leave empty for all.' };
+    oZones = { path: 'zones', label: 'Boundary Zones', type: 'zones', help: 'Leave empty for all.' };
   Object.assign(X, {
     msh: {
       label: 'Mesh with numbered sections (.msh)',

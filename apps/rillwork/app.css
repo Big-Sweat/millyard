@@ -10,7 +10,7 @@
   --river-ink: light-dark(#ffffff, #06191b);
   --bar: light-dark(#0e5a5e, #0a2e32);
   --bar-ink: #ffffff;
-  --bar-dim: rgb(255 255 255 / 0.74);
+  --bar-dim: rgb(255 255 255 / 0.9);
   --bar-field: rgb(255 255 255 / 0.13);
   --bar-line: rgb(255 255 255 / 0.26);
   --spark: light-dark(#d9382f, #ff6a5c);
@@ -267,7 +267,7 @@ body.running #wheel .turn {
   background: #e3f1f0;
 }
 body.running #b-run {
-  background: #e8443a;
+  background: #cf2f25;
   color: #ffffff;
 }
 @media (pointer: coarse) {
@@ -283,8 +283,28 @@ body.running #b-run {
 /* ---------- frame ---------- */
 #work {
   display: grid;
-  grid-template-columns: 246px 340px minmax(0, 1fr);
+  grid-template-columns: 246px var(--page, 340px) minmax(0, 1fr);
+  position: relative;
   min-height: 0;
+}
+/* the edge between the page and the picture */
+#page-size {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  left: calc(246px + var(--page, 340px) - 5px);
+  width: 9px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+#page-size:hover,
+#page-size:focus-visible {
+  outline: none;
+  background: linear-gradient(90deg, transparent 3px, var(--river) 3px 6px, transparent 6px);
+}
+body.wide #page-size {
+  display: none;
 }
 /* add-on pages that ask for room get it, with the picture still beside them */
 body.wide #work {
@@ -634,6 +654,7 @@ select.in {
   color: var(--river-ink);
 }
 .btn:disabled,
+#b-run:disabled,
 .bar-btn:disabled {
   opacity: 0.45;
   cursor: default;
@@ -660,6 +681,7 @@ select.in {
 }
 .seg {
   display: flex;
+  flex: 1;
   padding: 2px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -847,6 +869,16 @@ input[type='range'] {
 #tabs button:focus-visible {
   outline-offset: -3px;
 }
+#tabs #b-split {
+  order: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: 4px;
+}
+#tabs #b-split[aria-pressed='true'] {
+  color: var(--river);
+}
 #tab-note {
   margin-inline-start: auto;
   align-self: center;
@@ -865,6 +897,28 @@ input[type='range'] {
   position: absolute;
   inset: 0;
   display: grid;
+}
+/* the picture and a chart side by side, or one over the other where there is more height than width */
+#panes.two {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+#panes.two.over {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+}
+#panes.two > .pane {
+  position: relative;
+  inset: auto;
+  min-width: 0;
+  min-height: 0;
+}
+#panes.two > .chart-pane {
+  border-inline-start: 1px solid var(--line);
+}
+#panes.two.over > .chart-pane {
+  border-inline-start: 0;
+  border-top: 1px solid var(--line);
 }
 #pane-graphics {
   grid-template-columns: auto minmax(0, 1fr);
@@ -943,6 +997,33 @@ input[type='range'] {
 }
 #viewtools button:focus-visible {
   outline-offset: -2px;
+}
+/* color keys of vectors, pathlines and iso-surfaces */
+#keys {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: grid;
+  gap: 6px;
+  max-width: min(260px, calc(100% - 90px));
+  pointer-events: none;
+}
+#keys .key1 {
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  font: 13px/1.3 var(--tight);
+}
+#keys i {
+  display: block;
+  height: 10px;
+  margin: 3px 0 1px;
+  border: 1px solid color-mix(in srgb, var(--ink) 45%, transparent);
+}
+#keys .key1 div {
+  display: flex;
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
 }
 #hover {
   position: absolute;
@@ -1269,6 +1350,17 @@ input[type='range'] {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* the numbers of a run */
+#log .its {
+  margin: 2px 0;
+  overflow-x: auto;
+  white-space: pre;
+  font-variant-numeric: tabular-nums;
+}
+#log .its b {
+  color: var(--dim);
+  font-weight: 600;
+}
 #log .cmd {
   color: var(--dim);
 }
@@ -1565,6 +1657,7 @@ dialog::backdrop {
   z-index: 80;
   left: 50%;
   bottom: 28px;
+  width: max-content;
   max-width: min(520px, calc(100vw - 32px));
   padding: 9px 16px;
   border-radius: 8px;
@@ -1572,6 +1665,7 @@ dialog::backdrop {
   color: var(--bg);
   transform: translateX(-50%);
   box-shadow: var(--shadow);
+  white-space: pre-wrap;
 }
 #scrim {
   position: fixed;
@@ -1594,7 +1688,10 @@ dialog::backdrop {
     padding: 0;
   }
   #work {
-    grid-template-columns: 222px 312px minmax(0, 1fr);
+    grid-template-columns: 222px var(--page, 312px) minmax(0, 1fr);
+  }
+  #page-size {
+    left: calc(222px + var(--page, 312px) - 5px);
   }
   body.wide #work {
     grid-template-columns: 222px minmax(320px, 58fr) minmax(280px, 42fr);
@@ -1616,6 +1713,10 @@ dialog::backdrop {
   }
   #work {
     grid-template-columns: 300px minmax(0, 1fr);
+  }
+  #page-size,
+  #tabs #b-split {
+    display: none;
   }
   body.wide #work {
     grid-template-columns: minmax(300px, 60fr) minmax(0, 40fr);
@@ -1684,7 +1785,7 @@ dialog::backdrop {
     padding: 0 6px;
   }
   #legend {
-    width: 62px;
+    width: 76px;
   }
   #legend .bar {
     inset: 54px 0 20px 6px;
@@ -1696,8 +1797,9 @@ dialog::backdrop {
     inset-inline-start: 17px;
   }
   #legend .num {
-    left: 12px;
-    width: 50px;
+    left: 11px;
+    width: 66px;
+    padding: 0 2px;
     height: 24px;
     font-size: 13px;
   }
@@ -1792,5 +1894,55 @@ dialog::backdrop {
   }
   .sheet {
     padding-inline: 14px;
+  }
+}
+
+/* a chart's newest value, and what can be done with it */
+.chart .key .now {
+  color: var(--river);
+  font-variant-numeric: tabular-nums;
+}
+.chart .key .acts {
+  display: inline-flex;
+  gap: 2px;
+  margin-inline-start: auto;
+}
+
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.skip {
+  position: fixed;
+  z-index: 90;
+  top: 6px;
+  left: 6px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--bg);
+  transform: translateY(-60px);
+}
+.skip:focus {
+  transform: none;
+}
+#panel:focus {
+  outline: none;
+}
+.in::placeholder,
+textarea::placeholder {
+  color: var(--dim);
+  opacity: 1;
+}
+/* the sketch table: the edge's type is the part to read */
+.table td select.in {
+  min-width: 118px;
+}
+@media (max-width: 639px) {
+  #toast {
+    bottom: 76px;
   }
 }

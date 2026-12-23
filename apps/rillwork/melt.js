@@ -177,12 +177,18 @@
       if (m.preset && m.preset !== 'custom' && m.filled !== m.preset && PRESETS[m.preset]) {
         const own = { ...m };
         MR.applyMeltPreset(S.s_, m.preset);
-        for (const k in own) if (k !== 'filled' && k !== 'preset' && !(k in PRESETS[m.preset]) && k !== 'water') S.s_.melt[k] = own[k];
+        for (const k in own) if (k !== 'filled' && k !== 'preset' && k !== 'water' && (!(k in PRESETS[m.preset]) || own[k] !== DEFAULTS[k])) S.s_.melt[k] = own[k]; // values given beside the name win
         const g = S.s_.general.gravity;
         S.grav = g.some(v => v) && S.s_.material.density !== 'constant' ? g : null;
       }
       S.s_.models.energy = true;
       settings(S);
+    },
+    before(S) {
+      if (S.s_.species && S.s_.species.on) throw Error('Freezing and melting follows one material, not a mixture of gases. Switch one of them off.');
+    },
+    reset(S) {
+      if (S.melt_) S.melt_.live = null;
     },
     init(S) {
       const m = settings(S),
@@ -453,7 +459,7 @@
             options: Object.entries(PRESETS)
               .map(([k, p]) => [k, p.name])
               .concat([['custom', 'Your own values']]),
-            help: 'Sets the liquid under Material and the solid here.',
+            help: 'Sets the liquid under Materials and the solid here.',
             apply: fill,
           }),
           ...Object.entries(PRESETS).map(([k, p]) => ({
@@ -474,12 +480,12 @@
           F('melt.water', 'Water density curve', 'bool', {
             def: false,
             show: s => on(s) && val(s, 'preset') === 'ice',
-            help: 'Fresh water is heaviest at 4 °C, so melt colder than that rises. Replaces the density choice under Material.',
+            help: 'Fresh water is heaviest at 4 °C, so melt colder than that rises. Replaces the density choice under Materials.',
           }),
           F('melt.T0', 'Starting temperature', 'expr', {
             unit: 'K',
             opt: true,
-            help: 'A number or a formula in x, y and z. Decides what starts solid. Empty keeps the temperature from Initialize.',
+            help: 'A number or a formula in x, y and z. Decides what starts solid. Empty keeps the temperature from Initialization.',
           }),
           F('melt.start', 'Exactly at the melting point', 'select', {
             def: DEFAULTS.start,

@@ -1981,6 +1981,7 @@
       else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'selected' || k === 'open') e[k] = v;
       else e.setAttribute(k, v === true ? '' : v);
     }
+    if (MR.named) kids = MR.named(tag, kids, props);
     e.append(...kids.flat(9).filter(k => k !== null && k !== undefined && k !== false && k !== ''));
     return e;
   };
@@ -2011,7 +2012,7 @@
       .trim()
       .replace(/\s+/g, '-')
       .toLowerCase()
-      .slice(0, 60) || 'rillwork';
+      .slice(0, 60) || 'millrace';
   const CSS = `
 .mv,.mv-stage{font:500 14px/1.45 Barlow,system-ui,sans-serif;color:var(--ink,#10211f)}
 .mv *,.mv-stage *{box-sizing:border-box;min-width:0}
@@ -2448,7 +2449,7 @@
         'div',
         { class: 'mv-foot' },
         tick('Move together', true, v => ((link = v), v && follow(0))),
-        tick('Same colours', true, v => ((share = v), draw())),
+        tick('Same colors', true, v => ((share = v), draw())),
         dBox,
       ),
     );
@@ -2495,7 +2496,7 @@
       });
       busy = false;
       if (aim && link) follow(0);
-      note.textContent = q.a.fieldId !== q.R.fieldId && !q.diff ? 'Different fields, so each side keeps its own colours.' : '';
+      note.textContent = q.a.fieldId !== q.R.fieldId && !q.diff ? 'Different fields, so each side keeps its own colors.' : '';
     }
     let pop = null;
     function popover() {
@@ -2710,7 +2711,7 @@
           ),
         ),
         F(
-          'Colour bar',
+          'Color scale',
           pickOne(
             id + 'b',
             [
@@ -2925,7 +2926,7 @@
         lenBox,
         F('Repeat', reps),
         F(
-          'Colour bar',
+          'Color scale',
           pickOne(
             id + 'b',
             [
@@ -2964,7 +2965,7 @@
   }
 
   /* ========== 11. scenes ========== */
-  const KEY = 'rillwork.scenes';
+  const KEY = 'millrace.scenes';
   const plain = v => {
     try {
       return JSON.parse(JSON.stringify(v));
@@ -3250,7 +3251,7 @@
         h(
           'section',
           {},
-          h('p', {}, 'A scene remembers the camera, field, colours and layers, together with the result on screen.'),
+          h('p', {}, 'A scene remembers the camera, field, colors and layers, together with the result on screen.'),
           h('div', { class: 'mv-row', style: 'grid-template-columns:minmax(0,1fr) auto' }, F('Name', name), add),
           note,
         ),
@@ -3485,7 +3486,7 @@
       const words = {
         streaks: 'Streaks travel along the streamlines at the speed of the flow. The clip repeats without a jump.',
         turn: 'The camera circles the part once.',
-        plane: 'A plane slides through the domain, coloured by the field on screen.',
+        plane: 'A plane slides through the domain, colored by the field on screen.',
         iso: 'The value climbs from low to high and shows where the flow takes it.',
         path: 'The camera glides from scene to scene, in the order of the list.',
       };
@@ -3497,7 +3498,7 @@
             'Start from',
             pickOne(
               'mv-from',
-              [...(have.length ? [['', 'Streamlines on screen']] : []), ...zones.map(z => [z.name, z.name])],
+              [...(have.length ? [['', 'Pathlines on Screen']] : []), ...zones.map(z => [z.name, z.name])],
               ui.from || (have.length ? '' : (zones.find(z => /inlet|far/.test(z.type)) || zones[0] || {}).name),
               v => (ui.from = v),
             ),
@@ -3580,7 +3581,7 @@
           ),
           d3
             ? F(
-                'Coloured by',
+                'Color by',
                 pickOne('mv-color', fields, ui.color || shown, v => (ui.color = v)),
               )
             : null,
@@ -3737,7 +3738,7 @@
       const hand = h('div', { class: 'mv-row', hidden: v.range !== 'hand' }, F('Lowest', num(0)), F('Highest', num(1)));
       return [
         F(
-          'Colour range',
+          'Color range',
           pickOne(
             'mv-range',
             [

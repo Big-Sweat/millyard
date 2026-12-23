@@ -182,6 +182,49 @@
     };
   }
   const ring = (pts, name, outer = false, wall = isWall(name)) => facing({ pts, edges: pts.map(() => ({ name, wall, n: 1 })) }, outer);
+  /* The section of a body carried on past its free end. Its cells start as thin as the wall layers on the other side of the outline:
+     a thick cell right beside a paper-thin one loses touch with it, and a gas then runs away there. */
+  function pastEnd(pts, lay, hmax, growth) {
+    if (!lay || !(lay.n > 0)) return MR.hybrid({ loops: [ring(pts, 'seam', true)], hmax, growth });
+    const L = ring(pts, 'seam', true, true),
+      P = L.pts,
+      n = P.length,
+      T = lay.ratio > 1 ? (lay.first * (lay.ratio ** lay.n - 1)) / (lay.ratio - 1) : lay.first * lay.n,
+      // how far it is to the other side, looking inwards
+      reach = P.map((p, i) => {
+        const a = P[(i + n - 1) % n],
+          b = P[(i + 1) % n],
+          l = dist(a, b) || 1,
+          u = [-(b[1] - a[1]) / l, (b[0] - a[0]) / l];
+        let d = Infinity;
+        for (let k = 0; k < n; k++) {
+          const q = P[k],
+            r = P[(k + 1) % n];
+          if (k === i || (k + 1) % n === i) continue;
+          const e = [r[0] - q[0], r[1] - q[1]],
+            w = [q[0] - p[0], q[1] - p[1]],
+            det = u[0] * e[1] - u[1] * e[0];
+          if (Math.abs(det) < 1e-300) continue;
+          const s = (w[0] * e[1] - w[1] * e[0]) / det,
+            t = (w[0] * u[1] - w[1] * u[0]) / det;
+          if (s > 0 && t >= -1e-9 && t <= 1 + 1e-9) d = Math.min(d, s);
+        }
+        return Math.min(T, 0.3 * d);
+      });
+    for (let pass = 0; pass < 2; pass++)
+      for (let q = 0; q < 2 * n; q++) {
+        const i = pass ? 2 * n - 1 - q : q,
+          j = pass ? i + 1 : i + n - 1;
+        reach[i % n] = Math.min(reach[i % n], reach[j % n] + 0.4 * dist(P[i % n], P[j % n]));
+      }
+    for (const share of [1, 0.6, 0.35])
+      try {
+        return MR.hybrid({ loops: [{ ...L, thick: reach.map(x => (share * x) / T) }], hmax, growth, layers: lay });
+      } catch (e) {
+        // a shape too tight for these layers: try thinner ones, then none
+      }
+    return MR.hybrid({ loops: [ring(pts, 'seam', true)], hmax, growth });
+  }
   // polygon with rounded corners: names[i] is the side from corner i to corner i + 1, r one radius or one per corner
   function rounded(pts, names, r, h, hArc) {
     const n = pts.length,
@@ -2491,7 +2534,7 @@
         });
       let m = outer;
       if (free)
-        m = weld([outer, MR.hybrid({ loops: [ring(body, 'seam', true)], hmax: 1.5 * h })], ['seam'], {
+        m = weld([outer, pastEnd(body, lay, 1.5 * h)], ['seam'], {
           zones: [{ name: 'fluid' }, { name: 'core' }],
         });
       else for (const z of m.zones) if (z.name === 'seam') Object.assign(z, { name: 'post', type: 'wall' });
@@ -2669,7 +2712,7 @@
           growth: 0.3,
           layers: foilLayers(p),
         }),
-        core = MR.hybrid({ loops: [ring(S, 'seam', true)], hmax: 0.08 * c, growth: 0.5 }),
+        core = pastEnd(S, foilLayers(p), 0.08 * c, 0.5),
         m = weld([outer, core], ['seam'], { zones: [{ name: 'fluid' }, { name: 'core' }] }),
         b = p.b * c,
         dz = b / p.nz,

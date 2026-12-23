@@ -281,7 +281,7 @@
       });
       this.owner = owner;
       if (!bodies.length && !this.displace)
-        throw Error('The mesh is set to move, but no wall has a motion. Open a wall under Boundaries and give it one.');
+        throw Error('The mesh is set to move, but no wall has a motion. Open a wall under Boundary Conditions and give it one.');
       if (this.whole && bodies.length > 1) throw Error('Moving the whole mesh works with one body. Choose "Stretch the mesh" for several bodies.');
       if (this.whole && bodies.some(b => b.kind === 'shape')) throw Error('A wall that changes shape needs "Stretch the mesh".');
       if (this.whole) {
@@ -1257,7 +1257,7 @@
         group: 'setup',
         title: 'Moving mesh',
         alias: ['dynamic mesh', 'moving body', 'fluid-structure', 'six degrees of freedom'],
-        note: 'For bodies that change place while the flow runs: wings that pitch, bars on springs, pistons. Switch it on, then open the wall that moves under Boundaries and give it a motion.',
+        note: 'For bodies that change place while the flow runs: wings that pitch, bars on springs, pistons. Switch it on, then open the wall that moves under Boundary Conditions and give it a motion.',
         fields: [
           F('motion.on', 'Let the mesh move', 'bool', { def: false }),
           F('', 'This needs a transient run. Set Time to Transient under General.', 'note', {

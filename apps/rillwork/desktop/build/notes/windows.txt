@@ -1,0 +1,14 @@
+Rillwork for Windows: the first start
+
+This program is not signed with a paid certificate, so Windows does not know who made it and asks once.
+
+1. Your browser may say the file is not commonly downloaded. Choose Keep if you got it from us.
+2. When you open the installer, a blue window may say "Windows protected your PC".
+   Choose "More info", check that the file name is the one you downloaded, then choose "Run anyway".
+3. The installer needs no administrator password. Rillwork goes into your own account and the Start menu.
+
+The portable version needs no installation: right-click the zip, choose "Extract All", open the folder and start
+Rillwork.exe. The same blue window can appear the first time.
+
+If your computer is managed by an employer or a school, its rules may not allow programs like this. Ask the people who
+look after it.

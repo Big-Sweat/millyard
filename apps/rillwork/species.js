@@ -20,6 +20,7 @@
 (function (G) {
   'use strict';
   const MR = (G.MR = G.MR || {});
+  MR.bcText = Object.assign(MR.bcText || {}, { basis: 1, wallgas: 1 }); // boundary settings that are choices, not formulas
   const RU = 8314.462,
     KAPPA = 0.4187,
     E_WALL = 9.793,
@@ -405,7 +406,7 @@
       poly(sp, sp.Y, c, A_);
       const cp = (sp.cp[c] = cpA(A_, t)),
         rho = o.density === 'constant' ? M.rho : (pop * W) / (RU * t);
-      sp.rho[c] += al * (rho - sp.rho[c]);
+      sp.rho[c] = al < 1 ? sp.rho[c] + al * (rho - sp.rho[c]) : rho;
       let mu = M.mu,
         kt = M.kt;
       if (mix) {
@@ -575,9 +576,12 @@
       if (a < mn[N]) mn[N] = a;
       if (a > mx[N]) mx[N] = a;
     }
+    const heat = name === 'sp_T';
     for (let f = nInt; f < nf; f++) {
       const P = owner[f],
-        b = pb[f - nInt];
+        i = f - nInt,
+        b = pb[i];
+      if (heat && S.kind[i] === WALL && !(S.fix[i] & 1) && !S.q[i]) continue; // an insulated wall only repeats what the cell has: no news about the range
       if (b < mn[P]) mn[P] = b;
       if (b > mx[P]) mx[P] = b;
     }
@@ -726,7 +730,7 @@
     const al = coef[0] ? 1 : sp.o.relaxY;
     if (al < 1)
       for (let i = 0; i < nc; i++) {
-        const D = d[i] / al;
+        const D = d[i] * (1 + S.hold1(i, al, d[i])); // held against the flow through the cell, as in the main solver
         b[i] += (D - d[i]) * phi[i];
         d[i] = D;
       }
@@ -821,7 +825,7 @@
       if (S.kind[i] === WALL) {
         if (S.fix[i] & 1) {
           const G = S.gamb[i] * M.cp * gD[f];
-          R[c] += G * (Tb[i] - T[c]);
+          R[c] += G * (Tb[i] - T[c] - S.along(GT, f, c)); // from the temperature straight behind the wall face, as the main solver does
           d[c] += G;
         } else R[c] += S.q[i] * S.Sm[f];
         if (S.zb[S.bz[i]].wallgas === 'given') {
@@ -882,7 +886,7 @@
       s += d[c] * T[c];
     }
     const al = coef[0] ? 1 : sp.o.relaxT;
-    if (al < 1) for (let c = 0; c < nc; c++) d[c] /= al;
+    if (al < 1) for (let c = 0; c < nc; c++) d[c] *= 1 + S.hold1(c, al, d[c] / cp[c]);
     const dT = sp.dT || (sp.dT = new Float64Array(nc)),
       cap = sp.o.capOn ? +sp.o.Tcap : TMAX - 1;
     dT.fill(0);
@@ -1064,7 +1068,7 @@
         const i = f - m.nInt,
           c = m.owner[f];
         if (S.kind[i] === WALL) {
-          if (en) H += S.fix[i] & 1 ? S.gamb[i] * M.cp * S.gD[f] * (S.Tb[i] - S.T[c]) : S.q[i] * S.Sm[f];
+          if (en) H += S.fix[i] & 1 ? S.conduct(i, c) : S.q[i] * S.Sm[f];
           if (S.zb[q].wallgas === 'given')
             for (let k = 0; k < N1; k++) {
               const j = sp.gbY[k][i] * (sp.Yb[k][i] - sp.Y[k][c]);
@@ -1188,6 +1192,9 @@
         S.mu.set(sp.mu);
       }
     },
+    reset(S) {
+      if (S.sp) S.sp.ready = false;
+    },
     init(S) {
       const sp = S.sp;
       if (!sp) return;
@@ -1267,7 +1274,7 @@
       },
     },
     {
-      id: 'room',
+      id: 'room-air',
       name: 'Ventilated room (2D section)',
       params: [
         par('L', 'Room length', 5, 'm'),
@@ -1467,7 +1474,7 @@
             def: 'mixture',
             options: [
               ['mixture', 'From temperature and mixture'],
-              ['constant', 'Constant (Material panel)'],
+              ['constant', 'Constant (from Materials)'],
             ],
             show: on,
           },
@@ -1478,7 +1485,7 @@
             def: 'mixture',
             options: [
               ['mixture', 'From temperature and mixture'],
-              ['constant', 'Constant (Material panel)'],
+              ['constant', 'Constant (from Materials)'],
             ],
             show: on,
           },
@@ -1691,7 +1698,7 @@
         id: 'room-air',
         title: 'Room ventilation with carbon dioxide and moisture',
         text: 'Cool, dry supply air enters high on the left and leaves low on the right, while people-warm, moist, carbon-dioxide-rich air rises from the floor. Shows where stale air collects.',
-        template: 'room',
+        template: 'room-air',
         params: { hs: 0.08 },
         setup(s) {
           s.models.visc = 'ke';
@@ -1703,7 +1710,7 @@
           zone(s, 'outlet-extract', 'pressure-outlet', { T: 295, basis: 'humidity', RH: 45, Y_CO2: 0.0006 });
           s.ref = { ...s.ref, U: 1, L: 2.6 };
         },
-        run: { iter: 500 },
+        run: { iter: 1500 }, // carbon dioxide fills the room slowly: 16% of it is still unaccounted for after 500 iterations, under 1% after 1400
         view: { field: 'mole-fraction-co2' },
       },
       {

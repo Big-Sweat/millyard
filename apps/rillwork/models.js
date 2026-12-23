@@ -653,8 +653,10 @@
         P.psi = T => P.h(T) / c0 - (T - 298.15);
       }
     },
-    init(S) {
+    reset(S) {
       S._mu = S.muf = null;
+    },
+    init(S) {
       const P = S._mp;
       if (P && P.rheo) {
         S.props(1, true);
@@ -1066,12 +1068,16 @@
         nu = mu[c] / r,
         us = Math.pow(CMU, 0.25) * Math.sqrt(k[c]);
       if (Gk[c] < 0) Gk[c] = 0;
+      cn[c]++;
+      if (S.sstw && !S.rgh) {
+        S.sstWall(i, c, y, nu, r);
+        continue;
+      }
       pin[c] += Math.hypot((6 * nu) / (b1 * y * y), Math.sqrt(k[c]) / (Math.pow(CMU, 0.25) * KAPPA * y));
       if ((y * us) / nu > 11.225) {
         const tw = r * S.utau[i] ** 2;
         Gk[c] += (tw * tw) / (KAPPA * r * us * y);
       } else Gk[c] += prod(c);
-      cn[c]++;
     }
     for (let c = 0; c < nc; c++)
       if (cn[c]) {
@@ -1146,7 +1152,15 @@
         Sp[c] = be * r * e[c] + Math.max(-cr, 0) / e[c];
       }
     }
+    // omega beside walls follows its true power law between cells, as in the built-in SST
+    const keep = S.gf;
+    if (S.omFace) {
+      const gf = S.omFace(gam);
+      for (let c = 0; c < nc; c++) if (S.omr[c] !== 1) Sp[c] += (S.omr[c] - 1) * (wil ? b1 : F1[c] * 0.075 + (1 - F1[c]) * 0.0828) * rho[c] * e[c];
+      S.gf = gf;
+    }
     res.omega = S.scalar('e', faceGamma(S), inn, ct.e, sch, t0, t1, t2, pin, 1e-12);
+    S.gf = keep;
     const fd = o.des ? arr(S, '_fd') : null,
       hm = o.des ? cellWidth(S) : null;
     for (let c = 0; c < nc; c++) {
@@ -1448,6 +1462,10 @@
     return X;
   }
   MR.ext = MR.ext || [];
+  MR.bcText = Object.assign(MR.bcText || {}, { turbBy: 1 }); // a choice, not a formula
+  // named, so other files can tell them from an add-on they don't know, wherever they stand in the list
+  props.id = 'material-models';
+  turbExt.id = 'turbulence-models';
   MR.ext.push(props, turbExt);
 
   /* ================================================================== 4. everyday formulas (used by the page and the solver) */
@@ -1705,7 +1723,7 @@
             help: 'Higher follows the yield stress more closely but settles more slowly. Aim for 100 to 300 divided by a typical shear rate.',
             show: muIs('herschel-bulkley'),
           }),
-          F('', 'Slow, thick flows settle quicker with the momentum factor under Controls raised to about 0.9.', 'note', { show: rheo }),
+          F('', 'Slow, thick flows settle quicker with the momentum factor under Solution Controls raised to about 0.9.', 'note', { show: rheo }),
           ...law('rho', 'Density', 'kg/m³'),
           ...law('mu', 'Viscosity', 'Pa·s'),
           F('material.cpModel', 'Specific heat law', 'select', { def: 'constant', options: byT, show: heat }),

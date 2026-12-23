@@ -1,0 +1,16 @@
+Rillwork for Mac: the first start
+
+This is for Macs with Apple silicon (M1 or later) and macOS 13 or later. Apple menu, About This Mac tells you which chip you have.
+
+If you got a disk image (.dmg), it is signed and checked by Apple: open it, drag Rillwork to Applications, and open it there.
+
+If you got a zip, it is a test version without that signature, and macOS asks you to confirm it once:
+1. Double-click the zip and drag Rillwork into the Applications folder.
+2. Open it. macOS says it could not verify it. Choose Done, not Move to Trash.
+3. Open System Settings, Privacy & Security, and scroll down to Security. Beside the line about Rillwork choose Open Anyway.
+   (Some versions show an Open button first.) The button is there for about an hour after step 2.
+4. Enter your password when asked, and choose Open Anyway once more if macOS asks again.
+After that it opens with a double-click like any other program.
+
+Do this only if you got the file from someone you trust. If macOS says that Rillwork is damaged, the download is not
+complete: get it again.

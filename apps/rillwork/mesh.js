@@ -770,17 +770,49 @@
   }
   // ordered node loop of each 2D cell
   function cellPolys(m) {
-    const lists = Array.from({ length: m.nc }, () => []);
+    const lists = Array.from({ length: m.nc }, () => []),
+      far = new Map(); // a joined periodic face carries the points of its first side; these are the matching points of the other side
+    for (const p of m.per || []) {
+      const tol = 1e-3 * Math.hypot(...p.T) || 1e-12,
+        grid = new Map(),
+        X = m.nodes,
+        key = (i, j) => i + ',' + j;
+      for (let v = 0; v < X.length / 3; v++) {
+        const k = key(Math.floor(X[3 * v] / tol), Math.floor(X[3 * v + 1] / tol));
+        (grid.get(k) || grid.set(k, []).get(k)).push(v);
+      }
+      const other = v => {
+        const x = X[3 * v] + p.T[0],
+          y = X[3 * v + 1] + p.T[1],
+          i = Math.floor(x / tol),
+          j = Math.floor(y / tol);
+        let best = v,
+          d = Infinity;
+        for (let a = -1; a < 2; a++)
+          for (let b = -1; b < 2; b++)
+            for (const q of grid.get(key(i + a, j + b)) || []) {
+              const e = (X[3 * q] - x) ** 2 + (X[3 * q + 1] - y) ** 2;
+              if (e < d) {
+                d = e;
+                best = q;
+              }
+            }
+        return best;
+      };
+      for (let f = p.start; f < p.start + p.count; f++) far.set(f, [other(m.fN[2 * f]), other(m.fN[2 * f + 1])]);
+    }
     for (let f = 0; f < m.nf; f++) {
       lists[m.owner[f]].push(f);
-      if (m.neigh[f] >= 0) lists[m.neigh[f]].push(f);
+      if (m.neigh[f] >= 0) lists[m.neigh[f]].push(far.has(f) ? -1 - f : f);
     }
     return lists.map((L, c) => {
       const nx = new Map();
       let any = -1;
-      for (const f of L) {
-        const a = m.fN[2 * f],
-          b = m.fN[2 * f + 1];
+      for (const h of L) {
+        const f = h < 0 ? -1 - h : h,
+          e = h < 0 ? far.get(f) : null,
+          a = e ? e[0] : m.fN[2 * f],
+          b = e ? e[1] : m.fN[2 * f + 1];
         (nx.get(a) || nx.set(a, []).get(a)).push(b);
         (nx.get(b) || nx.set(b, []).get(b)).push(a);
         any = a;
@@ -1608,6 +1640,73 @@
       gz[c] /= cnt[c];
     }
     const D = m.dim;
+    /* The mean of the side centres can lie outside a cell: beside the end of a stack of wall layers, where one side is cut into many small ones, and in
+       very thin cells over a bent face, by many times their thickness. Both are measured from a middle that counts large sides more; the thin ones by
+       the triangles of their sides too, as their own centre would be just as far off. All other cells are left as they are. */
+    let thin = null;
+    if (D === 3 && !m.adapt) {
+      const hx = C(),
+        hy = C(),
+        hz = C(),
+        hs = C();
+      for (let f = 0; f < nf; f++) {
+        const A = Math.sqrt(Sx[f] * Sx[f] + Sy[f] * Sy[f] + Sz[f] * Sz[f]);
+        for (let k = 0; k < 2; k++) {
+          const c = k ? neigh[f] : owner[f];
+          if (c < 0) continue;
+          const t = k ? shift(f) : NONE;
+          hx[c] += A * (fx[f] + t[0]);
+          hy[c] += A * (fy[f] + t[1]);
+          hz[c] += A * (fz[f] + t[2]);
+          hs[c] += A;
+        }
+      }
+      for (let c = 0; c < nc; c++) {
+        hx[c] /= hs[c];
+        hy[c] /= hs[c];
+        hz[c] /= hs[c];
+      }
+      const pairs = []; // sides between two thin cells
+      let lop = null;
+      for (let f = 0; f < nf; f++) {
+        const A2 = Sx[f] * Sx[f] + Sy[f] * Sy[f] + Sz[f] * Sz[f];
+        let flat = 0;
+        for (let k = 0; k < 2; k++) {
+          const c = k ? neigh[f] : owner[f];
+          if (c < 0) continue;
+          const t = k ? shift(f) : NONE,
+            to = Sx[f] * (fx[f] + t[0] - hx[c]) + Sy[f] * (fy[f] + t[1] - hy[c]) + Sz[f] * (fz[f] + t[2] - hz[c]),
+            off = Sx[f] * (gx[c] - hx[c]) + Sy[f] * (gy[c] - hy[c]) + Sz[f] * (gz[c] - hz[c]),
+            far = Math.abs(to);
+          // seen from the two middles this side looks opposite ways
+          if ((to - off) * to < 0) (lop = lop || new Uint8Array(nc))[c] = 1;
+          if (far > 0.025 * A2 ** 0.75) continue;
+          flat++;
+          if (Math.abs(off) > 0.2 * far) (thin = thin || new Uint8Array(nc))[c] = 1;
+        }
+        if (flat === 2) pairs.push(f);
+      }
+      // all of a stack in the same way, or the centres of two of its cells would not lie over each other
+      for (let pass = 0, more = !!thin; more && pass < 100; pass++) {
+        more = false;
+        for (let k = 0; k < pairs.length; k++) {
+          const f = pairs[pass & 1 ? pairs.length - 1 - k : k],
+            a = owner[f],
+            b = neigh[f];
+          if (thin[a] !== thin[b]) {
+            thin[a] = thin[b] = 1;
+            more = true;
+          }
+        }
+      }
+      if (thin || lop)
+        for (let c = 0; c < nc; c++)
+          if ((thin && thin[c]) || (lop && lop[c])) {
+            gx[c] = hx[c];
+            gy[c] = hy[c];
+            gz[c] = hz[c];
+          }
+    }
     for (let f = 0; f < nf; f++) {
       const c = owner[f];
       if (Sx[f] * (fx[f] - gx[c]) + Sy[f] * (fy[f] - gy[c]) + Sz[f] * (fz[f] - gz[c]) < 0) {
@@ -1626,10 +1725,72 @@
           v = (s * (Sx[f] * (px - gx[q]) + Sy[f] * (py - gy[q]) + Sz[f] * (pz - gz[q]))) / D,
           w = D / (D + 1);
         V[q] += v;
+        if (thin && thin[q]) continue;
         cx[q] += v * (w * px + (1 - w) * gx[q]);
         cy[q] += v * (w * py + (1 - w) * gy[q]);
         cz[q] += v * (w * pz + (1 - w) * gz[q]);
       }
+    }
+    if (thin) {
+      const W = C();
+      for (let f = 0; f < nf; f++) {
+        const i = owner[f],
+          j = neigh[f],
+          a = fOff[f],
+          n = fOff[f + 1] - a;
+        if (!thin[i] && !(j >= 0 && thin[j])) continue;
+        let x = 0,
+          y = 0,
+          z = 0;
+        for (let k = a; k < a + n; k++) {
+          const v = 3 * fN[k];
+          x += X[v] / n;
+          y += X[v + 1] / n;
+          z += X[v + 2] / n;
+        }
+        let turn = 0;
+        for (let pass = 0; pass < 2; pass++)
+          for (let k = 0; k < n; k++) {
+            const p = 3 * fN[a + k],
+              q = 3 * fN[a + ((k + 1) % n)],
+              ux = X[p] - x,
+              uy = X[p + 1] - y,
+              uz = X[p + 2] - z,
+              vx = X[q] - x,
+              vy = X[q + 1] - y,
+              vz = X[q + 2] - z,
+              nx = uy * vz - uz * vy,
+              ny = uz * vx - ux * vz,
+              nz = ux * vy - uy * vx;
+            // which way round the points are listed, against the area vector
+            if (!pass) {
+              turn += nx * Sx[f] + ny * Sy[f] + nz * Sz[f];
+              continue;
+            }
+            for (let e = 0; e < 2; e++) {
+              const c = e ? j : i;
+              if (c < 0 || !thin[c]) continue;
+              const t = e ? shift(f) : NONE,
+                s = (e ? -1 : 1) * (turn < 0 ? -1 : 1),
+                tx = x + (ux + vx) / 3 + t[0],
+                ty = y + (uy + vy) / 3 + t[1],
+                tz = z + (uz + vz) / 3 + t[2],
+                v = s * (nx * (tx - gx[c]) + ny * (ty - gy[c]) + nz * (tz - gz[c]));
+              W[c] += v;
+              cx[c] += v * (0.75 * tx + 0.25 * gx[c]);
+              cy[c] += v * (0.75 * ty + 0.25 * gy[c]);
+              cz[c] += v * (0.75 * tz + 0.25 * gz[c]);
+            }
+          }
+      }
+      // the lines below divide by V
+      for (let c = 0; c < nc; c++)
+        if (thin[c]) {
+          const q = V[c] / W[c];
+          cx[c] *= q;
+          cy[c] *= q;
+          cz[c] *= q;
+        }
     }
     let bad = 0;
     for (let c = 0; c < nc; c++) {

@@ -1356,7 +1356,7 @@
       J('C2', 'Inertial resistance', 'number', { unit: '1/m', min: 0, help: 'Per metre of thickness.', show: is('filter', 'radiator') }),
       J('h', 'Heat transfer coefficient', 'expr', { unit: 'W/m²·K', help: 'Based on the face area of the core.', show: s => is('radiator')(s) && energy(s) }),
       J('Text', 'Core temperature', 'expr', { unit: 'K', show: s => is('radiator')(s) && energy(s) }),
-      F('', 'Turn on heat transfer under Models for the radiator to warm the air.', 'note', { show: s => is('radiator')(s) && !energy(s) }),
+      F('', 'Turn on the energy equation under Models for the radiator to warm the air.', 'note', { show: s => is('radiator')(s) && !energy(s) }),
     ];
   });
   const inT = F('T', 'Temperature', 'expr', { unit: 'K', show: energy }),
@@ -1467,7 +1467,7 @@
     templates: [FANBOX],
     search: [
       T('Fan inside the flow', 'devices', 'fan|internal fan|fan boundary|fan zone|pressure jump fan|axial fan|blower', 'jumps.1.on'),
-      T('Fan curve', 'devices', 'performance curve|fan performance|pressure-flow curve|operating point', 'jumps.1.curve', 'For a fan inside the flow. Fans at an opening have the same settings under Boundaries.'),
+      T('Fan curve', 'devices', 'performance curve|fan performance|pressure-flow curve|operating point', 'jumps.1.curve', 'For a fan inside the flow. Fans at an opening have the same settings under Boundary Conditions.'),
       T('Exhaust fan', 'bcs', 'outlet fan|extract fan|extractor|exhaust-fan', 'type:outlet-fan', 'Change an outlet’s type to Outlet fan.'),
       T('Intake fan', 'bcs', 'inlet fan|supply fan|intake-fan', 'type:inlet-fan', 'Change an inlet’s type to Inlet fan.'),
       T('Intake vent', 'bcs', 'inlet vent|intake-vent|grille|louvre|loss coefficient', 'type:inlet-vent', 'Change an inlet’s type to Inlet vent and set its loss coefficient.'),
