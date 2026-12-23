@@ -33,10 +33,12 @@ double machineMemory() {
   return (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGE_SIZE);
 #endif
 }
-struct Obj { virtual ~Obj() {} };
-struct SymObj : Obj { std::shared_ptr<Symbolic> S; };
-struct PatObj : Obj { Pattern P; };
+/* what JavaScript holds on to. The kind is written down by hand because run-time type information can be switched off by the build tools (it is on Windows) */
+struct Obj { const int kind; explicit Obj(int k) : kind(k) {} virtual ~Obj() {} };
+struct SymObj : Obj { enum { KIND = 1 }; SymObj() : Obj(KIND) {} std::shared_ptr<Symbolic> S; };
+struct PatObj : Obj { enum { KIND = 2 }; PatObj() : Obj(KIND) {} Pattern P; };
 struct LdlObj : Obj {
+  enum { KIND = 3 }; LdlObj() : Obj(KIND) {}
   std::unique_ptr<Ldl> F; std::thread job; std::mutex mu; std::condition_variable cv; int state = 1; /* 0 running, 1 idle, -1 out of memory */
   void join() { if (job.joinable()) job.join(); }
   ~LdlObj() override { if (F) F->stop = 1; join(); }
@@ -45,7 +47,7 @@ struct Args {
   napi_env env; napi_value v[8]; size_t n = 8;
   Args(napi_env e, napi_callback_info i) : env(e) { napi_get_cb_info(e, i, &n, v, nullptr, nullptr); }
   double num(int i) const { double d = 0; napi_get_value_double(env, v[i], &d); return d; }
-  template <class T> T *obj(int i) const { void *p = nullptr; napi_get_value_external(env, v[i], &p); T *t = p ? dynamic_cast<T *>(static_cast<Obj *>(p)) : nullptr; if (!t) throw std::string("wrong or freed handle"); return t; }
+  template <class T> T *obj(int i) const { void *p = nullptr; napi_get_value_external(env, v[i], &p); Obj *o = static_cast<Obj *>(p); T *t = o && o->kind == T::KIND ? static_cast<T *>(o) : nullptr; if (!t) throw std::string("wrong or freed handle"); return t; }
   static void *raw(napi_env env, napi_value v, napi_typedarray_type want, size_t *len) {
     bool is = false; napi_is_typedarray(env, v, &is); if (!is) return nullptr;
     napi_typedarray_type t; void *p; size_t n; napi_get_typedarray_info(env, v, &t, &n, &p, nullptr, nullptr); if (t != want) throw std::string("wrong kind of array"); if (len) *len = n; return n ? p : nullptr;
