@@ -52,6 +52,16 @@ jobs:
       - name: Build Rillwork
         working-directory: desktop
         run: node build.js rillwork && npx electron-builder --config builder.json --publish never ${{ matrix.flags }}
+      - name: Open Rillwork
+        working-directory: desktop/out/rillwork
+        run: |
+          case "${{ runner.os }}" in
+            Windows) ./win-unpacked/rillwork.exe --self-test > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+            macOS) "$(ls -d mac*/Rillwork.app | head -1)/Contents/MacOS/rillwork" --self-test > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+            Linux) xvfb-run -a ./linux-unpacked/rillwork --no-sandbox --self-test > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+          esac
+          grep SELF-TEST "$RUNNER_TEMP/self.log" || { tail -40 "$RUNNER_TEMP/self.log"; exit 1; }
+          grep -q '"ok":true' "$RUNNER_TEMP/self.log"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.label }}
