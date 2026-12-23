@@ -1,4 +1,4 @@
-# Builds the installers. Runs for a version tag (v0.1.0), which also makes a release, or by hand from the Actions tab, which only keeps the files with the run.
+# Builds the installers. Runs for a version tag (v0.1.0), made with git or by publishing a release on the website, and puts the files on that release. Or by hand from the Actions tab, which only keeps the files with the run.
 name: Desktop apps
 on:
   push: { tags: ['v*'] }
@@ -85,4 +85,7 @@ jobs:
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           (cd files && sha256sum * > SHA256SUMS.txt)
-          gh release create "$GITHUB_REF_NAME" files/* --title "Millyard ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md --prerelease
+          # a release made on the website already exists by now, and only needs its files
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --title "Millyard ${GITHUB_REF_NAME#v}" --prerelease --notes ''
+          gh release upload "$GITHUB_REF_NAME" files/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --title "Millyard ${GITHUB_REF_NAME#v}" --notes-file docs/release-notes.md --prerelease
