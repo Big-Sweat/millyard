@@ -5,6 +5,7 @@
   "description": "Desktop shell for the Millyard apps",
   "author": "Millyard contributors",
   "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/Big-Sweat/millyard",
   "main": "main.js",
   "scripts": {
     "prepare-app": "node build.js",

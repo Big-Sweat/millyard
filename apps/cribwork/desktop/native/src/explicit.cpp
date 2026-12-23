@@ -30,7 +30,6 @@
 #define ADD_STIFF(s, q, W, raw) hit_.push_back({s, {q[0], q[1], q[2], q[3]}, -1, -1, 0, {W[0], W[1], W[2], W[3]}, {0, 0, 0}, raw})
 #define ADD_PUSH(s, q, W, F) hit_.back().push = 1; for (i4 j = 0; j < 3; j++) hit_.back().F[j] = F[j]
 #define ADD_PAIR(a, b, F) if (a != b) { hit_.back().pa = a; hit_.back().pb = b; }
-#define FAR_OUT { away = 1; break; }                                          /* see src/explicit.c */
 #define NEAR_WALL(L, n, w) if (n > 20000) L = nearWall(L, &n, w)
 namespace cw {
 typedef double f8; typedef int i4; typedef unsigned u4; typedef unsigned char u1;

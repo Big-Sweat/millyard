@@ -40,10 +40,6 @@ typedef long long M __attribute__((ext_vector_type(2)));
 #define ADD_PUSH(s, q, W, F) for (i4 j = 0; j < 3; j++) { fc[3 * s + j] += F[j]; for (i4 i = 0; i < 4; i++) fc[3 * q[i] + j] -= W[i] * F[j]; }
 #define ADD_PAIR(pa, pb, F) if (pa != pb) for (i4 j = 0; j < 3; j++) { pf[3 * pa + j] += F[j] * dt; pf[3 * pb + j] -= F[j] * dt; }
 #define NEAR_WALL(L, n, w)
-/* project() for a point well outside a face. Returning here leaves the distance and the normal unset, and rebuild() goes on to use them when the
-   search margin is wide (it keeps such pairs, and has to: the node may slide onto the face before the next search). Known fault of the browser
-   build: the side a node is taken to be on then depends on whatever the last pair left behind. The desktop build works both out first. */
-#define FAR_OUT return 2
 
 /* ---------- small maths, since there is no C library here ---------- */
 void *memset(void *d, int c, unsigned long n) { u1 *p = d; while (n--) *p++ = (u1)c; return d; }
@@ -999,7 +995,7 @@ static f8 project(const f8 *x, const f8 *p, const i4 *q, f8 *W, f8 *n, f8 *d) {
     r += dr; s += ds;
     if (r > 1.5) r = 1.5; if (r < -1.5) r = -1.5; if (s > 1.5) s = 1.5; if (s < -1.5) s = -1.5;
     if (dabs_(dr) + dabs_(ds) < 1e-6) break;
-    if (it == 0 && (dabs_(r) >= 1.5 || dabs_(s) >= 1.5)) FAR_OUT;
+    if (it == 0 && (dabs_(r) >= 1.5 || dabs_(s) >= 1.5)) { away = 1; break; } // well outside: rebuild() may still keep the pair, so the distance and the normal are worked out all the same
   }
   for (i4 i = 0; i < 3; i++) { t1[i] = c1[i] + s * c3[i]; t2[i] = c2[i] + r * c3[i]; g[i] = -(c0[i] + r * c1[i] + s * c2[i] + r * s * c3[i]); }
   n[0] = t1[1] * t2[2] - t1[2] * t2[1]; n[1] = t1[2] * t2[0] - t1[0] * t2[2]; n[2] = t1[0] * t2[1] - t1[1] * t2[0];
