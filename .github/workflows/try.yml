@@ -12,20 +12,13 @@ jobs:
         with: { node-version: 22 }
       - run: cd apps/cribwork/desktop/native && npm install --no-audit --no-fund && npx --yes node-gyp rebuild > build.log 2>&1 || { tail -50 build.log; exit 1; }
       - run: |
-          cat > t.js <<'X'
-          const TR = require('./apps/cribwork/tests/load'), vm = require('vm'), fs = require('fs'), la = TR.la;
-          vm.runInThisContext(fs.readFileSync('apps/cribwork/js/speed.js', 'utf8'));
-          const log = (s) => fs.writeSync(1, s + '\n');
-          require('./apps/cribwork/desktop/native').attach(TR);
-          (async () => { la.use('wasm'); await la.ready(); la.use('native'); log('pid ' + process.pid);
-            const B = TR.speedBlock(24, 12, 12);
-            for (const t of [2, 1, 2, 5, 3, 2]) { log('threads ' + t); la.threads(t); log(' set'); const F = la.factor(B.K); log(' factored'); F.solve(B.b); log(' solved'); F.free(); log(' freed'); }
-            log('all done'); })();
-          X
-          node t.js > t.log 2>&1 & 
-          sleep 20; cat t.log
-          if ! grep -q 'all done' t.log; then
-            P=$(grep -o 'pid [0-9]*' t.log | cut -d' ' -f2); C=$(ls "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"); echo "cdb: $C pid $P"
-            "$C" -p "$P" -y "D:\\a\\millyard\\millyard\\apps\\cribwork\\desktop\\native\\build\\Release" -c "~*kc 25;q" 2>&1 | grep -v "^ModLoad\|^\*\*\*" | head -400
-            taskkill //F //PID "$P"
-          fi
+          C=$(ls "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"); echo "cdb: $C"
+          for k in 1 2 3 4; do
+            node apps/cribwork/tests/native.test.js > t.log 2>&1 & W=$!
+            for i in $(seq 1 50); do sleep 1; kill -0 $W 2>/dev/null || break; done
+            if kill -0 $W 2>/dev/null; then
+              P=$(cat /proc/$W/winpid); echo "HUNG $P"; tail -3 t.log
+              "$C" -p "$P" -y "D:\\a\\millyard\\millyard\\apps\\cribwork\\desktop\\native\\build\\Release" -c "~*k 25;q" 2>&1 | grep -v "^ModLoad\|^\*\*\*" | head -500
+              taskkill //F //PID "$P"; exit 0
+            else echo "round $k finished"; tail -2 t.log; fi
+          done
