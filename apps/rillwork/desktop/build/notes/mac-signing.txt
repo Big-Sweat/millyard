@@ -1,0 +1,15 @@
+Signing Rillwork with your Apple Developer account
+
+1. On your Mac, put these in one folder: sign-mac.sh, entitlements.plist and Rillwork-<version>-mac-apple-silicon.zip.
+2. Open Terminal, type "cd " with a space, drag the folder into the window, press Return.
+3. Run:  bash sign-mac.sh Rillwork-*-mac-*.zip
+
+It looks for your "Developer ID Application" certificate, signs, sends the program to Apple's notary service, waits, and leaves
+a finished .dmg in the same folder. The first time, Apple's own tool asks for an app-specific password and keeps it in your
+keychain. The script itself never asks for one: do not type a password anywhere else, and do not send one to anybody.
+
+Needed: Xcode 13 or later from the App Store, opened once; a paid Apple Developer Program membership; a Developer ID
+Application certificate (Xcode, Settings, Accounts, your team, Manage Certificates, +). If something is missing, the script
+says what to do.
+
+Before the first release, decide on the bundle identifier at the top of sign-mac.sh and keep it from then on.

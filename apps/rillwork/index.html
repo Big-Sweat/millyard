@@ -12,6 +12,7 @@
 <script type="application/json" id="claude-artifacts-manifest">{"permissions": []}</script>
 </head>
 <body data-tab="view">
+<a class="skip" href="#panel">Skip to the settings</a>
 <claude-header id="top">
   <button id="b-outline" class="bar-btn" aria-label="Show the outline" aria-expanded="false"><svg class="i"><path d="M3 4.5h10M5.5 8H13M5.5 11.5H13"/></svg></button>
   <div id="brand">
@@ -40,6 +41,8 @@
     <button class="bar-btn text" id="m-solution" aria-haspopup="menu" aria-expanded="false">Solution</button>
     <button class="bar-btn text" id="m-results" aria-haspopup="menu" aria-expanded="false">Results</button>
     <button class="bar-btn text" id="m-view" aria-haspopup="menu" aria-expanded="false">View</button>
+    <button class="bar-btn text" id="m-parallel" aria-haspopup="menu" aria-expanded="false">Parallel</button>
+    <button class="bar-btn text" id="m-help" aria-haspopup="menu" aria-expanded="false">Help</button>
     <button class="bar-btn text" id="m-all" aria-haspopup="menu" aria-expanded="false">Menu</button>
   </nav>
   <button id="b-search" aria-label="Search settings and results"><svg class="i"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg><span>Find a setting, or the term you know</span><kbd id="k-search">Ctrl K</kbd></button>
@@ -52,7 +55,7 @@
 
 <div id="work">
   <nav id="outline" aria-label="Outline"><p class="wait">Loading the outline…</p></nav>
-  <section id="panel" aria-label="Settings"><p class="wait">Loading settings…</p></section>
+  <section id="panel" aria-label="Settings" tabindex="-1"><p class="wait">Loading settings…</p></section>
   <main id="stage">
     <div id="tabs" role="tablist" aria-label="Views">
       <button role="tab" id="t-graphics" aria-controls="pane-graphics" aria-selected="true">Graphics</button>
@@ -68,7 +71,7 @@
           <div id="labels" aria-hidden="true"></div>
           <div id="viewtools" role="toolbar" aria-label="View"></div>
           <div id="sketchbar" hidden></div>
-          <output id="hover" hidden></output>
+          <output id="hover" aria-live="off" hidden></output>
           <div id="busy" hidden><svg viewBox="0 0 32 32" aria-hidden="true"><use href="#wheel"/></svg><span></span></div>
           <div id="blank" hidden></div>
           <div id="zoombox" hidden></div>
@@ -84,7 +87,7 @@
       <div id="con-size" role="separator" aria-orientation="horizontal" aria-label="Resize the console" tabindex="0"></div>
       <div id="con-head">
         <button id="b-con" aria-expanded="true" aria-controls="con-body"><svg class="i"><path d="m4 6 4 4 4-4"/></svg>Console</button>
-        <output id="status">Starting…</output>
+        <output id="status" aria-live="off" title="Continuity: how far mass is from balance; smaller is better. Courant number: how many cells the flow crosses in one time step.">Starting…</output>
         <button id="b-script" class="mini">Script</button>
         <button id="b-clear" class="mini">Clear</button>
       </div>
@@ -107,6 +110,7 @@
 <div id="menu" role="menu" hidden></div>
 <dialog id="find" aria-label="Search"></dialog>
 <dialog id="sheet"></dialog>
+<div id="say" class="unseen" role="status"></div>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <input type="file" id="file" hidden>
 <script src="app.js"></script>

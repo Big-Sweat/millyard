@@ -77,6 +77,10 @@
       });
       domain = { tri: Uint32Array.from(tri), triCell: Uint32Array.from(triCell), edge: Uint32Array.from(m.fN) };
     }
+    const quality = MR.quality(m),
+      { orth, skew } = shape(m, MR.geometry(m)),
+      least = (a, f) => a.reduce((x, y) => f(x, y), a[0]);
+    Object.assign(quality, { orth: least(orth, Math.min), skew: least(skew, Math.max) });
     const cells = m.cellZones.map(z => ({ name: z.name, type: z.type, cells: 0 }));
     for (let c = 0; c < m.nc; c++) cells[m.cellZone[c]].cells++;
     return {
@@ -89,25 +93,252 @@
       zones,
       domain,
       cellZones: cells,
-      quality: MR.quality(m),
+      quality,
       axi: !!m.axi,
       periodic: (m.per || []).length,
       name: name || ''
     };
   }
+  /* ---------- how well shaped the cells are, the way most mesh reports put it ----------
+     orth: 1 is perfect, 0 the worst. skew: 0 is perfect, 1 the worst, from the corner angles of the cell (2D) or of its faces (3D) */
+  function shape(m, g) {
+    if (m.shapes) return m.shapes;
+    const orth = new Float64Array(m.nc).fill(1),
+      skew = new Float64Array(m.nc),
+      X = m.nodes,
+      corner = (P, c) => {
+        const n = P.length,
+          e = (180 * (n - 2)) / n;
+        for (let i = 0; i < n; i++) {
+          const o = 3 * P[i],
+            a = 3 * P[(i + n - 1) % n],
+            b = 3 * P[(i + 1) % n],
+            u = [X[a] - X[o], X[a + 1] - X[o + 1], X[a + 2] - X[o + 2]],
+            v = [X[b] - X[o], X[b + 1] - X[o + 1], X[b + 2] - X[o + 2]],
+            t = (Math.acos(Math.max(-1, Math.min(1, (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (Math.hypot(...u) * Math.hypot(...v) || 1)))) * 180) / Math.PI,
+            s = Math.max((t - e) / (180 - e), (e - t) / e);
+          for (const q of c) if (q >= 0 && s > skew[q]) skew[q] = s;
+        }
+      };
+    for (let f = 0; f < m.nf; f++) {
+      const c = m.owner[f],
+        n = m.neigh[f],
+        S = Math.hypot(g.Sx[f], g.Sy[f], g.Sz[f]) || 1e-300,
+        T = g.shift && n >= 0 ? g.shift(f) : [0, 0, 0],
+        at = (x, y, z) => Math.abs(x * g.Sx[f] + y * g.Sy[f] + z * g.Sz[f]) / (S * (Math.hypot(x, y, z) || 1e-300)),
+        put = (q, v) => v < orth[q] && (orth[q] = v);
+      put(c, at(g.fx[f] - g.cx[c], g.fy[f] - g.cy[c], g.fz[f] - g.cz[c]));
+      if (n >= 0) {
+        const v = at(g.cx[n] - T[0] - g.cx[c], g.cy[n] - T[1] - g.cy[c], g.cz[n] - T[2] - g.cz[c]);
+        put(c, v);
+        put(n, Math.min(v, at(g.fx[f] + T[0] - g.cx[n], g.fy[f] + T[1] - g.cy[n], g.fz[f] + T[2] - g.cz[n])));
+      }
+      if (m.dim === 3) corner(m.fN.subarray(m.fOff[f], m.fOff[f + 1]), [c, n]);
+    }
+    if (m.dim === 2) MR.cellPolys(m).forEach((P, c) => corner(P, [c]));
+    Object.defineProperty(m, 'shapes', { value: { orth, skew }, configurable: true }); // not copied or saved with the mesh
+    return m.shapes;
+  }
+  // lines of equal stream function are streamlines; the difference between two of them is the mass flow between them
+  function streamFunction(S) {
+    const m = S.m,
+      X = m.nodes,
+      N = X.length / 3,
+      count = new Int32Array(N + 1);
+    for (const n of m.fN) count[n + 1]++;
+    for (let i = 0; i < N; i++) count[i + 1] += count[i];
+    const list = new Int32Array(m.fN.length),
+      fill = count.slice(),
+      psi = new Float64Array(N).fill(NaN);
+    for (let f = 0; f < m.nf; f++) for (let k = 0; k < 2; k++) list[fill[m.fN[2 * f + k]]++] = f;
+    let low = m.fN[0];
+    for (const n of m.fN) if (X[3 * n + 1] < X[3 * low + 1]) low = n;
+    psi[low] = 0;
+    const todo = [low];
+    while (todo.length) {
+      const a = todo.pop();
+      for (let k = count[a]; k < count[a + 1]; k++) {
+        const f = list[k],
+          b = m.fN[2 * f] === a ? m.fN[2 * f + 1] : m.fN[2 * f];
+        if (psi[b] === psi[b]) continue;
+        const dx = X[3 * b] - X[3 * a],
+          dy = X[3 * b + 1] - X[3 * a + 1];
+        psi[b] = psi[a] + (S.md[f] * Math.sign(S.g.Sx[f] * dy - S.g.Sy[f] * dx)) / (m.axi ? 2 * Math.PI : 1);
+        todo.push(b);
+      }
+    }
+    const c = new Float64Array(m.nc),
+      w = new Float64Array(m.nc),
+      mid = f => (psi[m.fN[2 * f]] + psi[m.fN[2 * f + 1]]) / 2;
+    for (let f = 0; f < m.nf; f++) for (const q of [m.owner[f], m.neigh[f]]) if (q >= 0) ((c[q] += mid(f)), w[q]++);
+    return [q => c[q] / w[q], i => mid(i + m.nInt)];
+  }
+  MR.ext.push({
+    id: 'extras',
+    field(S, name, set) {
+      const at = v => set(c => v[c], i => v[S.m.owner[i + S.m.nInt]]);
+      if (name === 'dynamic-pressure')
+        return set(
+          c => 0.5 * S.rho[c] * (S.u[c] ** 2 + S.v[c] ** 2 + S.w[c] ** 2),
+          i => 0.5 * S.rhob[i] * (S.ub[i] ** 2 + S.vb[i] ** 2 + S.wb[i] ** 2)
+        );
+      if (name === 'orthogonal-quality') return at(shape(S.m, MR.geometry(S.m)).orth);
+      if (name === 'skewness') return at(shape(S.m, MR.geometry(S.m)).skew);
+      if (name === 'stream-function' && S.m.dim === 2) return set(...streamFunction(S));
+    }
+  });
+
   const geoBuffers = g => {
     const t = [g.pos.buffer];
     for (const z of g.zones) t.push(z.tri.buffer, z.triFace.buffer, z.edge.buffer);
     if (g.domain) t.push(g.domain.tri.buffer, g.domain.triCell.buffer, g.domain.edge.buffer);
     return t;
   };
+  /* The last result, kept when its mesh is replaced, so that the next run can start from it: a fine mesh settles much sooner from the answer of a
+     coarse one. Single precision and cell centres only, 52 bytes a cell. */
+  let past = null;
+  const PAST = ['u', 'v', 'w', 'p', 'T', 'k', 'e', 'nt', 's', 'mut'];
+  function keepPast() {
+    if (!S || !(S.iter > 20)) return;
+    const { nc } = S.m;
+    let top = 0;
+    for (let c = 0; c < nc; c++) top += Math.abs(S.u[c]) + Math.abs(S.v[c]) + Math.abs(S.w[c]) + Math.abs(S.p[c]);
+    if (!(top < 1e9 * nc)) return; // a run that blew up is nothing to start from
+    const f4 = a => Float32Array.from(a),
+      f = {};
+    for (const k of PAST) f[k] = f4(S[k]);
+    past = { dim: S.m.dim, axi: !!S.m.axi, fam: S.turb ? S.fam : '', at: [f4(S.g.cx), f4(S.g.cy), f4(S.g.cz)], f };
+  }
+  const span = at =>
+    at.map(X => {
+      let lo = Infinity,
+        hi = -Infinity;
+      for (const x of X) ((lo = Math.min(lo, x)), (hi = Math.max(hi, x)));
+      return [lo, hi];
+    });
+  /* Nearest of many points: a k-d tree in one array of numbers, the middle of every stretch being its dividing point. Returns (x, y, z, guess) => index */
+  function nearest(at) {
+    const n = at[0].length,
+      id = new Int32Array(n),
+      cut = new Uint8Array(n),
+      todo = [0, n - 1];
+    for (let i = 0; i < n; i++) id[i] = i;
+    while (todo.length) {
+      const hi = todo.pop(),
+        lo = todo.pop();
+      if (hi - lo < 8) continue;
+      let d = 0,
+        wide = -1;
+      for (let k = 0; k < 3; k++) {
+        let a = Infinity,
+          b = -Infinity;
+        for (let i = lo; i <= hi; i += 1 + ((hi - lo) >> 7)) {
+          const x = at[k][id[i]];
+          if (x < a) a = x;
+          if (x > b) b = x;
+        }
+        if (b - a > wide) ((wide = b - a), (d = k));
+      }
+      const X = at[d],
+        mid = (lo + hi) >> 1;
+      for (let l = lo, r = hi; l < r; ) {
+        const v = X[id[mid]];
+        let i = l,
+          j = r;
+        while (i <= j) {
+          while (X[id[i]] < v) i++;
+          while (X[id[j]] > v) j--;
+          if (i <= j) {
+            const t = id[i];
+            id[i++] = id[j];
+            id[j--] = t;
+          }
+        }
+        if (j < mid) l = i;
+        if (mid < i) r = j;
+      }
+      cut[mid] = d;
+      todo.push(lo, mid - 1, mid + 1, hi);
+    }
+    const st = new Float64Array(3 * 128);
+    return (x, y, z, guess = 0) => {
+      const p = [x, y, z],
+        far = i => (at[0][i] - x) ** 2 + (at[1][i] - y) ** 2 + (at[2][i] - z) ** 2;
+      let best = guess,
+        b = far(guess),
+        m = 0;
+      st[0] = 0;
+      st[1] = n - 1;
+      st[2] = 0;
+      m = 3;
+      while (m) {
+        const off = st[--m],
+          hi = st[--m],
+          lo = st[--m];
+        if (off >= b || lo > hi) continue;
+        if (hi - lo < 8) {
+          for (let i = lo; i <= hi; i++) {
+            const d = far(id[i]);
+            if (d < b) ((b = d), (best = id[i]));
+          }
+          continue;
+        }
+        const mid = (lo + hi) >> 1,
+          d = far(id[mid]),
+          s = p[cut[mid]] - at[cut[mid]][id[mid]];
+        if (d < b) ((b = d), (best = id[mid]));
+        const other = s < 0 ? [mid + 1, hi] : [lo, mid - 1],
+          near = s < 0 ? [lo, mid - 1] : [mid + 1, hi];
+        st[m++] = other[0];
+        st[m++] = other[1];
+        st[m++] = s * s;
+        st[m++] = near[0];
+        st[m++] = near[1];
+        st[m++] = 0;
+      }
+      return best;
+    };
+  }
+  // why the last result cannot be used here, or '' once it is in place
+  function startFromPast() {
+    if (!past) return 'There is no earlier result to start from yet';
+    const { g, m } = S;
+    if (past.dim !== m.dim || past.axi !== !!m.axi) return 'The last result has another number of dimensions';
+    const A = span(past.at),
+      B = span([g.cx, g.cy, g.cz]),
+      L = Math.max(...B.map(([a, b]) => b - a));
+    if (A.some(([a, b], k) => Math.abs(a - B[k][0]) > 0.1 * L || Math.abs(b - B[k][1]) > 0.1 * L)) return 'The last result belongs to a space of another size';
+    const find = nearest(past.at),
+      from = new Int32Array(m.nc);
+    for (let i = 0, c = 0; i < m.nc; i++) from[i] = c = find(g.cx[i], g.cy[i], g.cz[i], c);
+    const turb = S.turb && past.fam === S.fam;
+    for (const k of PAST) {
+      if (!turb && /^(k|e|nt|mut)$/.test(k)) continue;
+      if (k === 'T' && !S.s_.models.energy) continue;
+      const a = S[k],
+        b = past.f[k];
+      for (let i = 0; i < m.nc; i++) a[i] = b[from[i]];
+    }
+    S.props(1, true);
+    S.applyBC();
+    S.flux(true);
+    S.have = false;
+    S.saveOld(true);
+    return '';
+  }
+
   // every path that changes the mesh ends here
   function changed(m, name) {
+    keepPast();
     mesh = MR.prepareMesh ? MR.prepareMesh(m, setup) || m : m;
     S = null;
     geoDirty = true;
     if (run) run.stop = true;
     const g = geo(name);
+    // what the reader of a mesh file skipped, guessed or turned into something else: told once
+    if (m.notes && m.notes.length) g.notes = m.notes.map(String);
+    delete m.notes;
+    delete mesh.notes;
     if (g.quality.bad) g.warning = g.quality.bad + ' cells are inside out. Change the mesh settings before solving.';
     return [g, geoBuffers(g)];
   }
@@ -154,6 +385,7 @@
     B.time = A.time;
     B.iter = A.iter;
     B.step = A.step;
+    B.gasThen = A.gasThen;
     B.props(1, true);
     B.applyBC();
     B.flux(true);
@@ -181,19 +413,41 @@
     }
     const a = FAMILY(old.models.visc),
       b = FAMILY(s.models.visc),
-      wasSteady = old.general.time !== 'transient',
-      wasGas = old.material.density === 'ideal-gas';
-    // an ideal gas needs a positive temperature and a density field; start over rather than carry nonsense across
-    const restart = (s.material.density === 'ideal-gas') !== wasGas || JSON.stringify(old.general.gravity) !== JSON.stringify(s.general.gravity);
+      wasSteady = old.general.time !== 'transient';
     S.set(s);
     cache.clear();
-    if (restart && S.iter > 0) return { fresh: false, stale: true };
     if (a !== b) seedTurbulence();
     if (s.general.time === 'transient' && wasSteady) {
       S.step = 0;
       S.saveOld(true);
     }
-    return { fresh: false };
+    // the one change worth a question: the solution was computed with another density law. Taking the change back clears it
+    return { fresh: false, stale: S.iter > 0 && S.gasThen !== undefined && S.gasThen !== isGas() };
+  }
+  const isGas = () => setup.material.density === 'ideal-gas';
+  let unpatch = null; // the variable that was patched last, as it was before
+  function patched(key) {
+    S.props(1, true);
+    S.applyBC();
+    if (/^[uvw]$/.test(key)) S.flux(true);
+    S.have = false;
+    S.saveOld(true);
+  }
+  // carry on from a solution with another density law: density, face fluxes and what buoyancy is measured from follow the new one
+  function newGas() {
+    S.props(1, true);
+    S.applyBC();
+    S.flux(true);
+    S.have = false;
+    const g = S.g.V;
+    let m = 0;
+    for (let c = 0; c < S.m.nc; c++) m += S.rho[c];
+    S.rhoAuto = m / S.m.nc;
+    S.rhoOp = +setup.general.rhoOp > 0 ? +setup.general.rhoOp : S.rhoAuto;
+    // a closed vessel keeps the mass it holds now
+    S.mass0 = 0;
+    if (isGas() && S.m.zones.every(z => !z.count || /wall|symmetry|axis|inter|periodic/.test((setup.bc[z.name] || {}).type || 'wall'))) for (let c = 0; c < S.m.nc; c++) S.mass0 += S.rho[c] * g[c];
+    S.saveOld(true);
   }
   // switching turbulence model keeps the flow and gives the new equations a sensible start
   function seedTurbulence() {
@@ -236,14 +490,13 @@
       if (!zones.length) return NaN;
       const F = S.forces(zones);
       if (m.kind === 'moment') return F['m' + (m.axis || 'z')] / (q * R.A * R.L || 1);
-      const a = ((+m.angle || 0) * Math.PI) / 180,
-        dir = m.dir && m.dir !== 'custom' ? { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1], drag: [Math.cos(a), Math.sin(a), 0], lift: [-Math.sin(a), Math.cos(a), 0] }[m.dir] : m.vec || [1, 0, 0],
+      const dir = m.dir && m.dir !== 'custom' ? { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1], ...MR.forceWays(R, mesh.dim, m.angle) }[m.dir] : m.vec || [1, 0, 0],
         f = F.x * dir[0] + F.y * dir[1] + F.z * dir[2];
       return m.kind === 'coef' ? f / (q * R.A || 1) : f;
     }
     if (m.kind === 'surface') return over(m, m.field, m.how || 'area');
     if (m.kind === 'volume') return volume(m.field, m.how || 'mean', m.cells);
-    if (m.kind === 'flow') return over(m, null, 'flow');
+    if (m.kind === 'flow' || m.kind === 'vflow') return over(m, null, m.kind);
     if (m.kind === 'point') {
       const p = (m.point || [0, 0, 0]).map(Number),
         key = p.join();
@@ -259,16 +512,16 @@
   }
   /* ---------- averages and sums over a boundary, a plane, an iso-surface, a line or a point ----------
      at: {zone} or {surf: {plane:{origin, normal}} | {iso:{field, value}} | {line:{a, b}} | {point:[x, y, z]}}
-     how: area (average), mass (average by mass flow), min, max, integral, flow (kg/s, positive into the domain through a boundary), size (m²) */
+     how: area (average), mass (average by mass flow), min, max, integral, flow (kg/s, positive into the domain through a boundary), vflow (the same in m³/s), size (m²) */
   function over(at, name, how) {
     if (at.surf) return overCut(at.surf, name, how);
     const z = need(
       mesh.zones.find(q => q.name === at.zone),
       'There is no boundary called "' + at.zone + '".'
     );
-    if (how === 'flow' || how === 'size') {
+    if (how === 'flow' || how === 'vflow' || how === 'size') {
       let s = 0;
-      for (let f = z.start; f < z.start + z.count; f++) s += how === 'flow' ? -S.md[f] : S.Sm[f];
+      for (let f = z.start; f < z.start + z.count; f++) s += how === 'size' ? S.Sm[f] : how === 'flow' ? -S.md[f] : -S.md[f] / (S.rhob[f - S.m.nInt] || 1);
       return s;
     }
     return S.surf(at.zone, name, how);
@@ -276,6 +529,8 @@
   const EDGE = ['ub', 'vb', 'wb', 'pb', 'Tb', 'sb', 'rhob']; // values on boundary faces, saved so that forces read the same after reopening
   const nodal = name => S.toNodes(S.field(name));
   function overCut(q, name, how) {
+    const byMass = /^(mass|flow|vflow)$/.test(how),
+      rho = how === 'vflow' ? null : 'density'; // a volume flow leaves the density out
     const len = v => Math.hypot(...v);
     let W = 0,
       sum = 0,
@@ -304,12 +559,12 @@
         F = get(name || 'pressure'),
         d = b.map((v, i) => v - a[i]),
         L = len(d) || 1,
-        [r, u, v] = how === 'mass' || how === 'flow' ? ['density', 'x-velocity', 'y-velocity'].map(get) : [];
+        [r, u, v] = byMass ? [rho, 'x-velocity', 'y-velocity'].map(f => (f ? get(f) : null)) : [];
       let last = null;
       for (const [s, val] of F) {
         const ds = last === null ? 0 : s - last;
         last = s;
-        add(val, ds, r ? (r.get(s) * (u.get(s) * d[1] - v.get(s) * d[0]) * ds) / L : 0);
+        add(val, ds, u ? ((r ? r.get(s) : 1) * (u.get(s) * d[1] - v.get(s) * d[0]) * ds) / L : 0);
       }
     } else {
       need(S.m.dim === 3, 'Planes and iso-surfaces need a 3D mesh. In 2D, use a line.');
@@ -322,20 +577,20 @@
         for (let i = 0; i < sd.length; i++) sd[i] = ((X[3 * i] - o[0]) * nv[0] + (X[3 * i + 1] - o[1]) * nv[1] + (X[3 * i + 2] - o[2]) * nv[2]) / L;
       } else sd = Float64Array.from(nodal(q.iso.field), v => v - q.iso.value);
       const F = S.cut(sd, nodal(name || 'pressure')),
-        M = how === 'mass' || how === 'flow' ? ['density', 'x-velocity', 'y-velocity', 'z-velocity'].map(f => S.cut(sd, nodal(f)).val) : null,
+        M = byMass ? [rho, 'x-velocity', 'y-velocity', 'z-velocity'].map(f => (f ? S.cut(sd, nodal(f)).val : null)) : null,
         P = F.pos;
       for (let t = 0, k = 0; t < P.length; t += 9, k += 3) {
         const e = [P[t + 3] - P[t], P[t + 4] - P[t + 1], P[t + 5] - P[t + 2]],
           g = [P[t + 6] - P[t], P[t + 7] - P[t + 1], P[t + 8] - P[t + 2]],
           c = [e[1] * g[2] - e[2] * g[1], e[2] * g[0] - e[0] * g[2], e[0] * g[1] - e[1] * g[0]],
-          m3 = i => M[i][k] + M[i][k + 1] + M[i][k + 2];
+          m3 = i => (M[i] ? M[i][k] + M[i][k + 1] + M[i][k + 2] : 3);
         // count every piece the same way round: along the plane's direction, or outward in value for an iso-surface
         const way = q.plane ? Math.sign(c[0] * q.plane.normal[0] + c[1] * q.plane.normal[1] + c[2] * q.plane.normal[2]) || 1 : 1;
         add((F.val[k] + F.val[k + 1] + F.val[k + 2]) / 3, len(c) / 2, M ? (way * (m3(0) / 3) * (m3(1) * c[0] + m3(2) * c[1] + m3(3) * c[2])) / 6 : 0);
       }
     }
     if (!(lo <= hi)) return NaN;
-    return how === 'integral' ? sum : how === 'min' ? lo : how === 'max' ? hi : how === 'flow' ? flow : how === 'size' ? size : sum / (W || 1);
+    return how === 'integral' ? sum : how === 'min' ? lo : how === 'max' ? hi : how === 'flow' || how === 'vflow' ? flow : how === 'size' ? size : sum / (W || 1);
   }
   // over all cells, or one cell zone. how: mean, mass (average by mass), min, max, integral, size (m³)
   function volume(name, how, zone) {
@@ -380,10 +635,56 @@
       tr = setup.general.time === 'transient',
       buf = [];
     if (o.dt) S.s_.run.dt = setup.run.dt = +o.dt;
+    if (S.gasThen !== undefined && S.gasThen !== isGas()) newGas();
+    S.gasThen = isGas();
     S.wantMean = !!setup.run.mean;
     const total = Math.max(1, Math.round(tr ? o.steps || setup.run.steps : o.iters || setup.run.iter)),
       inner = Math.max(1, Math.round(o.inner || setup.run.inner));
-    let n = 0,
+    // steps that follow the flow: grow or shrink so that the Courant number stays near its target
+    const free = tr && setup.run.advance === 'adaptive',
+      target = +setup.run.cfl > 0 ? +setup.run.cfl : 2;
+    let dt = free && S.step > 0 && S.dtNow > 0 ? S.dtNow : +setup.run.dt;
+    // a steady run may also end when every report has stood still for a while
+    const watch = !tr && setup.conv.reports ? { n: Math.max(10, Math.round(+setup.conv.window || 100)), tol: (+setup.conv.within || 0.1) / 100, seen: new Map() } : null,
+      settled = mon => {
+        let all = Object.keys(mon).length > 0;
+        // a lift that settles at zero never stands still measured against itself, so drag and lift are measured against the larger of them too
+        const pair = (setup.monitors || []).filter(m => m.kind === 'coef').map(m => m.id),
+          most = Math.max(0, ...pair.map(k => Math.abs(mon[k]) || 0));
+        for (const k in mon) {
+          const L = watch.seen.get(k) || [];
+          watch.seen.set(k, L);
+          L.push(mon[k]);
+          if (L.length > watch.n) L.shift();
+          let lo = Infinity,
+            hi = -Infinity;
+          for (const v of L) ((lo = Math.min(lo, v)), (hi = Math.max(hi, v)));
+          if (L.length < watch.n || !(hi - lo <= watch.tol * Math.max(Math.abs(hi), Math.abs(lo), pair.includes(k) ? most / 10 : 0))) all = false;
+        }
+        return all;
+      };
+    /* The light hold on wall layers (through() in solver.js) settles most runs several times faster, but some separated flows end up circling with it.
+       When continuity has not fallen for 150 iterations, the run goes on with the usual hold. The answer is the same either way. */
+    const trail = [];
+    if (S.eased) S.s_.methods.pace = 'uniform';
+    const ease = r => {
+      trail.push(r.cont);
+      if (S.eased) return void (S.s_.methods.pace = 'uniform'); // settings changed during the run start from a fresh copy
+      const k = trail.length,
+        low = (a, b) => {
+          let q = Infinity;
+          for (let i = a; i < b; i++) if (trail[i] < q) q = trail[i];
+          return q;
+        };
+      if (k < 300 || k % 25 || !(r.cont > (+setup.conv.cont || 1e-4))) return;
+      if (low(k - 150, k) > 0.6 * low(k - 300, k - 150)) {
+        S.eased = true;
+        S.s_.methods.pace = 'uniform';
+        postMessage({ ev: 'log', text: 'Continuity has stopped falling, so the run goes on with steadier steps.' });
+      }
+    };
+    let by = '',
+      n = 0,
       last = now(),
       spent = 0,
       iters = 0,
@@ -399,14 +700,22 @@
         const t0 = now();
         do {
           const i0 = S.iter,
-            t = now(),
-            r = tr ? S.advance(inner) : S.iterate();
+            t = now();
+          if (free) S.s_.run.dt = dt;
+          const r = tr ? S.advance(inner) : S.iterate();
+          if (free) dt = Math.min(+setup.run.dtMax || Infinity, Math.max(+setup.run.dtMin || 0, dt * Math.min(1.2, Math.max(0.5, target / (S.courant() || 1e-30)))));
           iters += S.iter - i0;
           spent += now() - t;
           n++;
           buf.push(sample(r));
           if (!tr && S.converged(r)) {
             why = 'converged';
+            break;
+          }
+          if (!tr) ease(r);
+          if (watch && settled(buf[buf.length - 1].mon)) {
+            why = 'converged';
+            by = 'reports';
             break;
           }
         } while (n < total && !job.stop && now() - t0 < 30);
@@ -424,7 +733,24 @@
     }
     flush();
     run = null;
-    postMessage({ ev: 'done', why, error, n, total, transient: tr, iter: S ? S.iter : 0, time: S ? S.time : 0, ms: iters ? spent / iters : 0 });
+    if (S && S.turb && S.mut && !error) {
+      const top = 0.99 * (S.mutCap || (S.fam === 'sa' ? 1e6 : 1e5)),
+        N = S.m.nc;
+      let held = 0;
+      for (let c = 0; c < N; c++) if (S.mut[c] > top * S.mu[c]) held++;
+      if (held)
+        postMessage({
+          ev: 'log',
+          text:
+            'Turbulent viscosity limited to viscosity ratio of ' +
+            (top / 0.99).toExponential(1) +
+            ' in ' +
+            held.toLocaleString('en-US') +
+            (held === 1 ? ' cell' : ' cells') +
+            (held > 0.01 * N ? ' (' + Math.round((100 * held) / N) + '%). Raise the limit under Solution Controls if those cells matter.' : '.'),
+        });
+    }
+    postMessage({ ev: 'done', why, by, error, n, total, transient: tr, iter: S ? S.iter : 0, time: S ? S.time : 0, ms: iters ? spent / iters : 0 });
     return { why, error };
   }
   const plain = e => {
@@ -647,6 +973,39 @@
       r[0].marked = n;
       return r;
     },
+    // make a cell zone fluid or solid; an add-on that knows solids sorts out the faces in MR.prepareMesh
+    'mesh.zonetype'({ name, type }) {
+      const z = need(
+        need(mesh, 'Build a mesh first.').cellZones.find(q => q.name === name),
+        'There is no cell zone called "' + name + '".'
+      );
+      z.type = type;
+      return changed(mesh);
+    },
+    // planar or axisymmetric: the same 2D mesh, taken as a slice or as half a section through something round
+    'mesh.space'({ axi }) {
+      const m = need(mesh, 'Build a mesh first.'),
+        X = m.nodes;
+      need(m.dim === 2, 'Only a 2D mesh can be axisymmetric.');
+      let lo = 1e300,
+        hi = -1e300;
+      for (let i = 1; i < X.length; i += 3) ((lo = Math.min(lo, X[i])), (hi = Math.max(hi, X[i])));
+      const tol = 1e-6 * (hi - lo),
+        flat = [];
+      if (axi) {
+        need(lo > -tol, `The axis lies along y = 0, with the whole mesh above it. This mesh reaches down to y = ${+lo.toPrecision(3)} m.`);
+        for (let i = 1; i < X.length; i += 3) if (Math.abs(X[i]) < tol) X[i] = 0;
+        for (const z of m.zones) {
+          let on = z.count > 0;
+          for (let f = z.start; on && f < z.start + z.count; f++) for (let q = m.fOff[f]; q < m.fOff[f + 1]; q++) if (X[3 * m.fN[q] + 1] !== 0) on = false;
+          if (on) flat.push(z.name);
+        }
+      }
+      m.axi = !!axi;
+      const r = changed(m);
+      r[0].flat = flat; // boundaries that lie on the axis
+      return r;
+    },
     'mesh.periodic'({ a, b }) {
       return changed(MR.pairPeriodic(need(mesh, 'Build a mesh first.'), a, b));
     },
@@ -660,10 +1019,11 @@
     // raw mesh in and out, for case files that hold an imported mesh
     'mesh.dump'() {
       const m = need(mesh, 'Build a mesh first.');
-      return { dim: m.dim, axi: !!m.axi, nInt: m.nInt, nf: m.nf, nc: m.nc, zones: m.zones, cellZones: m.cellZones, per: m.per || null, nodes: m.nodes.slice(), fOff: m.fOff.slice(), fN: m.fN.slice(), owner: m.owner.slice(), neigh: m.neigh.slice(), cellZone: m.cellZone.slice() };
+      return { dim: m.dim, axi: !!m.axi, nInt: m.nInt, nf: m.nf, nc: m.nc, zones: m.zones, cellZones: m.cellZones, per: m.per || null, pairs: m.pairs || null, inner: (m.interiorZones || []).map(z => ({ ...z, faces: Array.from(z.faces) })), nodes: m.nodes.slice(), fOff: m.fOff.slice(), fN: m.fN.slice(), owner: m.owner.slice(), neigh: m.neigh.slice(), cellZone: m.cellZone.slice() };
     },
     'mesh.load'({ mesh: m, name }) {
-      return changed({ ...m, per: m.per || undefined }, name);
+      const { inner, pairs, ...rest } = m;
+      return changed({ ...rest, per: m.per || undefined, ...(pairs ? { pairs } : {}), ...(inner && inner.length ? { interiorZones: inner } : {}) }, name);
     },
     setup({ setup: s }) {
       const r = applySetup(s);
@@ -673,9 +1033,20 @@
     init({ options }) {
       const o = { mode: 'hybrid', ...(options || {}) };
       if (run) throw Error('Stop the run before starting over.');
+      if (o.mode === 'previous') {
+        solver().initialize({ ...o, mode: past ? 'inlet' : 'hybrid' });
+        const why = startFromPast();
+        if (why && past) S.initialize({ mode: 'hybrid' });
+        S.gasThen = isGas();
+        unpatch = null;
+        cache.clear();
+        return { iter: S.iter, time: S.time, note: why && why + ', so this run starts from a hybrid initialization.' };
+      }
       const saved = o.mode === 'saved' && MR.starts && MR.starts[o.start];
       solver().initialize(saved || o.mode !== 'saved' ? { ...o, mode: saved ? 'hybrid' : o.mode } : { mode: 'hybrid' });
       if (saved) MR.startFrom(S, o.start);
+      S.gasThen = isGas();
+      unpatch = null;
       cache.clear();
       return { iter: S.iter, time: S.time };
     },
@@ -700,6 +1071,7 @@
         z = cells ? m.cellZones.findIndex(q => q.name === cells) : -1;
       if (cells) need(z >= 0, 'There is no cell zone called "' + cells + '".');
       let n = 0;
+      unpatch = { S, key, was: S[key].slice(), iter: S.iter };
       for (let c = 0; c < m.nc; c++) {
         if (z >= 0 && m.cellZone[c] !== z) continue;
         const at = { x: g.cx[c], y: g.cy[c], z: g.cz[c], t: S.time, u: S.u[c], v: S.v[c], w: S.w[c], p: S.p[c], T: S.T[c] };
@@ -707,12 +1079,17 @@
         S[key][c] = E(at);
         n++;
       }
-      S.props(1, true);
-      S.applyBC();
-      if (/^[uvw]$/.test(key)) S.flux(true);
-      S.have = false;
-      S.saveOld(true);
+      patched(key);
       return { cells: n };
+    },
+    // take the last patch back, as long as nothing was calculated since
+    unpatch() {
+      const p = unpatch;
+      unpatch = null;
+      if (!p || p.S !== S || p.iter !== S.iter || run) return false;
+      S[p.key].set(p.was);
+      patched(p.key);
+      return true;
     },
     // everything needed to carry on exactly, including the earlier time levels and the running averages
     state() {
@@ -720,6 +1097,7 @@
         copy = q => Object.fromEntries(Object.entries(q).map(([k, v]) => [k, ArrayBuffer.isView(v) ? v.slice() : v]));
       if (S.step > 0 && S.old && setup.general.time === 'transient') o.old = copy(S.old);
       if (S.mean) o.mean = copy(S.mean);
+      o.gas = S.gasThen;
       o.edge = copy(Object.fromEntries(EDGE.filter(k => S[k]).map(k => [k, S[k]])));
       return o;
     },
@@ -731,6 +1109,8 @@
       }
       if (state.mean && same(state.mean)) S.mean = Object.fromEntries(Object.entries(state.mean).map(([k, v]) => [k, ArrayBuffer.isView(v) ? Float64Array.from(v) : v]));
       if (same(state.edge)) for (const k in state.edge) S[k].set(state.edge[k]);
+      S.gasThen = state.gas === undefined ? isGas() : state.gas;
+      unpatch = null;
       cache.clear();
       return { iter: S.iter, time: S.time };
     },
@@ -859,7 +1239,10 @@
     'report.surface': ({ zone, surf, field: name, how }) => (solver(), over({ zone, surf }, name, how || 'area')),
     'report.volume': ({ field: name, how, cells }) => (solver(), volume(name, how || 'mean', cells)),
     probe({ x, y, z, fields }) {
-      return solver().probe(+x, +y, +z || 0, fields);
+      const r = solver().probe(+x, +y, +z || 0, fields);
+      // reading between cells can step a little below zero where a result cannot
+      for (const k in r || {}) if (r[k] < 0 && /magnitude|kinetic-energy|dissipation|viscosity|wall-distance|y-plus|density|dynamic-pressure/.test(k)) r[k] = 0;
+      return r;
     },
     quality: () => MR.quality(need(mesh, 'Build a mesh first.')),
     courant: () => solver().courant(),
@@ -869,7 +1252,8 @@
   const ctx = () => ({ S, mesh, setup, recipe, setMesh, emit: (e, t) => postMessage(e, t || []), busy: () => !!run });
 
   globalThis.onmessage = async e => {
-    const { id, cmd, ...args } = e.data;
+    const { id, cmd, args: apart, ...flat } = e.data,
+      args = apart || flat;
     try {
       const own = Object.prototype.hasOwnProperty.call(cmds, cmd) && cmds[cmd],
         add = !own && MR.commands && MR.commands[cmd];

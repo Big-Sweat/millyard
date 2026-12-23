@@ -10,7 +10,8 @@
     gas = s => s.material.density === 'ideal-gas',
     tr = s => s.general.time === 'transient',
     viscous = s => s.models.visc !== 'inviscid',
-    d3 = (s, l, geo) => !!geo && geo.dim === 3;
+    d3 = (s, l, geo) => !!geo && geo.dim === 3,
+    SIX = [['+x', '+X'], ['-x', '-X'], ['+y', '+Y'], ['-y', '-Y'], ['+z', '+Z'], ['-z', '-Z']];
   // which two turbulence quantities a model solves for: sa, ke, or sst (k and omega)
   function family(s) {
     const v = s.models.visc,
@@ -42,12 +43,13 @@
       fields: [
         F('', 'Solver', 'heading'),
         F('', 'Type', 'fixed', { value: () => 'Pressure-Based' }),
-        F('', '2D Space', 'fixed', { value: (s, g) => (g.axi ? 'Axisymmetric' : 'Planar'), show: (s, l, g) => !!g && g.dim === 2 }),
+        F('', '2D Space', 'space', { help: 'Axisymmetric turns the mesh about the x axis: only the half above y = 0 is drawn.', show: (s, l, g) => !!g && g.dim === 2 }),
         F('general.time', 'Time', 'select', { options: [['steady', 'Steady'], ['transient', 'Transient']], help: 'Steady finds the settled flow. Transient follows it through time.' }),
         F('', 'Gravity', 'heading'),
         F('general.gravity', 'Gravitational Acceleration', 'vec3', { unit: 'm/s²', help: 'Acts where density varies: choose Boussinesq or Ideal Gas under Materials.' }),
         F('', 'Operating Conditions', 'heading'),
-        F('general.pop', 'Operating Pressure', 'number', { unit: 'Pa', help: 'Every gauge pressure you enter is measured from this value.' })
+        F('general.pop', 'Operating Pressure', 'number', { unit: 'Pa', help: 'Every gauge pressure you enter is measured from this value.' }),
+        F('general.rhoOp', 'Operating Density', 'number', { unit: 'kg/m³', min: 0, opt: 1, hint: 'Automatic', alias: ['specified operating density'], help: 'Buoyancy is measured from this density. Empty uses the average at the start; for a room open to the outside, type the density of the outside air.', show: s => s.general.gravity.some(v => +v) && !['constant', 'boussinesq'].includes(s.material.density) })
       ]
     },
     {
@@ -58,7 +60,8 @@
       fields: [
         F('', 'Energy', 'heading'),
         F('models.energy', 'Energy Equation', 'bool', { help: 'Solves for temperature.', alias: ['heat transfer'], show: s => !gas(s) }),
-        F('', 'The energy equation is on because the density follows the ideal gas law.', 'note', { show: gas }),
+        F('', 'The energy equation is on because the density follows the ideal gas law, and it includes viscous heating.', 'note', { show: gas }),
+        F('models.heating', 'Viscous Heating', 'bool', { alias: ['heat from friction', 'viscous dissipation'], help: 'Friction inside the fluid warms it. Matters for thick fluids and thin gaps, such as polymers and bearings.', show: s => energy(s) && !gas(s) && viscous(s) }),
         F('', 'Viscous Model', 'heading'),
         F('models.visc', 'Model', 'select', {
           alias: ['flow model', 'viscous model', 'turbulence model'],
@@ -124,7 +127,10 @@
         F('', 'Moment Center', 'heading'),
         F('ref.cx', 'X-Coordinate', 'number', { unit: 'm' }),
         F('ref.cy', 'Y-Coordinate', 'number', { unit: 'm' }),
-        F('ref.cz', 'Z-Coordinate', 'number', { unit: 'm', show: d3 })
+        F('ref.cz', 'Z-Coordinate', 'number', { unit: 'm', show: d3 }),
+        F('', 'Directions of Drag and Lift', 'heading', { show: d3 }),
+        F('ref.along', 'Drag Direction', 'select', { alias: ['force vector', 'drag vector', 'stream direction'], options: SIX, def: '+x', show: d3, help: 'The way the stream flows.' }),
+        F('ref.up', 'Lift Direction', 'select', { alias: ['force vector', 'lift vector', 'up direction', 'up axis'], options: SIX, def: '+y', show: d3, help: 'Up, for lift. Side force is measured across both.' })
       ]
     },
     {
@@ -135,6 +141,7 @@
       fields: [
         F('', 'Pressure-Velocity Coupling', 'heading'),
         F('methods.scheme', 'Scheme', 'select', { alias: ['pressure-velocity coupling'], options: [['simple', 'SIMPLE'], ['simplec', 'SIMPLEC'], ['piso', 'PISO']], help: 'SIMPLEC is quickest for most steady cases. SIMPLE is the most forgiving. PISO suits transient runs.' }),
+        F('methods.pace', 'Pseudo Time Method', 'select', { alias: ['pseudo transient', 'local time step', 'pseudo time'], options: [['uniform', 'Off'], ['local', 'Local Time Step']], def: 'local', help: 'Holds each cell back by how fast the flow passes through it, so thin wall layers settle in far fewer iterations; the converged answer is the same. Off uses the under-relaxation factors alone.', show: s => !tr(s) }),
         F('', 'Spatial Discretization', 'heading'),
         F('methods.grad', 'Gradient', 'select', { alias: ['gradients'], options: [['lsq', 'Least Squares Cell Based'], ['gg', 'Green-Gauss Cell Based']] }),
         F('methods.mom', 'Momentum', 'select', { options: [['second', 'Second Order Upwind'], ['first', 'First Order Upwind'], ['central', 'Central Differencing, 90% Blend']] }),
@@ -164,7 +171,9 @@
         F('controls.mut', 'Turbulent Viscosity', 'number', { min: 0.01, max: 1, step: 0.05, show: turb }),
         F('controls.T', 'Energy', 'number', { min: 0.01, max: 1, step: 0.05, show: energy }),
         F('controls.s', 'Tracer', 'number', { min: 0.01, max: 1, step: 0.05, show: s => s.models.scalar }),
-        F('', 'How much of each update is applied per iteration. Lower is steadier, higher is quicker.', 'note')
+        F('', 'How much of each update is applied per iteration. Lower is steadier, higher is quicker.', 'note'),
+        F('', 'Limits', 'heading', { show: turb }),
+        F('controls.mutMax', 'Maximum Turbulent Viscosity Ratio', 'number', { min: 1, opt: 1, hint: 'Automatic', alias: ['turbulent viscosity limit', 'viscosity ratio limit'], help: 'Turbulent over molecular viscosity. Empty uses 100,000, or more for a very large body, because the mixing behind it grows with its size.', show: turb })
       ]
     },
     { id: 'monitors', group: 'solution', title: 'Monitors', alias: ['convergence'], fields: [] },
@@ -175,6 +184,10 @@
       title: 'Residuals',
       alias: ['residual monitors', 'scaled residuals', 'convergence criteria', 'convergence targets'],
       fields: [
+        F('conv.print', 'Print to Console', 'bool', { def: true, alias: ['print residuals', 'iteration history'], help: 'Writes the residuals and your report values as numbers while it calculates.' }),
+        F('conv.reports', 'Stop When Reports Are Steady', 'bool', { def: false, alias: ['monitor convergence', 'stop when settled', 'report convergence'], help: 'Ends a steady run once every report value has stood still for a while, whatever the residuals say.', show: s => !tr(s) }),
+        F('conv.window', 'Iterations to Watch', 'number', { min: 10, step: 10, def: 100, show: s => !tr(s) && s.conv.reports }),
+        F('conv.within', 'Steady Within', 'number', { unit: '%', min: 1e-9, def: 0.1, show: s => !tr(s) && s.conv.reports }),
         F('conv.on', 'Check Convergence', 'bool', { alias: ['stop at these residuals'], help: 'Stops a steady run, and ends each time step, once every residual is below its criterion.' }),
         F('', 'Absolute Criteria', 'heading'),
         F('conv.cont', 'Continuity', 'number', { min: 0, show: s => s.conv.on }),
@@ -197,12 +210,14 @@
             ['hybrid', 'Hybrid Initialization'],
             ['values', 'Standard Initialization'],
             ['expr', 'Initialization by Formula'],
+            ['previous', 'From the Last Result'],
             ['inlet', 'Inlet Values Everywhere', s => s.init.mode === 'inlet'],
             ['saved', 'Saved Flow of This Example', s => !!s.init.start]
           ]
         }),
         F('', 'Solves a quick ideal-flow problem first, so the first iterations already follow the shape.', 'note', { show: s => s.init.mode === 'hybrid' }),
         F('', 'Starts from a flow that has already developed, stored with the example.', 'note', { show: s => s.init.mode === 'saved' }),
+        F('', 'Run a coarse mesh first, then build a finer one: its run starts from the coarse answer and settles in far fewer iterations.', 'note', { show: s => s.init.mode === 'previous' }),
         F('', 'Use x, y and z. Example: x < 0.1 && y < 0.2 ? 350 : 300. Leave a box empty to keep the inlet value.', 'note', { show: s => s.init.mode === 'expr' }),
         F('', 'Initial Values', 'heading'),
         F('init.p', 'Gauge Pressure', 'expr', { unit: 'Pa', opt: 1, show: s => /values|expr/.test(s.init.mode) }),
@@ -223,8 +238,13 @@
       fields: [
         F('run.iter', 'Number of Iterations', 'number', { min: 1, step: 1, alias: ['iterations'], show: s => !tr(s) }),
         F('run.steps', 'Number of Time Steps', 'number', { min: 1, step: 1, alias: ['number of steps'], show: tr }),
+        F('run.advance', 'Time Advancement', 'select', { alias: ['adaptive time step', 'variable time step'], options: [['fixed', 'Fixed'], ['adaptive', 'Adaptive']], def: 'fixed', help: 'Adaptive changes the step so that the Courant number stays near a target.', show: tr }),
+        F('run.cfl', 'Target Courant Number', 'number', { min: 0.01, def: 2, alias: ['CFL'], show: s => tr(s) && s.run.advance === 'adaptive' }),
+        F('run.dtMin', 'Smallest Time Step', 'number', { unit: 's', min: 0, opt: 1, hint: 'No limit', show: s => tr(s) && s.run.advance === 'adaptive' }),
+        F('run.dtMax', 'Largest Time Step', 'number', { unit: 's', min: 0, opt: 1, hint: 'No limit', show: s => tr(s) && s.run.advance === 'adaptive' }),
         F('run.dt', 'Time Step Size', 'number', { unit: 's', min: 1e-15, alias: ['time step', 'dt'], show: tr }),
         F('run.inner', 'Max Iterations/Time Step', 'number', { min: 1, step: 1, alias: ['iterations per step'], show: tr }),
+        F('run.every', 'Reporting Interval', 'number', { min: 1, step: 1, def: 1, alias: ['print every', 'print interval'], help: 'A line in the console every so many iterations or time steps.', show: s => s.conv.print !== false }),
         F('run.mean', 'Data Sampling for Time Statistics', 'bool', { alias: ['time averages'], help: 'Adds mean velocity and mean pressure to the results.', show: tr })
       ]
     },
@@ -327,14 +347,16 @@
   ];
 
   /* ---------- cell zones ---------- */
+  // a solid zone has no flow, so it shows neither resistance nor momentum sources
+  const flows = (s, l, geo) => !(geo && geo.cellZones.find(z => s.cells[z.name] === l) || { type: 'fluid' }).type.includes('solid');
   const cell = [
-    F('porous', 'Porous Zone', 'bool', { alias: ['porous'], help: 'Adds the resistance of a filter, screen or packed bed.' }),
-    F('perm', 'Viscous Resistance', 'number', { unit: '1/m²', min: 0, def: 0, help: 'One over the permeability.', show: (s, l) => !!l.porous }),
-    F('C2', 'Inertial Resistance', 'number', { unit: '1/m', min: 0, def: 0, show: (s, l) => !!l.porous }),
+    F('porous', 'Porous Zone', 'bool', { alias: ['porous'], help: 'Adds the resistance of a filter, screen or packed bed.', show: flows }),
+    F('perm', 'Viscous Resistance', 'number', { unit: '1/m²', min: 0, def: 0, help: 'One over the permeability.', show: (s, l, geo) => !!l.porous && flows(s, l, geo) }),
+    F('C2', 'Inertial Resistance', 'number', { unit: '1/m', min: 0, def: 0, show: (s, l, geo) => !!l.porous && flows(s, l, geo) }),
     F('', 'Source Terms', 'heading'),
-    F('fx', 'X Momentum', 'expr', { unit: 'N/m³', opt: 1, alias: ['force along x'] }),
-    F('fy', 'Y Momentum', 'expr', { unit: 'N/m³', opt: 1, alias: ['force along y'] }),
-    F('fz', 'Z Momentum', 'expr', { unit: 'N/m³', opt: 1, alias: ['force along z'], show: d3 }),
+    F('fx', 'X Momentum', 'expr', { unit: 'N/m³', opt: 1, alias: ['force along x'], show: flows }),
+    F('fy', 'Y Momentum', 'expr', { unit: 'N/m³', opt: 1, alias: ['force along y'], show: flows }),
+    F('fz', 'Z Momentum', 'expr', { unit: 'N/m³', opt: 1, alias: ['force along z'], show: (s, l, geo) => d3(s, l, geo) && flows(s, l, geo) }),
     F('q', 'Energy', 'expr', { unit: 'W/m³', opt: 1, alias: ['heat source'], show: energy })
   ];
 
@@ -344,6 +366,7 @@
     R('pressure', 'Static Pressure', 'Pa', 'Pressure', undefined, { alias: ['pressure'] }),
     R('pressure-coefficient', 'Pressure Coefficient', '', 'Pressure'),
     R('total-pressure', 'Total Pressure', 'Pa', 'Pressure'),
+    R('dynamic-pressure', 'Dynamic Pressure', 'Pa', 'Pressure', undefined, { alias: ['velocity pressure'] }),
     R('absolute-pressure', 'Absolute Pressure', 'Pa', 'Pressure'),
     R('mean-pressure', 'Mean Static Pressure', 'Pa', 'Pressure', s => tr(s) && !!s.run.mean),
     R('velocity-magnitude', 'Velocity Magnitude', 'm/s', 'Velocity', undefined, { alias: ['speed', 'velocity'] }),
@@ -351,7 +374,8 @@
     R('y-velocity', 'Y Velocity', 'm/s', 'Velocity'),
     R('z-velocity', 'Z Velocity', 'm/s', 'Velocity', (s, g) => !!g && g.dim === 3),
     R('mach-number', 'Mach Number', '', 'Velocity', gas),
-    R('vorticity', 'Vorticity', '1/s', 'Velocity', undefined, { signed: true }),
+    R('vorticity', 'Vorticity', '1/s', 'Velocity'),
+    R('stream-function', 'Stream Function', 'kg/s', 'Velocity', (s, g) => !!g && g.dim === 2, { alias: ['streamfunction'] }),
     R('strain-rate', 'Strain Rate', '1/s', 'Velocity'),
     R('q-criterion', 'Q-Criterion', '1/s²', 'Velocity'),
     R('mean-velocity-magnitude', 'Mean Velocity Magnitude', 'm/s', 'Velocity', s => tr(s) && !!s.run.mean),
@@ -365,10 +389,12 @@
     R('modified-viscosity', 'Modified Turbulent Viscosity', 'm²/s', 'Turbulence', fam('sa')),
     R('turbulent-viscosity', 'Turbulent Viscosity', 'Pa·s', 'Turbulence', s => turb(s) || s.models.visc === 'les'),
     R('viscosity-ratio', 'Turbulent Viscosity Ratio', '', 'Turbulence', s => turb(s) || s.models.visc === 'les'),
-    R('y-plus', 'Wall Y+', '', 'Wall Values', viscous, { alias: ['yplus', 'y plus', 'wall yplus'] }),
+    R('y-plus', 'Wall Y+', '', 'Wall Values', viscous, { alias: ['y+', 'yplus', 'y plus', 'wall yplus'] }),
     R('wall-shear-stress', 'Wall Shear Stress', 'Pa', 'Wall Values', viscous),
     R('skin-friction-coefficient', 'Skin Friction Coefficient', '', 'Wall Values', viscous),
     R('wall-heat-flux', 'Wall Heat Flux', 'W/m²', 'Wall Values', energy, { alias: ['surface heat flux', 'total surface heat flux'] }),
+    R('orthogonal-quality', 'Orthogonal Quality', '', 'Mesh', undefined, { alias: ['cell quality', 'mesh quality'] }),
+    R('skewness', 'Skewness', '', 'Mesh', undefined, { alias: ['cell skewness'] }),
     R('wall-distance', 'Wall Distance', 'm', 'Mesh'),
     R('cell-volume', 'Cell Volume', 'm³', 'Mesh', undefined, { alias: ['cell size'] }),
     R('mass-imbalance', 'Mass Imbalance', 'kg/s', 'Mesh')
@@ -393,10 +419,11 @@
     T('STL Part', 'mesh', 'geometry import|cad|import geometry|wind tunnel|external aero|enclosure', '#template'),
     T('Sketch a Shape', 'mesh', 'draw geometry|sketcher|own geometry|2d geometry', '#template'),
     T('Airfoil Shape', 'mesh', 'NACA|wing section|aerofoil|naca 0012', '#template'),
-    T('Axisymmetric', 'mesh', '2D axisymmetric|pipe mesh|body of revolution|2D space', '#template'),
+    T('Axisymmetric', 'general', '2D axisymmetric|body of revolution|2D space|planar|rotational symmetry', '#space'),
+    T('Pipe, Axisymmetric', 'new:channel?kind=pipe (axisymmetric)', 'pipe mesh|round pipe|axisymmetric pipe|tube'),
     T('Zone Names', 'bcs', 'boundary names|named selections|zones'),
     // general
-    T('Steady or Transient', 'general', 'unsteady|transient|time dependent|steady state|pseudo transient', 'general.time'),
+    T('Steady or Transient', 'general', 'unsteady|transient|time dependent|steady state', 'general.time'),
     T('Gravity', 'general', 'gravitational acceleration|buoyancy|hydrostatic', 'general.gravity'),
     T('Operating Pressure', 'general', 'reference pressure|operating conditions|atmospheric pressure', 'general.pop'),
     T('Pressure-Based Solver', 'general', 'solver type|segregated solver|pressure based', '', 'Rillwork always solves pressure-based.'),
@@ -462,6 +489,9 @@
     T('Compute From', 'ref', 'compute from inlet|take from the inlet', '#from'),
     T('Moment Center', 'ref', 'moment centre|quarter chord|pitching moment', 'ref.cx'),
     // methods
+    T('Pseudo Time Method', 'methods', 'pseudo transient|pseudo-transient|local time step|false time step', 'methods.pace'),
+    T('Viscous Heating', 'models', 'viscous dissipation|frictional heating|shear heating|heat from friction', 'models.heating'),
+    T('Operating Density', 'general', 'specified operating density|buoyancy reference density', 'general.rhoOp'),
     T('Pressure-Velocity Coupling', 'methods', 'p-v coupling|coupling scheme|coupling', 'methods.scheme'),
     T('SIMPLE', 'methods', 'simple scheme', 'methods.scheme'),
     T('SIMPLEC', 'methods', 'simple-consistent|consistent simple', 'methods.scheme'),
@@ -478,6 +508,8 @@
     T('Multigrid', 'methods', 'AMG|algebraic multigrid|linear solver|V-cycle', 'methods.scheme', 'Built in and automatic; there is nothing to set.'),
     // controls
     T('Under-Relaxation Factors', 'controls', 'URF|relaxation|under relaxation|relaxation factors|damping', 'controls.u'),
+    T('Solution Limits', 'controls', 'limits|maximum turbulent viscosity ratio|turbulent viscosity limited|viscosity ratio limit', 'controls.mutMax'),
+    T('Interpolate Solution', 'init', 'interpolate data|interpolate solution|start from coarse|from the last result|full multigrid|FMG', 'init.mode', 'Run a coarse mesh, set the method to From the Last Result, then build the fine mesh.'),
     T('Pressure Under-Relaxation', 'controls', 'pressure relaxation|pressure URF', 'controls.p'),
     T('Diverging Solution', 'controls', 'divergence|blow up|floating point|unstable|not converging|diverged', 'controls.u', 'Lower these, or switch Momentum to First Order Upwind for the first iterations.'),
     // monitors
@@ -514,11 +546,19 @@
     T('Line Surface', 'line', 'line/rake|rake|centerline'),
     T('Point Surface', 'point', 'probe|value at a point|sample|point value'),
     T('XY Plot', 'xyplot', 'line plot|profile plot|graph|chart|centreline plot'),
+    T('Adaptive Time Step', 'run', 'adaptive time stepping|variable time step|automatic time step|CFL based time step', 'run.advance'),
+    T('Stop When Reports Are Steady', 'residuals', 'stop when settled|monitor convergence|report convergence|convergence conditions', 'conv.reports'),
+    T('Orthogonal Quality', 'mesh', 'skewness|mesh quality|mesh metrics', '#quality'),
+    T('Force Vector', 'forces', 'force direction|drag direction|lift direction', ''),
+    T('Plane Surface', 'surfaces', 'create plane|slice|section plane|cut plane'),
+    T('Export Report Values', 'do:reports', 'export monitor|write monitor|monitor file|report file|write to file|save monitor data'),
+    T('Inlet Speed', 'bcs', 'speed|wind speed|flow speed|inlet velocity|free stream velocity', 'U@velocity-inlet'),
+    T('Contour Lines', 'contours', 'unfilled contours|line contours|isolines|filled contours|filled', '', 'Contours are filled bands here. For single lines, use an iso-surface; in 2D it draws a line.'),
     T('Compare with Test Data', 'xyplot', 'experimental data|overlay data|measured data|file data|load file', '#overlay'),
     T('Forces', 'forces', 'force report|drag force|lift force|pressure force|viscous force'),
     T('Fluxes', 'fluxes', 'mass balance|flux report|mass flow rate|net flux|continuity check|conservation'),
     T('Total Heat Transfer Rate', 'fluxes', 'heat balance|heat transfer rate|heat flux report'),
-    T('Surface Integrals', 'surfint', 'surface averages|area-weighted average|mass-weighted average|facet average|facet maximum|integral|outlet average'),
+    T('Surface Integrals', 'surfint', 'surface averages|facet maximum|facet minimum|volume flow rate|flow rate|facet maximum|facet minimum|volume flow rate|flow rate|area-weighted average|mass-weighted average|facet average|facet maximum|integral|outlet average'),
     T('Volume Integrals', 'volint', 'volume averages|volume-average|mass average'),
     T('Pressure Drop', 'surfint', 'delta p|pressure loss|head loss', '', 'Compute the area-weighted average of static pressure on the inlet and on the outlet, then subtract.'),
     T('Custom Field Function', 'contours', 'your own field|user field|field formula|calculator|derived quantity|custom field functions', '#custom'),
@@ -526,7 +566,7 @@
     T('Checks and Limits', 'checks', 'validation|verification|benchmark|accuracy|test cases|certified'),
     // files and working
     T('Write Case and Data', 'do:save', 'save the case|save|save case|case and data|.cas|.dat|save project|write case|write data'),
-    T('Read Case', 'do:open', 'open a case|open|load case|read data|open project'),
+    T('Read Case and Data', 'do:open', 'open a case|open|load case|read data|open project'),
     T('Examples', 'do:examples', 'ready-made cases|tutorial|sample|demo|getting started|templates'),
     T('Script', 'do:script', 'journal|journal file|read journal|TUI|text commands|batch|macro|scheme|python|automation|console commands'),
     T('Save Picture', 'do:image', 'save a picture|export image|hardcopy|screenshot|png'),
@@ -537,6 +577,7 @@
   // things people look for that this version does not have; a real entry with the same words replaces these
   const M = (term, alias, near, go, field) => ({ term, alias: alias.split('|'), missing: true, near, go, field });
   search.push(
+    M('Rename a Zone', 'rename zone|zone name|rename boundary', 'Name zones in the program that made the mesh, in the sketch, or on the CAD page.', 'bcs'),
     M('Species and Combustion', 'reacting flow|species transport|flame|eddy dissipation|burning|chemistry|reaction|premixed|non-premixed|pdf|combustion', 'The tracer shows how two streams mix, without reactions.', 'models', 'models.scalar'),
     M('Multiphase', 'VOF|volume of fluid|free surface|eulerian|mixture model|bubbles|sloshing|open channel|two phase|two-phase|surface tension', 'Particles follow the flow one way, which covers thin sprays and dust.', 'tracks'),
     M('Boiling and Condensation', 'phase change|evaporation|cavitation|melting|solidification|freezing', 'Nothing close yet.', 'models'),
@@ -547,13 +588,13 @@
     M('Detached Eddy Simulation', 'DES|DDES|IDDES|SAS|hybrid RANS LES', 'Use SST for averages or large eddy for resolved turbulence.', 'models', 'models.visc'),
     M('Realizable k-epsilon', 'realizable|realisable|rke', 'RNG k-epsilon is the closest.', 'models', 'models.visc'),
     M('Standard k-omega', 'wilcox|k-omega standard|BSL|GEKO', 'SST is the closest.', 'models', 'models.visc'),
+    M('Sliding Mesh', 'sliding mesh|sliding interface|mixing plane|rotor-stator|overset|chimera', 'A rotating cell zone gives the averaged flow around a rotor.', 'cells'),
     M('Reynolds Stress Model', 'RSM|second moment closure|seven equation', 'SST is the closest.', 'models', 'models.visc'),
     M('Transition Model', 'transition|gamma-re-theta|intermittency|k-kl-omega|laminar-turbulent transition', 'All turbulence models here treat the boundary layer as turbulent from the start.', 'models', 'models.visc'),
     M('Coupled Solver', 'coupled|coupled scheme|pseudo-transient coupled', 'SIMPLEC is the quickest here.', 'methods', 'methods.scheme'),
     M('Density-Based Solver', 'density based|roe|AUSM|hypersonic|explicit solver', 'The pressure-based solver handles shocks with the ideal gas law; Mach 2 is checked.', 'material', 'material.density'),
     M('QUICK Scheme', 'quick|MUSCL|third order', 'Second Order Upwind is the closest.', 'methods', 'methods.mom'),
     M('Full Multigrid Initialization', 'FMG|full multigrid start', 'Hybrid Initialization does the same job.', 'init', 'init.mode'),
-    M('Adaptive Time Stepping', 'adaptive time step|variable time step|automatic time step', 'Watch the Courant number in the status line and set the step yourself.', 'run', 'run.dt'),
     M('Mesh Adaption', 'adapt|adaptive mesh|adaptive refinement|gradient adaption|AMR|y+ adaption', 'Change the element size or inflation layers and rebuild.', 'mesh'),
     M('Mesh Interface', 'non-conformal|nonconformal interface|interface zone|mesh merge', 'The mesh must be joined before you read it in.', 'mesh', '#files'),
     M('Porous Jump', 'thin porous|baffle|perforated plate|pressure jump', 'Mark a thin region as a cell zone and make it porous.', 'cells'),
@@ -563,11 +604,10 @@
     M('Real Gas', 'redlich-kwong|peng-robinson|NIST|refprop|equation of state', 'Only the ideal gas law is available.', 'material', 'material.density'),
     M('Acoustics', 'FW-H|ffowcs|noise|aeroacoustics|broadband noise', 'Nothing close yet.', 'monitors'),
     M('Heat Exchanger Model', 'heat exchanger|radiator|NTU', 'Make the core a porous zone with an energy source.', 'cells'),
-    M('Parallel and GPU', 'parallel|HPC|cluster|cores|MPI|GPU|multi-core|processors', 'The solver runs on one processor core in your browser.', 'run'),
+    MR.desk ? { term: 'Parallel and GPU', go: 'ext:parallel', alias: ['parallel', 'HPC', 'cores', 'GPU', 'multi-core', 'processors'] } : M('Parallel and GPU', 'parallel|HPC|cluster|cores|MPI|GPU|multi-core|processors', 'The solver runs on one processor core in your browser.', 'run'),
     M('Parameter Study', 'design points|parametric|sweep|parameter set|DOE|optimisation|optimization|adjoint', 'A script can step through values one after the other.', 'do:script'),
     M('Report Document', 'report generator|html report|pdf report|summary report', 'Save pictures and plot data, or copy the report tables.', 'reports'),
     { ...M('Animation', 'solution animation|movie|video|frames', 'Transient results update on screen while they run; save pictures as you go.', 'do:image'), unless: () => !!MR.movie },
-    M('Stream Function', 'streamfunction', 'Pathlines show the same thing.', 'lines'),
     M('Spectrum', 'FFT|frequency|strouhal|power spectral density|PSD', 'Read the period off the monitor plot, or copy its numbers.', 'monitors'),
     M('Batteries and Electromagnetics', 'battery|fuel cell|MHD|electric field|joule heating|electrochemistry', 'Use an energy source for known losses.', 'cells')
   );
@@ -582,6 +622,16 @@
     { id: 'drag', name: 'Drag Coefficient', kind: 'coef', dir: 'drag', angle: angle || 0, zones },
     { id: 'lift', name: 'Lift Coefficient', kind: 'coef', dir: 'lift', angle: angle || 0, zones }
   ];
+  // unit vectors of drag, lift and side force. In 3D they follow the directions under Reference Values; angle (degrees) turns the stream from drag towards lift
+  MR.forceWays = (ref, dim, angle) => {
+    const way = (t, d) => ((t = String(dim === 3 ? t || d : d)), [0, 1, 2].map(i => ('xyz'[i] === t.slice(-1) ? (t[0] === '-' ? -1 : 1) : 0))),
+      a = ((+angle || 0) * Math.PI) / 180,
+      s = way(ref && ref.along, '+x'),
+      u = way(ref && ref.up, '+y'),
+      drag = s.map((v, i) => v * Math.cos(a) + u[i] * Math.sin(a)),
+      lift = u.map((v, i) => v * Math.cos(a) - s[i] * Math.sin(a));
+    return { drag, lift, side: [0, 1, 2].map(i => drag[(i + 1) % 3] * lift[(i + 2) % 3] - drag[(i + 2) % 3] * lift[(i + 1) % 3]) };
+  };
   const examples = [
     {
       id: 'street',
@@ -601,7 +651,7 @@
         s.monitors = coef(['body']);
       },
       auto: true,
-      view: { field: 'vorticity', map: 'diverging', range: [-3, 3], zoom: { lo: [-2.2, -2.7], hi: [12.5, 2.7] } }
+      view: { field: 'vorticity', bands: 21, range: [-3, 3], zoom: { lo: [-2.2, -2.7], hi: [12.5, 2.7] } }
     },
     {
       id: 'airfoil',
@@ -632,7 +682,7 @@
         Object.assign(s.ref, { rho: 1, U: 1, A: 1, L: 1 });
         s.run.iter = 500;
       },
-      view: { field: 'x-velocity', map: 'diverging', lines: { line: { a: [0.4, 0.05, 0], b: [0.4, 1.95, 0] }, n: 16, both: true }, zoom: { lo: [-3, 0], hi: [11, 2] } }
+      view: { field: 'x-velocity', lines: { line: { a: [0.4, 0.05, 0], b: [0.4, 1.95, 0] }, n: 16, both: true }, zoom: { lo: [-3, 0], hi: [11, 2] } }
     },
     {
       id: 'blocks',
@@ -648,6 +698,8 @@
         Object.assign(s.bc.blocks, { thermal: 'flux', q: 300 });
         Object.assign(s.ref, { rho: 1.1614, U: 0.6, A: 0.02, L: 0.02 });
         s.run.iter = 500;
+        // the flow behind the blocks never stops swaying a little, so the run ends when the temperature stands still
+        Object.assign(s.conv, { reports: true, window: 200, within: 0.1 });
         s.monitors = [{ id: 'hot', name: 'Hottest Block Surface', kind: 'surface', zone: 'blocks', field: 'temperature', how: 'max' }];
       },
       view: { field: 'temperature' }
@@ -666,8 +718,13 @@
         Object.assign(s.bc['inlet-main'], { U: 1, T: 290, s: 0 });
         Object.assign(s.bc['inlet-branch'], { U: 1.5, T: 330, s: 1 });
         Object.assign(s.ref, { rho: 998.2, U: 1, A: 0.1, L: 0.1 });
-        s.run.iter = 400;
-        s.monitors = [{ id: 'tout', name: 'Outlet Temperature', kind: 'surface', zone: 'outlet', field: 'temperature', how: 'mass' }];
+        s.run.iter = 600;
+        s.monitors = [
+          { id: 'tout', name: 'Outlet Temperature', kind: 'surface', zone: 'outlet', field: 'temperature', how: 'mass' },
+          { id: 'mix', name: 'Highest Tracer at the Outlet', kind: 'surface', zone: 'outlet', field: 'tracer', how: 'max' }
+        ];
+        // mass settles last by far; the mixing at the outlet is what this case is about, so the run ends when that stands still
+        Object.assign(s.conv, { reports: true, window: 100, within: 0.05 });
       },
       view: { field: 'tracer' }
     },
@@ -782,7 +839,7 @@
     ['cad', 'Meshing complicated CAD. One closed STL part in a tunnel works; assemblies do not.'],
     ['transition', 'Predicting where a boundary layer turns turbulent.'],
     ['roughness', 'Rough walls.'],
-    ['size', 'Very large meshes. It runs on one processor core, so a few hundred thousand cells is the practical limit.'],
+    ['size', MR.desk ? 'Meshes beyond the memory of one computer.' : 'Very large meshes. In the browser it runs on one processor core, so a few hundred thousand cells is the practical limit.'],
     ['signoff', 'Certified results. Check anything that matters against a second method or a test before you rely on it.']
   ].map(([id, text]) => ({ id, text }));
 
@@ -853,17 +910,22 @@
   };
 
   /* ---------- names: one style for everything on screen, add-ons included ---------- */
+  const UNIT = /^(in|ft|yd|mi|mil|mph|kn|lb|lbf|oz|dyn|erg|cal|kcal|gpm|cfm|psi|psf|rpm|deg|rad|bar|atm|torr|poise|slug)$/;
   const SMALL = /^(a|an|the|of|in|on|at|to|by|for|from|with|and|or|per|as|than|but|nor|via)$/,
-    US = [[/metre/g, 'meter'], [/Metre/g, 'Meter'], [/olour/g, 'olor'], [/entre\b/g, 'enter'], [/apour/g, 'apor'], [/luminium/g, 'luminum'], [/\bGrey/g, 'Gray']];
+    US = [[/metre/g, 'meter'], [/Metre/g, 'Meter'], [/olour/g, 'olor'], [/\bcentre/g, 'center'], [/\bCentre/g, 'Center'], [/litre/g, 'liter'], [/fluidised/g, 'fluidized'], [/optimis/g, 'optimiz'], [/apour/g, 'apor'], [/luminium/g, 'luminum'], [/\bGrey/g, 'Gray']];
   // "Second-order upwind" -> "Second-Order Upwind"; symbols, units and words with capitals stay as they are
   MR.titleCase = function (s) {
     if (typeof s !== 'string' || !s) return s;
+    if (!/\s/.test(s) && (/[/²³·°]/.test(s) || UNIT.test(s))) return s; // a unit
+    const units = /\([^()]*\w\/\w[^()]*\)/.exec(s); // units in brackets
+    if (units) return MR.titleCase(s.slice(0, units.index).trimEnd()) + ' ' + units[0] + MR.titleCase(s.slice(units.index + units[0].length));
     for (const [a, b] of US) s = s.replace(a, b);
     let first = true;
     return s.replace(/[\p{L}\p{N}][\p{L}\p{N}'’²³ⁿ+]*/gu, (w, at) => {
       const start = first || at + w.length === s.length || /[:(]\s*$/.test(s.slice(0, at)),
         joined = /[-–/]$/.test(s.slice(0, at));
       first = false;
+      if (s[at - 1] === '.' && at > 1) return w; // a file ending
       if (/^[xyz]$/.test(w)) return w.toUpperCase();
       if (/[A-Z\d]/.test(w) || /^[a-z]$/.test(w) || /^[α-ωͰ-Ͽ]/.test(w)) return w;
       if (/^(epsilon|omega|theta|kappa|tau)$/.test(w) && joined) return w;
@@ -872,6 +934,11 @@
       return w[0].toUpperCase() + w.slice(1);
     });
   };
+  // for the pages add-ons draw themselves: buttons, labels, table heads and choices are names too. Sentences, and names of zones, are left alone
+  MR.named = (tag, kids, props) =>
+    /^(button|label|h3|h4|th|legend|option)\b/.test(tag)
+      ? kids.map(k => (Array.isArray(k) ? MR.named(tag, k, props) : typeof k === 'string' && /^\p{Lu}/u.test(k) && k.length < 48 && !/[.?!:;,]( |$)/.test(k) && !(props && props.value === k) ? MR.titleCase(k) : k))
+      : kids;
   // the usual names for what the add-ons bring; their own names stay searchable
   const PANEL_NAMES = {
     species: ['Species', 'models'],
@@ -889,7 +956,6 @@
   const FIELD_NAMES = {
     'models.nearWall': 'Near-Wall Treatment',
     'models.prodLimit': 'Production Limiter',
-    'models.viscousHeating': 'Viscous Heating',
     'material.mu0': 'Zero-Shear Viscosity',
     'material.muInf': 'Infinite-Shear Viscosity',
     'material.K': 'Consistency Index',
@@ -905,9 +971,11 @@
     Dh: 'Hydraulic Diameter',
     kin: 'Turbulent Kinetic Energy',
     ein: 'Dissipation Rate (Epsilon or Omega)',
-    weight: 'Flow Rate Weighting'
+    weight: 'Flow Rate Weighting',
+    data: 'Profile'
   };
   const OPTION_NAMES = {
+    mode: { data: 'Profile' },
     'models.visc': { rke: 'k-epsilon, Realizable', kw: 'k-omega, Standard', bsl: 'k-omega, BSL', sstdes: 'Detached Eddy, SST k-omega', sades: 'Detached Eddy, Spalart-Allmaras', smag: 'Large Eddy Simulation (Smagorinsky)', dsmag: 'Large Eddy Simulation (Dynamic Smagorinsky)' },
     'models.nearWall': { 'wall-function': 'Standard Wall Functions', 'two-layer': 'Enhanced (Two-Layer) Treatment' },
     turbBy: { ratio: 'Intensity and Viscosity Ratio', length: 'Intensity and Length Scale', diameter: 'Intensity and Hydraulic Diameter', values: 'k and Epsilon or Omega' }
@@ -915,15 +983,23 @@
   const VISC_ORDER = ['inviscid', 'laminar', 'sa', 'ke', 'rng', 'rke', 'kw', 'bsl', 'sst', 'sstdes', 'sades', 'les', 'smag', 'dsmag'];
   // a new setting for an existing panel goes next to what it belongs to: [its path, the setting it follows]
   const NEXT_TO = [
-    [/^models\.viscousHeating/, 'models.energy'],
     [/^models\./, 'models.visc'],
     [/^material\.rho/, 'material.rho'],
     [/^material\.(mu|lambda$|a$|tau0$|K$|n$|m$)/, 'material.n'],
     [/^material\.cp/, 'material.cp'],
     [/^material\.kt/, 'material.kt']
   ];
+  // sentences from add-ons: the names of pages as they are on screen, and one spelling
+  const SAYS = [[/\bParticles and droplets\b/g, 'Discrete Phase'], [/\bunder Boundaries\b/g, 'under Boundary Conditions'], [/\bunder Material\b(?!s)/g, 'under Materials'], [/\bunder Methods\b/g, 'under Solution Methods'], [/\bunder Controls\b/g, 'under Solution Controls'], [/\bColumns of numbers\b/g, 'Profile'], [/\bThe (forces|coefficients|values|fluxes) is\b/g, 'The $1 are']];
+  MR.wording = s => {
+    if (typeof s !== 'string') return s;
+    for (const [a, b] of SAYS.concat(US)) s = s.replace(a, b);
+    return s;
+  };
   function rename(f) {
-    if (!f || f.named || f.type === 'note') return f;
+    if (!f || f.named) return f;
+    if (f.help) f.help = MR.wording(f.help);
+    if (f.type === 'note') return (f.label = MR.wording(f.label)), (f.named = true), f;
     f.named = true;
     const was = f.label,
       path = f.path || '';
@@ -946,6 +1022,7 @@
   function join(old, list) {
     let slot = null; // where the setting before this one went, so its notes stay with it
     for (const f of list || []) {
+      if (f.path === 'models.viscousHeating') continue; // the solver does this itself now: models.heating
       const i = f.path ? old.fields.findIndex(q => q.path === f.path && q.type === f.type && (!q.show || !f.show || f.options)) : -1;
       if (i >= 0) {
         if (f.options && old.fields[i].options) {
@@ -993,17 +1070,23 @@
               list = list.filter(f => !known(f));
               i < 0 ? box.fields.push(...list) : box.fields.splice(i, 0, ...list);
             };
-          put(rest, ['Momentum']);
+          const profile = f => t === 'wall' && f.path === 'data'; // temperature or heat flux along the wall
+          put(rest.filter(f => !profile(f)), ['Momentum']);
+          put(rest.filter(profile), ['Thermal']);
           put(turb.filter(f => f.path !== 'turbBy'), ['Turbulence']);
           const by = turb.find(f => f.path === 'turbBy');
           if (by) box.fields.splice(box.fields.findIndex(f => f.type === 'heading' && f.label === 'Turbulence') + 1, 0, by);
         }
       }
       for (const t of x.bcTypes || []) if (!S.bcTypes.some(q => q[0] === t[0])) S.bcTypes.push(t);
-      S.cell.push(...(x.cell || []));
+      // what a solid is made of comes before its sources
+      const first = (x.cell || []).findIndex(f => f.label === 'Solid Material'),
+        end = first < 0 ? -1 : (x.cell || []).findIndex((f, i) => i > first && f.type === 'heading');
+      if (first >= 0) S.cell.unshift(...x.cell.slice(first, end < 0 ? undefined : end));
+      S.cell.push(...(x.cell || []).filter((f, i) => first < 0 || i < first || (end >= 0 && i >= end)));
       if (x.cellTypes) S.cellTypes = (S.cellTypes || []).concat(x.cellTypes);
       S.fields.push(...(x.results || []).filter(r => !S.fields.some(q => q.id === r.id)));
-      S.search.push(...(x.search || []));
+      S.search.push(...(x.search || []).filter(e => e.field !== 'models.viscousHeating'));
       S.examples.push(...(x.examples || []));
       if (x.templates && MR.templates) MR.templates.push(...x.templates.filter(t => !MR.templates.some(q => q.id === t.id)));
       if (x.limits) S.limits = S.limits.filter(l => !(x.limits.remove || []).includes(l.id)).concat((x.limits.add || []).map(l => (typeof l === 'string' ? { id: l, text: l } : l)));
@@ -1068,6 +1151,10 @@
     for (const k in d) {
       if (s[k] === undefined) s[k] = d[k];
       else if (d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) for (const q in d[k]) if (s[k][q] === undefined) s[k][q] = d[k][q];
+    }
+    if (s.models.viscousHeating !== undefined) {
+      if (s.models.viscousHeating) s.models.heating = true;
+      delete s.models.viscousHeating;
     }
     s.init = s.init || { mode: 'hybrid' };
     s.monitors = s.monitors || [];

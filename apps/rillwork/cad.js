@@ -26,6 +26,12 @@
     out() {
       return this.a.slice(0, this.n);
     }
+    // the same for the last time: the store itself is let go
+    end() {
+      const a = this.n === this.a.length ? this.a : this.a.slice(0, this.n);
+      this.a = null;
+      return a;
+    }
   }
   // whole number (up to 2^53) -> integer, open addressing
   class NumMap {
@@ -457,8 +463,9 @@
         continue;
       }
       const s = [a, b, c].sort((x, y) => x - y),
-        key = s[0] * np * 1.0 + s[1] + ':' + s[2];
-      if (seen.has(key)) {
+        key = raw.solid[t] + ':' + s[0] + ':' + s[1] + ':' + s[2]; // two bodies may share a face: each keeps its own
+      // two leaves of a wrapped skin may hang on the same points; dropping one would open it
+      if (!raw.wrapped && seen.has(key)) {
         dropped++;
         continue;
       }
@@ -479,6 +486,8 @@
     });
     const E = edgeTable(I, np),
       dir = u => (I[u] < I[3 * ((u / 3) | 0) + (((u % 3) + 1) % 3)] ? 1 : 0);
+    const many = new Map(); // all uses of the edges that more than two triangles share
+    for (let u = 0; u < 3 * nt; u++) if (E.c[E.of[u]] > 2) (many.get(E.of[u]) || many.set(E.of[u], []).get(E.of[u])).push(u);
     // walk each shell across its two-sided edges and flip triangles that disagree
     const comp = new Int32Array(nt).fill(-1),
       flip = new Uint8Array(nt),
@@ -495,14 +504,19 @@
         const t = list[h];
         for (let q = 0; q < 3; q++) {
           const e = E.of[3 * t + q];
-          if (E.c[e] !== 2) continue;
-          const u = E.u[e],
-            v = E.v[e],
-            w = ((u / 3) | 0) === t ? v : u,
+          let u = E.u[e],
+            v = E.v[e];
+          if (E.c[e] > 2) {
+            // where bodies touch, go on to the triangle of the same body
+            const same = many.get(e).filter(w => solid[(w / 3) | 0] === solid[t]);
+            if (same.length !== 2) continue;
+            [u, v] = same;
+          } else if (E.c[e] !== 2) continue;
+          const w = ((u / 3) | 0) === t ? v : u,
             n = (w / 3) | 0;
           if (comp[n] >= 0 || n === t) continue;
           comp[n] = id;
-          flip[n] = dir(u) !== dir(v) ? flip[t] : 1 - flip[t];
+          flip[n] = raw.wrapped ? 0 : dir(u) !== dir(v) ? flip[t] : 1 - flip[t]; // a wrapped skin is drawn facing outward
           nf += flip[n];
           list.push(n);
         }
@@ -552,6 +566,18 @@
       S.hi = hi;
       S.solid = solid[S.list[0]];
     }
+    // an open patch (much of its area looks one way) keeps the direction the file gives it; only near-closed shells can be judged by their volume
+    for (let e = 0; e < E.n; e++) if (E.c[e] === 1) shells[comp[(E.u[e] / 3) | 0]].open = true;
+    for (const S of shells) {
+      if (!S.open) continue;
+      const v = [0, 0, 0];
+      let all = 0;
+      for (const t of S.list) {
+        all += triArea(P, I, t, A);
+        for (let d = 0; d < 3; d++) v[d] += A[d];
+      }
+      S.sheet = Math.hypot(...v) > 0.45 * all;
+    }
     // outermost shells must face outward; a shell inside another one of the same solid is a cavity and must face inward
     if (shells.length < 400)
       for (const S of shells) {
@@ -578,7 +604,7 @@
           if (Math.abs(w) > 2 * Math.PI) depth++;
         }
         S.cavity = depth % 2 === 1;
-        if (S.vol < 0 !== S.cavity && Math.abs(S.vol) > 0) {
+        if (!S.sheet && !raw.wrapped && S.vol < 0 !== S.cavity && Math.abs(S.vol) > 0) {
           S.list.forEach(turn);
           S.vol = -S.vol;
           flipped += S.nf ? 0 : S.list.length;
@@ -587,14 +613,18 @@
     // open edges, grouped into holes. The width of a hole is four times its area over its rim: a long crack is narrow, however long it is.
     let open = 0,
       multi = 0;
-    const link = new Map();
+    const link = new Map(),
+      edgeAt = new Map();
     for (let e = 0; e < E.n; e++) {
       if (E.c[e] === 1) {
         const t = 3 * ((E.u[e] / 3) | 0),
           k = [0, 1, 2].find(q => I[t + q] === E.a[e]),
           on = I[t + ((k + 1) % 3)] === E.b[e] ? [E.a[e], E.b[e]] : [E.b[e], E.a[e]];
         open++;
-        for (const v of on) (link.get(v) || link.set(v, []).get(v)).push(on);
+        for (const v of on) {
+          (link.get(v) || link.set(v, []).get(v)).push(on);
+          edgeAt.set(v, e);
+        }
       } else if (E.c[e] > 2) multi++;
     }
     const holes = [],
@@ -626,7 +656,22 @@
         v[2] += (a[0] * c[1] - a[1] * c[0]) / 2;
         for (let d = 0; d < 3; d++) at[d] += l * (P[3 * s + d] + (a[d] + c[d]) / 2);
       }
-      holes.push({ size: (4 * Math.hypot(...v)) / (len || 1), at: at.map(x => x / (len || 1)) });
+      const t = (E.u[edgeAt.get(s)] / 3) | 0;
+      holes.push({ size: (4 * Math.hypot(...v)) / (len || 1), at: at.map(x => x / (len || 1)), sheet: !!shells[comp[t]].sheet });
+    }
+    // closed means that every side of every triangle is met by one that runs the other way
+    let uneven = 0;
+    {
+      const sum = new Int32Array(E.n);
+      for (let t = 0; t < nt; t++)
+        for (let k = 0; k < 3; k++) {
+          const a = I[3 * t + k],
+            b = I[3 * t + ((k + 1) % 3)];
+          // the sides of a triangle that was turned over are listed in another order
+          const e = [0, 1, 2].map(q => E.of[3 * t + q]).find(e => E.a[e] === Math.min(a, b) && E.b[e] === Math.max(a, b));
+          sum[e] += a < b ? 1 : -1;
+        }
+      for (let e = 0; e < E.n; e++) if (sum[e]) uneven++;
     }
     let ar = 0,
       volume = 0;
@@ -635,19 +680,23 @@
     const b = boundsOf(P),
       size = b.hi.map((v, d) => v - b.lo[d]),
       says = [];
-    says.push(
-      `${plural(nt, 'triangle')} in ${plural(shells.length, 'closed skin'.replace('closed ', open ? '' : 'closed '))}, ${size.map(mm).join(' × ')}.`,
-    );
-    if (open) {
-      holes.sort((x, y) => y.size - x.size);
+    says.push(`${plural(nt, 'triangle')} in ${plural(shells.length, open ? 'piece' : 'closed skin')}, ${size.map(mm).join(' × ')}.`);
+    const cut = holes.filter(q => !q.sheet).sort((x, y) => y.size - x.size),
+      sheets = shells.filter(S => S.sheet).length;
+    if (sheets === 1 && shells.length === 1) says.push('It is an open surface without thickness: a wall with fluid on both sides.');
+    else if (sheets)
       says.push(
-        `The skin is not closed: ${plural(holes.length, 'gap')}, ` +
-          (holes[0].size < 1e-4 * b.L
-            ? 'only hairline cracks, which do no harm.'
-            : `the widest about ${mm(holes[0].size)}. Gaps smaller than a cell are tolerated; close wider ones in CAD.`),
+        `${plural(sheets, 'open surface')} without thickness. Where they close a body together, it counts as solid; a sheet on its own becomes a wall with fluid on both sides.`,
       );
-    } else says.push('The skin is closed.');
-    if (multi) says.push(`${plural(multi, 'edge')} ${multi === 1 ? 'is' : 'are'} shared by more than two triangles, so some faces touch or overlap.`);
+    let warn = '';
+    if (cut.length && cut[0].size < 1e-4 * b.L) says.push('Hairline cracks between some faces were found; they do no harm.');
+    else if (cut.length)
+      warn = `The skin is not closed: ${plural(cut.length, 'gap')}, the widest about ${mm(cut[0].size)}. Gaps smaller than a cell are tolerated; close wider ones in CAD.`;
+    if (warn) says.push(warn);
+    if (!uneven) says.push('The skin is closed.');
+    else if (!open) says.push('Some faces are missing or doubled where bodies meet; what counts as inside is judged from all of them together.');
+    if (multi && !raw.wrapped)
+      says.push(`${plural(multi, 'edge')} ${multi === 1 ? 'is' : 'are'} shared by more than two triangles, so some faces touch or overlap.`);
     if (flipped) says.push(`${plural(flipped, 'triangle')} faced the wrong way and ${flipped === 1 ? 'was' : 'were'} turned over.`);
     if (dropped) says.push(`${plural(dropped, 'empty or repeated triangle')} ${dropped === 1 ? 'was' : 'were'} removed.`);
     if (b.L > 200 || b.L < 1e-4) says.push(`The part is ${mm(b.L)} long. If that looks wrong, change the file units.`);
@@ -660,7 +709,18 @@
       solid,
       solids: raw.solids,
       cadFace: cf,
-      raw: { name: raw.name, unit: raw.unit, pts: P0, tri: I, solid, solids: raw.solids, cadFace: cf, clean: true, found: { flipped, dropped } },
+      raw: {
+        name: raw.name,
+        unit: raw.unit,
+        pts: P0,
+        tri: I,
+        solid,
+        solids: raw.solids,
+        cadFace: cf,
+        wrapped: raw.wrapped,
+        clean: true,
+        found: { flipped, dropped },
+      },
       place: { unit, scale, rot: rot.slice() },
       gaps: holes,
       bounds: { lo: b.lo, hi: b.hi },
@@ -668,10 +728,12 @@
         triangles: nt,
         points: np,
         shells: shells.length,
-        closed: !open,
+        closed: !uneven,
         openEdges: open,
-        holes: holes.length,
-        largestHole: holes[0] ? holes[0].size : 0,
+        holes: cut.length,
+        largestHole: cut[0] ? cut[0].size : 0,
+        sheets,
+        warn,
         sharedEdges: multi,
         flipped,
         dropped,
@@ -681,6 +743,117 @@
         says,
       },
     };
+  };
+
+  /* Closes the flat openings of a skin, such as the ends of a pipe drawn as a surface only. Each opening becomes a face of its own, named opening-1,
+     opening-2, ... Returns the new part; part.capped counts the openings closed and part.uncapped those that are not flat. */
+  cad.cap = function (part) {
+    const R = part.raw,
+      P = R.pts,
+      I = R.tri,
+      E = edgeTable(I, P.length / 3),
+      nt = I.length / 3,
+      next = new Map(),
+      add = [],
+      whose = [],
+      caps = [];
+    let left = 0;
+    for (let e = 0; e < E.n; e++) {
+      if (E.c[e] !== 1) continue;
+      const t = (E.u[e] / 3) | 0,
+        k = [0, 1, 2].find(q => I[3 * t + q] === E.a[e]),
+        on = I[3 * t + ((k + 1) % 3)] === E.b[e],
+        [a, b] = on ? [E.a[e], E.b[e]] : [E.b[e], E.a[e]];
+      (next.get(b) || next.set(b, []).get(b)).push([a, t]); // the cap runs along the rim the other way round
+    }
+    const at = v => [P[3 * v], P[3 * v + 1], P[3 * v + 2]],
+      minus = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+      cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+      dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    for (const start of [...next.keys()]) {
+      const loop = [],
+        owner = (next.get(start) || [])[0];
+      let v = start;
+      while (next.has(v) && next.get(v).length) {
+        loop.push(v);
+        v = next.get(v).pop()[0];
+        if (v === start) break;
+      }
+      if (loop.length < 3 || v !== start) continue;
+      const o = at(loop[0]),
+        n = [0, 0, 0];
+      let rim = 0;
+      loop.forEach((v, i) => {
+        const a = minus(at(v), o),
+          b = minus(at(loop[(i + 1) % loop.length]), o),
+          c = cross(a, b);
+        rim += Math.hypot(...minus(a, b));
+        for (let d = 0; d < 3; d++) n[d] += c[d] / 2;
+      });
+      const area = Math.hypot(...n),
+        width = (4 * area) / rim,
+        u = n.map(x => x / (area || 1));
+      if (!(width > 1e-6 * rim)) continue; // a crack, not an opening
+      if (loop.some(v => Math.abs(dot(minus(at(v), o), u)) > 0.02 * width)) {
+        left++;
+        continue;
+      }
+      // cut off one corner after another
+      const e1 = minus(at(loop[1]), o),
+        l1 = Math.hypot(...e1) || 1,
+        x = e1.map(v => v / l1),
+        y = cross(u, x),
+        q = loop.map(v => [dot(minus(at(v), o), x), dot(minus(at(v), o), y)]),
+        L = loop.map((_, i) => i),
+        turn = (a, b, c) => (q[b][0] - q[a][0]) * (q[c][1] - q[a][1]) - (q[b][1] - q[a][1]) * (q[c][0] - q[a][0]),
+        first = add.length / 3;
+      while (L.length > 3) {
+        let best = -1,
+          good = -1;
+        for (let i = 0; i < L.length; i++) {
+          const a = L[(i + L.length - 1) % L.length],
+            b = L[i],
+            c = L[(i + 1) % L.length],
+            s = turn(a, b, c);
+          if (s <= 0 || L.some(k => k !== a && k !== b && k !== c && turn(a, b, k) >= 0 && turn(b, c, k) >= 0 && turn(c, a, k) >= 0)) continue;
+          // prefer corners that leave no thin triangle
+          const side = Math.max(
+            (q[a][0] - q[b][0]) ** 2 + (q[a][1] - q[b][1]) ** 2,
+            (q[c][0] - q[b][0]) ** 2 + (q[c][1] - q[b][1]) ** 2,
+            (q[a][0] - q[c][0]) ** 2 + (q[a][1] - q[c][1]) ** 2,
+          );
+          if (s / side > good) {
+            good = s / side;
+            best = i;
+          }
+        }
+        if (best < 0) best = 0;
+        add.push(loop[L[(best + L.length - 1) % L.length]], loop[L[best]], loop[L[(best + 1) % L.length]]);
+        L.splice(best, 1);
+      }
+      add.push(...L.map(i => loop[i]));
+      caps.push(nt + first);
+      while (whose.length < add.length / 3) whose.push([R.solid[owner[1]], caps.length]);
+    }
+    if (!caps.length)
+      throw Error(left ? 'The openings are not flat, so they cannot be closed here. Close them in CAD.' : 'There is no opening to close.');
+    const cf = R.cadFace,
+      top = cf ? cf.reduce((m, v) => Math.max(m, v), 0) : 0,
+      raw = {
+        ...R,
+        tri: Int32Array.from([...I, ...add]),
+        solid: Int32Array.from([...R.solid, ...whose.map(w => w[0])]),
+        cadFace: cf ? Int32Array.from([...cf, ...whose.map(w => top + w[1])]) : null,
+      },
+      q = cad.split(cad.prepare(raw, part.place), part.how);
+    // names given so far stay with their faces, found through a triangle of each
+    part.faces.forEach((f, i) => {
+      const g = q.faces[q.face[part.face.indexOf(i)]];
+      if (f.own) Object.assign(g, { name: f.name, own: true });
+      if (f.type) g.type = f.type;
+    });
+    caps.forEach((t, k) => Object.assign(q.faces[q.face[t]], { name: 'opening-' + (k + 1), own: true }));
+    return Object.assign(q, { capped: caps.length, uncapped: left });
   };
 
   /* ---------- splitting the skin into faces ---------- */
@@ -830,7 +1003,7 @@
     for (let e = 0; e < E.n; e++)
       if (E.c[e] === 2) {
         const [a, b] = pair(e);
-        if (face[a] === face[b] && dot(a, b, e) >= cosA) W.join(a, b);
+        if (part.raw.wrapped || (face[a] === face[b] && dot(a, b, e) >= cosA)) W.join(a, b);
       }
     const pid = new Map(),
       patch = new Int32Array(nt);
@@ -950,7 +1123,9 @@
 
   /* ---------- triangle tree: nearest point, crossings, and inside test ---------- */
   class BVH {
-    constructor(T) {
+    // closed: the triangles bound closed bodies, so inside and outside can be told by counting crossings
+    constructor(T, closed) {
+      this.closed = !!closed;
       const n = T.length / 9,
         idx = Int32Array.from({ length: n }, (_, i) => i),
         C = new Float64Array(3 * n);
@@ -1053,6 +1228,7 @@
       this.p = [0, 0, 0];
       this.q = [0, 0, 0];
       this.at = -1;
+      this.tiny = 1e-7 * Math.max(this.box[3] - this.box[0], this.box[4] - this.box[1], this.box[5] - this.box[2]);
     }
     gap(n, x, y, z) {
       const b = this.box,
@@ -1083,6 +1259,7 @@
             if (d < best) {
               best = d;
               this.at = idx[i];
+              this.pos = i;
               q[0] = o[0];
               q[1] = o[1];
               q[2] = o[2];
@@ -1105,6 +1282,89 @@
         }
       }
       return best;
+    }
+    around(x, y, z) {
+      const w = this.closed ? this.wound(x, y, z) : NaN;
+      return w === w ? w : this.winding(x, y, z);
+    }
+    /* How many times the point is wound round by a closed skin, counted along a slanted ray: 1 inside, 0 outside. NaN when the ray runs through
+       an edge, where the count cannot be trusted. Much quicker than winding(). */
+    wound(x, y, z) {
+      const { S, box, kid, st, ct, Q } = this,
+        dx = 0.5377213,
+        dy = 0.6140917,
+        dz = 0.5777129;
+      let sp = 1,
+        w = 0;
+      S[0] = 0;
+      while (sp) {
+        const n = S[--sp],
+          o = 6 * n,
+          t1 = Math.min((box[o + 3] - x) / dx, (box[o + 4] - y) / dy, (box[o + 5] - z) / dz);
+        if (t1 < 0 || Math.max((box[o] - x) / dx, (box[o + 1] - y) / dy, (box[o + 2] - z) / dz) > t1) continue;
+        if (kid[n] >= 0) {
+          S[sp++] = kid[n];
+          S[sp++] = kid[n] + 1;
+          continue;
+        }
+        for (let i = 9 * st[n]; i < 9 * (st[n] + ct[n]); i += 9) {
+          const ux = Q[i + 3] - Q[i],
+            uy = Q[i + 4] - Q[i + 1],
+            uz = Q[i + 5] - Q[i + 2],
+            vx = Q[i + 6] - Q[i],
+            vy = Q[i + 7] - Q[i + 1],
+            vz = Q[i + 8] - Q[i + 2],
+            px = dy * vz - dz * vy,
+            py = dz * vx - dx * vz,
+            pz = dx * vy - dy * vx,
+            sx = x - Q[i],
+            sy = y - Q[i + 1],
+            sz = z - Q[i + 2],
+            det = ux * px + uy * py + uz * pz,
+            size = Math.abs(ux * vy - uy * vx) + Math.abs(uy * vz - uz * vy) + Math.abs(uz * vx - ux * vz);
+          if (Math.abs(det) < 1e-9 * size) {
+            // the ray runs along the triangle: only a worry when it lies in its plane
+            const off = sx * (uy * vz - uz * vy) + sy * (uz * vx - ux * vz) + sz * (ux * vy - uy * vx);
+            if (Math.abs(off) < 1e-9 * size * (Math.abs(sx) + Math.abs(sy) + Math.abs(sz))) return NaN;
+            continue;
+          }
+          const a = (sx * px + sy * py + sz * pz) / det;
+          if (a < -1e-7 || a > 1 + 1e-7) continue;
+          const qx = sy * uz - sz * uy,
+            qy = sz * ux - sx * uz,
+            qz = sx * uy - sy * ux,
+            b = (dx * qx + dy * qy + dz * qz) / det;
+          if (b < -1e-7 || a + b > 1 + 1e-7) continue;
+          const t = (vx * qx + vy * qy + vz * qz) / det;
+          if (Math.abs(t) < this.tiny) return NaN; // the point lies on the skin
+          if (t < 0) continue;
+          if (a < 1e-7 || b < 1e-7 || a + b > 1 - 1e-7) return NaN;
+          w += det > 0 ? -1 : 1; // leaving through a face that looks along the ray counts one
+        }
+      }
+      return w;
+    }
+    // true when the box lo-hi overlaps the box of any triangle
+    overlaps(lo, hi) {
+      const { S, box, kid, st, ct, Q } = this;
+      let sp = 1;
+      S[0] = 0;
+      while (sp) {
+        const n = S[--sp],
+          o = 6 * n;
+        if (box[o] > hi[0] || box[o + 1] > hi[1] || box[o + 2] > hi[2] || box[o + 3] < lo[0] || box[o + 4] < lo[1] || box[o + 5] < lo[2]) continue;
+        if (kid[n] >= 0) {
+          S[sp++] = kid[n];
+          S[sp++] = kid[n] + 1;
+          continue;
+        }
+        for (let i = 9 * st[n]; i < 9 * (st[n] + ct[n]); i += 9) {
+          let d = 0;
+          while (d < 3 && Math.min(Q[i + d], Q[i + 3 + d], Q[i + 6 + d]) <= hi[d] && Math.max(Q[i + d], Q[i + 3 + d], Q[i + 6 + d]) >= lo[d]) d++;
+          if (d === 3) return true;
+        }
+      }
+      return false;
     }
     // true when the segment a-b passes through any triangle
     hits(ax, ay, az, bx, by, bz) {
@@ -1172,14 +1432,14 @@
         sy = ay - y0,
         sz = az - z0,
         a = (sx * px + sy * py + sz * pz) / det;
-      if (a < 0 || a > 1) return -1;
+      if (a < -1e-9 || a > 1 + 1e-9) return -1; // a hair wider, so that nothing slips through where two triangles meet
       const qx = sy * uz - sz * uy,
         qy = sz * ux - sx * uz,
         qz = sx * uy - sy * ux,
         b = (dx * qx + dy * qy + dz * qz) / det;
-      if (b < 0 || a + b > 1) return -1;
+      if (b < -1e-9 || a + b > 1 + 1e-9) return -1;
       const t = (vx * qx + vy * qy + vz * qz) / det;
-      return t >= 0 && t <= 1 ? t : -1;
+      return t > -1e-6 && t < 1 + 1e-6 ? Math.max(0, t) : -1;
     }
     // winding number: 1 inside a closed outward-facing skin, 0 outside; tolerates small gaps. Far groups of triangles are lumped together.
     moments() {
@@ -1383,6 +1643,342 @@
   };
   const lin = (n, f) => Array.from({ length: n }, (_, i) => f(i));
 
+  const triNormal = (Q, o) => {
+    const ux = Q[o + 3] - Q[o],
+      uy = Q[o + 4] - Q[o + 1],
+      uz = Q[o + 5] - Q[o + 2],
+      vx = Q[o + 6] - Q[o],
+      vy = Q[o + 7] - Q[o + 1],
+      vz = Q[o + 8] - Q[o + 2],
+      a = uy * vz - uz * vy,
+      b = uz * vx - ux * vz,
+      c = ux * vy - uy * vx,
+      l = Math.hypot(a, b, c) || 1;
+    return [a / l, b / l, c / l];
+  };
+  /* ---------- wrapping a damaged model ----------
+     Lays one sealed skin round everything that is open, overlapping or torn. The outside is flooded from far away on a grid of step `size`, keeping
+     `gap`/2 away from every triangle, so it cannot enter gaps narrower than `gap` or any inside piece; the flooded space is then grown back by the
+     same distance (a morphological closing). Its edge is the new skin. Walls thinner than the grid are kept by drawing the skin half a step out and
+     moving it back wherever there is solid behind it. Returns a prepared part in metres. */
+  cad.wrap = function (parts, o = {}) {
+    parts = [].concat(parts);
+    const tell = o.tell || (() => {}),
+      count = parts.reduce((n, p) => n + p.tri.length / 3, 0),
+      T = new Float64Array(9 * count),
+      label = new Int32Array(count),
+      names = [];
+    let k = 0,
+      t0 = 0;
+    for (const p of parts) {
+      if (!p.face) cad.split(p);
+      for (const v of p.tri) for (let d = 0; d < 3; d++) T[k++] = p.pts[3 * v + d];
+      // a model in very many pieces becomes one boundary; otherwise the names carry over
+      const few = p.faces.length <= 60,
+        b = names.length;
+      if (few) p.faces.forEach(f => names.push([f.name, f.type, f.own]));
+      else names.push([p.name, 'wall', false]);
+      for (let t = 0; t < p.face.length; t++) label[t0 + t] = b + (few ? p.face[t] : 0);
+      t0 += p.face.length;
+    }
+    const B = boundsOf(T),
+      s = +o.size > 0 ? +o.size : B.L / 200,
+      r = Math.max(+o.gap > 0 ? o.gap / 2 : s, s), // below one step, the flood could step over a wall
+      out = 0.5 * s,
+      band = r + 1.6 * s,
+      pad = r + 3 * s,
+      lo = B.lo.map(v => v - pad),
+      n = B.hi.map((v, d) => Math.ceil((v + pad - lo[d]) / s) + 1),
+      nx = n[0],
+      nxy = n[0] * n[1],
+      total = nxy * n[2];
+    if (B.L / s < 10) throw Error('The wrap is too coarse for this part. Use a smaller wrap size.');
+    if (total > (o.max || 32e6))
+      throw Error(
+        `That wrap size needs ${Math.round(total / 1e6)} million grid points. Use a larger one, about ${mm(s * Math.cbrt(total / 25e6))} or more.`,
+      );
+    tell('Measuring distances to the skin');
+    const D2 = new Float32Array(total).fill(1e30),
+      near = new Int32Array(total).fill(-1),
+      Q = new Float64Array(9),
+      st = [],
+      p = [0, 0, 0],
+      hit = [0, 0, 0],
+      big = (8 * s) ** 2,
+      len2 = (q, a, b) => (q[a] - q[b]) ** 2 + (q[a + 1] - q[b + 1]) ** 2 + (q[a + 2] - q[b + 2]) ** 2;
+    for (let t = 0; t < count; t++) {
+      st.push(T.slice(9 * t, 9 * t + 9));
+      while (st.length) {
+        const q = st.pop(),
+          a = len2(q, 0, 3),
+          b = len2(q, 3, 6),
+          e = len2(q, 6, 0),
+          m = Math.max(a, b, e);
+        if (m > big) {
+          const i = m === a ? 0 : m === b ? 3 : 6,
+            j = (i + 3) % 9,
+            l = (i + 6) % 9,
+            u = q.slice(),
+            v = q.slice();
+          for (let d = 0; d < 3; d++) u[j + d] = v[i + d] = (q[i + d] + q[j + d]) / 2;
+          st.push(u, v);
+          continue;
+        }
+        Q.set(q);
+        const N = triNormal(Q, 0),
+          flat = N[0] || N[1] || N[2],
+          c0 = [0, 0, 0],
+          c1 = [0, 0, 0];
+        for (let d = 0; d < 3; d++) {
+          c0[d] = Math.max(0, Math.ceil((Math.min(Q[d], Q[3 + d], Q[6 + d]) - band - lo[d]) / s));
+          c1[d] = Math.min(n[d] - 1, Math.floor((Math.max(Q[d], Q[3 + d], Q[6 + d]) + band - lo[d]) / s));
+        }
+        for (let z = c0[2]; z <= c1[2]; z++)
+          for (let y = c0[1]; y <= c1[1]; y++) {
+            let g = c0[0] + nx * y + nxy * z;
+            for (let x = c0[0]; x <= c1[0]; x++, g++) {
+              p[0] = lo[0] + x * s;
+              p[1] = lo[1] + y * s;
+              p[2] = lo[2] + z * s;
+              if (flat) {
+                const h = (p[0] - Q[0]) * N[0] + (p[1] - Q[1]) * N[1] + (p[2] - Q[2]) * N[2];
+                if (h * h >= D2[g] || h > band || h < -band) continue;
+              }
+              const d = MR.nearestOnTri(p, Q, 0, hit);
+              if (d < D2[g]) {
+                D2[g] = d;
+                near[g] = t;
+              }
+            }
+          }
+      }
+    }
+    // flood the outside
+    tell('Finding the outside');
+    const free = new Uint8Array(total),
+      r2 = r * r,
+      step = [1, -1, nx, -nx, nxy, -nxy],
+      inside = (g, i) => {
+        // may one go from g in direction i without leaving the grid?
+        const a = i >> 1,
+          v = a === 0 ? g % nx : a === 1 ? ((g / nx) | 0) % n[1] : (g / nxy) | 0;
+        return i & 1 ? v > 0 : v < n[a] - 1;
+      };
+    let list = new Grow(Int32Array, 1 << 20);
+    list.push(0);
+    free[0] = 1;
+    for (let h = 0; h < list.n; h++) {
+      const g = list.a[h];
+      for (let i = 0; i < 6; i++) {
+        if (!inside(g, i)) continue;
+        const q = g + step[i];
+        if (!free[q] && D2[q] > r2) {
+          free[q] = 1;
+          list.push(q);
+        }
+      }
+    }
+    list = null;
+    // distance from the flooded space, a little further than r
+    tell('Closing gaps');
+    const F = new Float32Array(total).fill(1e9),
+      far = r + 2.2 * s;
+    let live = [];
+    for (let g = 0; g < total; g++) {
+      if (free[g]) {
+        F[g] = 0;
+        continue;
+      }
+      let edge = false;
+      for (let i = 0; i < 6 && !edge; i++) if (inside(g, i) && free[g + step[i]]) edge = true;
+      if (edge) {
+        F[g] = Math.max(0, r - Math.sqrt(D2[g]));
+        live.push(g);
+      }
+    }
+    const fixed = new Uint8Array(total);
+    for (const g of live) fixed[g] = 1;
+    const wait = new Uint8Array(total);
+    let next = [];
+    const wake = g => {
+      for (let i = 0; i < 6; i++) {
+        if (!inside(g, i)) continue;
+        const q = g + step[i];
+        if (!free[q] && !fixed[q] && !wait[q] && F[q] > F[g]) {
+          wait[q] = 1;
+          next.push(q);
+        }
+      }
+    };
+    for (const g of live) wake(g);
+    for (let round = 0; next.length && round < 400; round++) {
+      live = next;
+      next = [];
+      for (const g of live) wait[g] = 0;
+      for (const g of live) {
+        // first-order step of the distance equation from the smaller neighbour along each axis
+        const v = [0, 1, 2]
+          .map(a => Math.min(inside(g, 2 * a) ? F[g + step[2 * a]] : 1e9, inside(g, 2 * a + 1) ? F[g + step[2 * a + 1]] : 1e9))
+          .sort((a, b) => a - b);
+        let f = v[0] + s;
+        if (f > v[1]) {
+          f = (v[0] + v[1] + Math.sqrt(Math.max(0, 2 * s * s - (v[0] - v[1]) ** 2))) / 2;
+          if (f > v[2]) {
+            const m = v[0] + v[1] + v[2];
+            f = (m + Math.sqrt(Math.max(0, m * m - 3 * (v[0] ** 2 + v[1] ** 2 + v[2] ** 2 - s * s)))) / 3;
+          }
+        }
+        if (f < F[g] - 1e-4 * s && f < far) {
+          F[g] = f;
+          wake(g);
+        }
+      }
+    }
+    // signed distance: negative outside. Where it agrees with the plain distance to the skin, the plain one is used, which is exact.
+    const S = F;
+    for (let g = 0; g < total; g++) {
+      const d = Math.sqrt(D2[g]);
+      if (free[g]) S[g] = -Math.min(d, 9 * s);
+      else {
+        const f = Math.min(F[g] - r, 2 * s);
+        S[g] = Math.abs(Math.abs(f) - d) < 0.6 * s ? (f < 0 ? -d : d) : f;
+      }
+    }
+    // skin at half a step outside: one point in every grid cell that the surface passes, one quad over every grid line it crosses
+    tell('Drawing the new skin');
+    const pts = new Grow(Float64Array, 1 << 18),
+      at = new NumMap(1 << 17),
+      tri = new Grow(Int32Array, 1 << 19),
+      val = g => S[g] + out,
+      corner = [0, 1, nx, nx + 1, nxy, nxy + 1, nxy + nx, nxy + nx + 1],
+      sides = [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+        [0, 2],
+        [1, 3],
+        [4, 6],
+        [5, 7],
+        [0, 4],
+        [1, 5],
+        [2, 6],
+        [3, 7],
+      ],
+      vertex = g => {
+        let v = at.get(g);
+        if (v >= 0) return v;
+        let x = 0,
+          y = 0,
+          z = 0,
+          m = 0;
+        for (const [a, b] of sides) {
+          const u = val(g + corner[a]),
+            w = val(g + corner[b]);
+          if (u > 0 === w > 0) continue;
+          const f = u / (u - w);
+          x += (a & 1) + f * ((b & 1) - (a & 1));
+          y += ((a >> 1) & 1) + f * (((b >> 1) & 1) - ((a >> 1) & 1));
+          z += (a >> 2) + f * ((b >> 2) - (a >> 2));
+          m++;
+        }
+        v = pts.n / 3;
+        pts.push(lo[0] + s * ((g % nx) + x / m));
+        pts.push(lo[1] + s * ((((g / nx) | 0) % n[1]) + y / m));
+        pts.push(lo[2] + s * (((g / nxy) | 0) + z / m));
+        at.set(g, v);
+        return v;
+      };
+    for (let z = 1; z < n[2] - 1; z++)
+      for (let y = 1; y < n[1] - 1; y++)
+        for (let x = 1, g = 1 + nx * y + nxy * z; x < nx - 1; x++, g++) {
+          const a = val(g) > 0;
+          for (let i = 0; i < 3; i++) {
+            const b = val(g + step[2 * i]) > 0;
+            if (a === b) continue;
+            const u = step[2 * ((i + 1) % 3)],
+              w = step[2 * ((i + 2) % 3)],
+              q = [vertex(g - u - w), vertex(g - w), vertex(g), vertex(g - u)];
+            if (!a) q.reverse(); // look from the solid outward
+            // cut each quad along its shorter diagonal
+            const P = pts.a,
+              l = (i, j) => (P[3 * i] - P[3 * j]) ** 2 + (P[3 * i + 1] - P[3 * j + 1]) ** 2 + (P[3 * i + 2] - P[3 * j + 2]) ** 2;
+            for (const j of l(q[0], q[2]) <= l(q[1], q[3]) ? [0, 1, 2, 0, 2, 3] : [0, 1, 3, 1, 2, 3]) tri.push(q[j]);
+          }
+        }
+    // back by half a step, except where nothing solid is left behind
+    const V = pts.out(),
+      I = tri.out(),
+      N = new Float64Array(V.length),
+      read = (x, y, z) => {
+        const g = Math.round((x - lo[0]) / s) + nx * Math.round((y - lo[1]) / s) + nxy * Math.round((z - lo[2]) / s);
+        return S[g];
+      };
+    for (let t = 0; t < I.length; t += 3) {
+      const [a, b, c] = [3 * I[t], 3 * I[t + 1], 3 * I[t + 2]],
+        ux = V[b] - V[a],
+        uy = V[b + 1] - V[a + 1],
+        uz = V[b + 2] - V[a + 2],
+        vx = V[c] - V[a],
+        vy = V[c + 1] - V[a + 1],
+        vz = V[c + 2] - V[a + 2];
+      for (const q of [a, b, c]) {
+        N[q] += uy * vz - uz * vy;
+        N[q + 1] += uz * vx - ux * vz;
+        N[q + 2] += ux * vy - uy * vx;
+      }
+    }
+    let thin = 0;
+    for (let i = 0; i < V.length; i += 3) {
+      const l = Math.hypot(N[i], N[i + 1], N[i + 2]) || 1,
+        a = N[i] / l,
+        b = N[i + 1] / l,
+        c = N[i + 2] / l,
+        solid = read(V[i] - 1.3 * s * a, V[i + 1] - 1.3 * s * b, V[i + 2] - 1.3 * s * c) > 0,
+        m = solid ? out : 0.15 * s;
+      if (!solid) thin++;
+      V[i] -= m * a;
+      V[i + 1] -= m * b;
+      V[i + 2] -= m * c;
+    }
+    // loose crumbs of a few triangles are left out
+    const U = new Union(V.length / 3),
+      many = new Map();
+    for (let t = 0; t < I.length; t += 3) {
+      U.join(I[t], I[t + 1]);
+      U.join(I[t], I[t + 2]);
+    }
+    for (let t = 0; t < I.length; t += 3) many.set(U.find(I[t]), (many.get(U.find(I[t])) || 0) + 1);
+    const keep = [],
+      solid = [];
+    for (let t = 0; t < I.length; t += 3) {
+      if (many.get(U.find(I[t])) < 90) continue;
+      keep.push(I[t], I[t + 1], I[t + 2]);
+      const c = [0, 1, 2].map(d => (V[3 * I[t] + d] + V[3 * I[t + 1] + d] + V[3 * I[t + 2] + d]) / 3),
+        i = c.map((v, d) => Math.round((v - lo[d]) / s)),
+        w = near[i[0] + nx * i[1] + nxy * i[2]];
+      solid.push(w < 0 ? 0 : label[w]);
+    }
+    if (!keep.length) throw Error('The wrap found nothing solid at this size. Use a smaller wrap size.');
+    const raw = dropEmpty(
+        rawPart(
+          parts[0].file || parts[0].name,
+          V,
+          keep,
+          solid,
+          names.map(q => q[0]),
+          { unit: 'm', wrapped: { size: s, gap: 2 * r }, clean: true, found: { flipped: 0, dropped: 0 } },
+        ),
+      ),
+      w = cad.split(cad.prepare({ ...raw, pts: Float32Array.from(raw.pts) }, { unit: 'm' }), { by: 'part' });
+    w.faces.forEach(f => {
+      const q = names.find(q => q[0] === f.name);
+      if (q) Object.assign(f, { type: q[1], own: q[2] });
+    });
+    w.wrapped = { size: s, gap: 2 * r, thin, grid: total };
+    return w;
+  };
+
   /* Join prepared parts into one skin. Where closed solids overlap, the hidden pieces of skin are left out of the outer surface. */
   function gather(parts, h) {
     const P = [],
@@ -1411,7 +2007,10 @@
     const nt = I.length / 3,
       T = new Float64Array(9 * nt);
     for (let t = 0; t < nt; t++) for (let k = 0; k < 3; k++) for (let d = 0; d < 3; d++) T[9 * t + 3 * k + d] = P[3 * I[3 * t + k] + d];
-    const all = new BVH(T),
+    const all = new BVH(
+        T,
+        parts.every(p => p.report.closed),
+      ),
       B = boundsOf(T);
     let out = T,
       src = null;
@@ -1426,63 +2025,111 @@
           if (v > b.hi[k % 3]) b.hi[k % 3] = v;
         }
       }
-      const meet = (a, b) => [0, 1, 2].every(d => a.lo[d] < b.hi[d] && b.lo[d] < a.hi[d]),
+      const closed = parts.flatMap(p => p.solids.map(() => p.report.closed)),
+        slack = 1e-6 * B.L,
+        meet = (a, b) => [0, 1, 2].every(d => a.lo[d] < b.hi[d] + slack && b.lo[d] < a.hi[d] + slack),
         near = box.map((a, i) => box.map((b, j) => (i !== j && meet(a, b) ? j : -1)).filter(j => j >= 0));
       if (near.some(n => n.length)) {
         const own = box.map((b, i) =>
             near.some(n => n.includes(i))
-              ? new BVH(Float64Array.from({ length: 9 * b.t.length }, (_, k) => T[9 * b.t[(k / 9) | 0] + (k % 9)]))
+              ? new BVH(
+                  Float64Array.from({ length: 9 * b.t.length }, (_, k) => T[9 * b.t[(k / 9) | 0] + (k % 9)]),
+                  closed[i],
+                )
               : null,
           ),
           keep = new Grow(Float64Array, 9 * nt),
-          from = new Grow(Int32Array, nt);
+          from = new Grow(Int32Array, nt),
+          tie = (2e-6 * B.L) ** 2,
+          tmp = new Float64Array(18);
+        // pieces of a triangle wait on a stack, nine numbers each
+        let st = new Float64Array(9 * 512);
+        const c = [0, 0, 0],
+          low = [0, 0, 0],
+          high = [0, 0, 0],
+          bounds = o => {
+            for (let d = 0; d < 3; d++) {
+              const x = st[o + d],
+                y = st[o + 3 + d],
+                z = st[o + 6 + d];
+              low[d] = Math.min(x, y, z) - slack;
+              high[d] = Math.max(x, y, z) + slack;
+              c[d] = (x + y + z) / 3;
+            }
+          },
+          apart = b => b.lo[0] > high[0] || b.lo[1] > high[1] || b.lo[2] > high[2] || b.hi[0] < low[0] || b.hi[1] < low[1] || b.hi[2] < low[2],
+          side = (o, a, b) => (st[o + a] - st[o + b]) ** 2 + (st[o + a + 1] - st[o + b + 1]) ** 2 + (st[o + a + 2] - st[o + b + 2]) ** 2,
+          fine = (0.6 * h) ** 2;
         for (let t = 0; t < nt; t++) {
-          const nbs = near[solid[t]],
-            st = [T.slice(9 * t, 9 * t + 9)];
-          while (st.length) {
-            const q = st.pop(),
-              c = [0, 1, 2].map(d => (q[d] + q[3 + d] + q[6 + d]) / 3),
-              r2 = Math.max(...[0, 3, 6].map(k => (q[k] - c[0]) ** 2 + (q[k + 1] - c[1]) ** 2 + (q[k + 2] - c[2]) ** 2)),
-              r = Math.sqrt(r2);
-            let hidden = false,
-              mixed = false;
-            for (const j of nbs) {
-              const b = box[j];
-              if ([0, 1, 2].some(d => c[d] + r < b.lo[d] || c[d] - r > b.hi[d])) continue;
-              own[j].nearest(c[0], c[1], c[2], r2);
-              if (own[j].at >= 0) {
-                mixed = true;
-                break;
+          for (let k = 0; k < 9; k++) st[k] = T[9 * t + k];
+          bounds(0);
+          const nbs = near[solid[t]].filter(j => !apart(box[j]));
+          let sp = 1;
+          while (sp) {
+            const o = 9 * --sp;
+            bounds(o);
+            let touch = null,
+              hidden = false;
+            for (const j of nbs) if (!apart(box[j]) && own[j].overlaps(low, high)) (touch = touch || []).push(j);
+            if (touch) {
+              // near another body's surface: cut across the longest side until the pieces are small
+              const a = side(o, 0, 3),
+                b = side(o, 3, 6),
+                e = side(o, 6, 0),
+                m = Math.max(a, b, e);
+              if (m > fine) {
+                const k = m === a ? 0 : m === b ? 3 : 6,
+                  p = o + k,
+                  q = o + ((k + 3) % 9),
+                  r = o + ((k + 6) % 9);
+                if (9 * (sp + 2) > st.length) {
+                  const more = new Float64Array(2 * st.length);
+                  more.set(st);
+                  st = more;
+                }
+                for (let d = 0; d < 3; d++) {
+                  const A = st[p + d],
+                    Bq = st[q + d],
+                    C = st[r + d],
+                    M = (A + Bq) / 2;
+                  tmp[d] = A;
+                  tmp[3 + d] = tmp[9 + d] = M;
+                  tmp[6 + d] = tmp[15 + d] = C;
+                  tmp[12 + d] = Bq;
+                }
+                for (let k = 0; k < 18; k++) st[o + k] = tmp[k];
+                sp += 2;
+                continue;
               }
             }
-            let k = 0,
-              m = -1;
-            for (let i = 0; i < 9; i += 3) {
-              const l = Math.hypot(q[i] - q[(i + 3) % 9], q[i + 1] - q[((i + 3) % 9) + 1], q[i + 2] - q[((i + 3) % 9) + 2]);
-              if (l > m) {
-                m = l;
-                k = i;
-              }
-            }
-            if (mixed && m > 0.6 * h) {
-              const A = [q[k], q[k + 1], q[k + 2]],
-                n1 = (k + 3) % 9,
-                n2 = (k + 6) % 9,
-                Bq = [q[n1], q[n1 + 1], q[n1 + 2]],
-                C = [q[n2], q[n2 + 1], q[n2 + 2]],
-                M = A.map((v, d) => (v + Bq[d]) / 2);
-              st.push([...A, ...M, ...C], [...M, ...Bq, ...C]);
-              continue;
-            } // cut across the longest side near the other solid's surface
             for (const j of nbs) {
               const b = box[j];
-              if ([0, 1, 2].every(d => c[d] > b.lo[d] && c[d] < b.hi[d]) && own[j].winding(...c) > 0.5) {
+              // bodies that touch face to face: both skins go. Two that share a face looking the same way: one stays.
+              if (touch && touch.includes(j) && own[j].nearest(c[0], c[1], c[2], tie) < tie) {
+                const e = triNormal(own[j].Q, 9 * own[j].pos),
+                  g = triNormal(st, o),
+                  s = e[0] * g[0] + e[1] * g[1] + e[2] * g[2];
+                if (s < -0.9 || (s > 0.9 && solid[t] > j)) {
+                  hidden = true;
+                  break;
+                }
+                if (s > 0.9) continue;
+              }
+              if (
+                c[0] > b.lo[0] &&
+                c[1] > b.lo[1] &&
+                c[2] > b.lo[2] &&
+                c[0] < b.hi[0] &&
+                c[1] < b.hi[1] &&
+                c[2] < b.hi[2] &&
+                own[j].around(c[0], c[1], c[2]) > 0.5
+              ) {
                 hidden = true;
                 break;
               }
             }
             if (!hidden) {
-              for (const v of q) keep.push(v);
+              for (let k = 0; k < 9; k++) keep.push(st[o + k]);
               from.push(t);
             }
           }
@@ -1510,6 +2157,11 @@
       N[3 * t + 1] = b / l;
       N[3 * t + 2] = c / l;
       F[t] = patch[src ? src[t] : t];
+    }
+    const loose = new Uint8Array(np);
+    {
+      let k = 0;
+      for (const p of parts) for (let i = 0; i < p.patches; i++) loose[k++] = p.raw && p.raw.wrapped ? 1 : 0;
     }
     const faceOf = new Int32Array(np);
     patch.forEach((k, t) => (faceOf[k] = face[t]));
@@ -1542,11 +2194,14 @@
       N,
       F,
       faceOf,
+      loose,
+      named: t => face[src ? src[t] : t],
       faces,
       bounds: B,
       edges: segs.length ? new BVH(Float64Array.from(segs)) : null,
       pairs,
       corners: [...corner.values()].filter(c => c.f.size > 2),
+      open: parts.some(p => !p.report.closed),
       overlapped: !!src,
       bodies,
     };
@@ -1562,8 +2217,9 @@
     let tick = T0;
     const lap = k => {
       const t = now();
-      log[k] = Math.round(t - tick);
-      tick = t;
+      log[k] = (log[k] || 0) + Math.round(t - tick);
+      if (cad.trace) cad.trace('lap', k);
+      tick = now();
     };
     const pb = parts.map(p => p.bounds),
       lo0 = [0, 1, 2].map(d => Math.min(...pb.map(b => b.lo[d]))),
@@ -1588,7 +2244,7 @@
         if (w < 0.15 || w > 0.85 || Math.sqrt(S.all.nearest(...g.at)) < 0.2 * g.size) continue;
         const n = Math.floor((2 * Lp) / g.size);
         throw Error(
-          `The skin of ${p.file || p.name} has a gap about ${mm(g.size)} wide near ${g.at.map(v => +v.toPrecision(3)).join(', ')} m, while the cells there are ${mm(h)}, so the fluid would leak through. Close it in CAD and export again` +
+          `The skin of ${p.file || p.name} has a gap about ${mm(g.size)} wide near ${g.at.map(v => (Math.abs(v) < 1e-5 * Lp ? 0 : +v.toPrecision(3))).join(', ')} m, while the cells there are ${mm(h)}, so the fluid would leak through. Close it in CAD and export again` +
             (n >= 8 ? `, or use at most ${n} cells across the part.` : '.'),
         );
       }
@@ -1732,7 +2388,7 @@
         const s = (R >> tree.lev[c]) / 2;
         return [pos1(0, tree.X[c] + s), pos1(1, tree.Y[c] + s), pos1(2, tree.Z[c] + s)];
       },
-      wet = p => S.all.winding(...p) > 0.5 === (o.flow === 'inside'),
+      wet = p => S.all.around(...p) > 0.5 === (o.flow === 'inside'),
       near = c => tree.far[c] < 1.02 * half * (R >> tree.lev[c]);
     for (const c of leaf) {
       if (state[c]) continue;
@@ -1787,17 +2443,18 @@
           skin.nearest(...p);
           const t = 3 * skin.at,
             q = skin.q,
-            s = sheets && (p[0] - q[0]) * N[t] + (p[1] - q[1]) * N[t + 1] + (p[2] - q[2]) * N[t + 2] < 0 ? -1 : 1;
+            s = sheets && (p[0] - q[0]) * N[t] + (p[1] - q[1]) * N[t + 1] + (p[2] - q[2]) * N[t + 2] < -1e-6 * h ? -1 : 1; // on the sheet itself: always the same side
           face.set(c, (r = [s * N[t], s * N[t + 1], s * N[t + 2]]));
         }
         return r;
       },
       agree = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const beside = c => tree.far[c] < 1.3 * half * (R >> tree.lev[c]); // one centre may lie on the sheet and the other a whole cell away
     for (const c of leaf)
-      if (state[c] === 1 && near(c))
+      if (state[c] === 1 && beside(c))
         for (const d of [1, 3, 5]) {
           const n = tree.over(c, d);
-          if (n < 0 || tree.kid[n] >= 0 || state[n] !== 1 || !near(n) || tree.lev[n] !== tree.lev[c]) continue;
+          if (n < 0 || tree.kid[n] >= 0 || state[n] !== 1 || !beside(n) || tree.lev[n] !== tree.lev[c]) continue;
           const s = R >> tree.lev[c];
           if (tree.far[c] + tree.far[n] > 1.001 * u[d >> 1] * s) continue;
           if (agree(side(c), side(n)) > -0.25) continue;
@@ -1821,20 +2478,35 @@
         }
         return r;
       };
+    /* Gaps about one cell wide between two skins, and the bottoms of sharp valleys, are closed in outside flow. A single cell with a wall on both
+       sides has nothing to hold the speed across it, and the flow solver slowly blows up there. In flow inside a part they are only counted. */
+    let tight = 0;
+    for (const c of leaf) {
+      if (state[c] !== 1 || !near(c)) continue;
+      const q = toward(c),
+        p = mid(c),
+        l = 1.5 * um * (R >> tree.lev[c]) - q[3];
+      const e = 0.1 * um; // start clear of a sheet that the centre itself lies on
+      if (!skin.hits(p[0] - e * q[0], p[1] - e * q[1], p[2] - e * q[2], p[0] - l * q[0], p[1] - l * q[1], p[2] - l * q[2])) continue;
+      tight++;
+      if (ext3) state[c] = 2;
+    }
     for (let it = 0; it < 6; it++) {
       let ch = 0;
       for (const c of leaf) {
         if (!near(c)) continue;
         let a = 0;
-        const other = [0, 0, 0, 0, 0, 0];
+        const other = [0, 0, 0, 0, 0, 0],
+          blocked = [0, 0, 0, 0, 0, 0];
         for (let d = 0; d < 6; d++) {
           const n = tree.over(c, d);
           if (n >= 0 && tree.kid[n] < 0 && (state[n] !== state[c] || (state[c] === 1 && walled(c, n)))) {
             a++;
+            blocked[d] = 1;
             if (state[n] !== state[c]) other[d] = 1;
           }
         }
-        let turn = a >= (state[c] === 1 ? 4 : it ? 6 : 5);
+        let turn = a >= (state[c] === 1 ? 4 : it ? 6 : 5) || (ext3 && state[c] === 1 && it < 5 && [0, 2, 4].some(d => blocked[d] && blocked[d + 1]));
         const s = um * (R >> tree.lev[c]);
         if (!turn && a === 3 && tree.far[c] < 0.35 * s)
           for (const d of [0, 2, 4]) {
@@ -1951,8 +2623,32 @@
     }
     /* points, faces and cells */
     tell('Building cells');
+    /* A cell with a single way in carries no flow, but nothing holds the speed in it either, and a run can blow up from there. In outside flow such
+       pockets are filled, one after the other where they lie behind each other. */
+    const fill1 = () => {
+      let list = leaf;
+      while (list.length) {
+        const next = [];
+        for (const c of list) {
+          if (state[c] !== 1 || !near(c)) continue;
+          let open = 0;
+          const by = [];
+          for (let d = 0; d < 6; d++) {
+            const q = tree.over(c, d);
+            if (q >= 0 && tree.kid[q] < 0 && (state[q] !== 1 || walled(c, q))) continue;
+            open++;
+            if (q >= 0 && tree.kid[q] < 0) by.push(q);
+          }
+          if (open > 1) continue;
+          state[c] = 2;
+          for (const q of by) next.push(q);
+        }
+        list = next;
+      }
+    };
     let M;
     for (let pass = 0; ; pass++) {
+      if (ext3) fill1();
       M = build();
       if (!M.fix.length || pass > 7) break;
       for (const c of M.fix) state[c] = 2;
@@ -2038,7 +2734,18 @@
           else if (tree.lev[n] < tree.lev[c] || d & 1) face(c, d, a, b, 0);
         }
       }
-      const m = { P: P.out(), fN: fN.out(), fO: fO.out(), ow: ow.out(), ne: ne.out(), kd: kd.out(), nc: cells.length, cells, fix: [] },
+      const m = {
+          P: P.out(),
+          fN: fN.out(),
+          fO: fO.out(),
+          ow: ow.out(),
+          ne: ne.out(),
+          kd: kd.out(),
+          nc: cells.length,
+          cells,
+          fix: [],
+          size: Float32Array.from(cells, c => hm * (R >> tree.lev[c])),
+        },
         np = m.P.length / 3;
       // an edge shared by four wall faces pinches the fluid: fill one of the two cells
       const em = new NumMap(4096),
@@ -2060,8 +2767,13 @@
     }
     lap('cells');
     split4(M);
-    const mesh = finish(M, S, { o, u, lo, K, h: hm, sgn, axis, ds, ua, ext3, tell, lap, log, extra, thin: thin.size, T0, parts });
-    return mesh;
+    const cutPairs = thin.size;
+    // the cells are made: what found them is let go before the memory is needed again
+    for (const k of ['kid', 'lev', 'X', 'Y', 'Z', 'far']) tree[k] = null;
+    for (const m of [face, out, thin]) m.clear();
+    leaf.length = 0;
+    M.cells = null;
+    return finish(M, S, { o, u, lo, K, h: hm, sgn, axis, ds, ua, ext3, tell, lap, log, extra, thin: cutPairs, tight, T0, parts });
   };
 
   /* Where the fluid touches itself only at a point or an edge, give each side its own copy of the point, so both can move freely. */
@@ -2259,7 +2971,9 @@
         const hgt = v / (ar[f] + 1e-300);
         if (ar[f] > 0 && hgt < mn) mn = hgt;
       }
-      return V > 0 ? (mn * S) / V : -1;
+      // a slab scores as well as a cube on mn S / V, so its thickness counts against the size of the cell too: a flat cell between two large ones
+      // makes the same trouble in the solver as a very thin layer
+      return V > 0 ? Math.min((mn * S) / V, mn / (0.18 * M.size[c])) : -1;
     }
     lean(f) {
       const { cc, A, ar, M } = this,
@@ -2272,7 +2986,7 @@
       return (A[q] * x + A[q + 1] * y + A[q + 2] * z) / (ar[f] * Math.sqrt(x * x + y * y + z * z) + 1e-300);
     }
     // points within `rings` cells of the marked ones, with their links, and every face and cell they touch
-    band(set, rings) {
+    band(set, rings, fixed) {
       const { M, np, nf, cl, c0 } = this,
         { fN, fO, ow, ne } = M,
         on = Uint8Array.from(set),
@@ -2307,7 +3021,7 @@
       for (let v = 0; v < np; v++)
         if (on[v]) {
           pts.push(v);
-          if (!set[v]) free.push(v);
+          if (!set[v] && !(fixed && fixed[v])) free.push(v);
         }
       const cnt = new Int32Array(np + 1);
       for (let f = 0; f < nf; f++) {
@@ -2361,11 +3075,9 @@
       free.sort((a, b) => ring[a] - ring[b]);
       return { faces, cells, pts, free, l0: cnt, l1: end, ls, ring, root };
     }
-    // put the points of the last push back where they were
-    undo() {
-      this.M.P.set(this.P0);
-      for (const f of this.B.faces) this.geom(f);
-      for (const c of this.B.cells) this.center(c);
+    refresh() {
+      for (let f = 0; f < this.nf; f++) this.geom(f);
+      for (let c = 0; c < this.M.nc; c++) this.center(c);
     }
     // widen a set of points by one ring of boundary faces
     spread(set) {
@@ -2379,120 +3091,359 @@
       }
       for (const v of add) set[v] = 1;
     }
-    /* Move the marked points by D, let nearby points follow smoothly, and hold back wherever a cell would be damaged.
-     tie(v, X) keeps a point on a plane; also(X, sc) may name more points to hold back; `least` drops tiny leftovers to zero. Returns the share of D each point got. */
-    push(set, D, { rings = 3, tie = null, also = null, least = 0, tol = (cad.tune || {}).tol || 0.12, cos = (cad.tune || {}).cos || 0.22 } = {}) {
-      const { M, C, A, ar, cc } = this,
-        P0 = M.P.slice(),
-        P = M.P,
-        B = this.band(set, rings),
-        sc = new Float32Array(this.np).fill(1),
-        X = new Float64Array(3 * this.np),
-        mark = new Uint8Array(this.np),
-        marked = B.pts.filter(v => set[v]),
-        stats = { rounds: 0 },
-        { ring, root } = B,
-        fade = r => Math.max(0, 1 - r / (rings + 1.5));
+    push(set, D, o) {
+      const T = this.begin(set, D, o);
+      this.run(T);
+      return T.sc;
+    }
+    // everything a move needs that stays the same while it is worked out
+    begin(set, D, { rings = 3, tie = null, also = null, least = 0, tol = 0.12, cos = 0.22, again = false, fixed = null, even = 1.7 } = {}) {
+      const { M, np, nf, ar } = this,
+        { fN, fO, ne } = M,
+        B = this.band(set, rings, fixed),
+        s0 = new Float32Array(M.nc),
+        l0 = new Float32Array(nf).fill(-2),
+        a0 = new Float32Array(nf),
+        p0 = new Int32Array(np + 1);
+      this.P0 = M.P.slice(); // the checks look at both ends of the move
       // a cell may not get much worse than it started
-      const s0 = Float32Array.from(B.cells, c => Math.min(tol, 0.6 * this.shape(c))),
-        l0 = Float32Array.from(B.faces, f => (M.ne[f] < 0 ? -1 : Math.min(cos, 0.7 * this.lean(f)))),
-        a0 = Float64Array.from(B.faces, f => 0.03 * ar[f]);
-      for (let it = 0; it < 48; it++) {
-        stats.rounds = it + 1;
-        for (const v of marked) for (let d = 0; d < 3; d++) X[3 * v + d] = sc[v] * D[3 * v + d];
-        // first guess: carry the wall's movement inward, fading with distance; then smooth it
-        for (const v of B.free) {
-          let x = 0,
-            y = 0,
-            z = 0,
-            n = 0;
-          const r = ring[v];
-          for (let k = B.l0[v]; k < B.l1[v]; k++) {
-            const w = B.ls[k];
-            if (ring[w] < r) {
-              x += X[3 * w];
-              y += X[3 * w + 1];
-              z += X[3 * w + 2];
-              n++;
-            }
+      for (const c of B.cells) s0[c] = Math.min(tol, (again ? 1 : 0.6) * this.shape(c));
+      for (const f of B.faces) {
+        if (ne[f] >= 0) l0[f] = Math.min(cos, (again ? 1 : 0.7) * this.lean(f));
+        a0[f] = 0.03 * ar[f];
+        for (let k = fO[f]; k < fO[f + 1]; k++) p0[fN[k]]++;
+      }
+      // the faces at every point
+      for (let v = 0, n = 0; v <= np; v++) p0[v] = n += p0[v];
+      const pf = new Int32Array(p0[np]);
+      for (const f of B.faces) for (let k = fO[f]; k < fO[f + 1]; k++) pf[--p0[fN[k]]] = f;
+      return {
+        ...{ set, D, B, s0, l0, a0, p0, pf, tie, also, least, again, fixed, even, reach: rings + 2 },
+        P0: this.P0,
+        sc: new Float32Array(np).fill(1), // how much of its move each point gets
+        used: new Float32Array(np).fill(1), // the same when X was last worked out
+        X: new Float64Array(3 * np),
+        marked: B.pts.filter(v => set[v]),
+        mark: new Uint8Array(np),
+        loc: new Int32Array(np).fill(-1),
+        fp: new Uint8Array(np),
+        held: new Uint8Array(np),
+        ff: new Uint8Array(nf),
+        fc: new Uint8Array(M.nc),
+        badC: new Uint8Array(M.nc),
+        badF: new Uint8Array(nf),
+        failC: [],
+        failF: [],
+        next: [], // points whose share changed since then
+        trail: [], // points that moved since the last look at the mesh; all: every one of them did
+        went: new Uint8Array(np),
+        all: true,
+        fresh: true,
+        eps: 1e-6 * M.size.reduce((m, q) => Math.min(m, q), 1e300),
+        rounds: 0,
+      };
+    }
+    /* Move the marked points by D, let nearby points follow smoothly, and hold back wherever a cell would be damaged.
+     tie(v, X, at) keeps a point on a plane; also(X, sc, hit, drop, changed) may name more points to hold back; `least` drops tiny leftovers to zero.
+     After the first look only the points whose share changed, those that follow them, and the faces and cells there are worked out again. How the
+     points follow is linear in the move, so a change is carried inward by itself and added. A second run goes on from where the last one ended. */
+    run(T) {
+      const { M, ar, c0, cl } = this,
+        { fN, fO, ow, ne, P } = M,
+        { set, D, B, sc, used, X, P0, s0, l0, a0, p0, pf, tie, also, again, fixed, even, marked, mark, loc, fp, ff, fc, badC, badF } = T,
+        { ring, root, ls, l0: la, l1: lb } = B,
+        np = this.np,
+        rings = T.reach - 2,
+        fade = r => Math.max(0, 1 - r / (rings + 1.5)),
+        stop = again ? 8 : 26, // after this many rounds whatever still fails stays where it was
+        floor = typeof T.least === 'number' ? () => T.least : v => T.least[v];
+      const held = T.held.fill(0);
+      let mk = [];
+      const hit = v => {
+          if (!mark[v]) mk.push(v);
+          mark[v] = 1;
+        },
+        drop = v => {
+          sc[v] = 0;
+          T.next.push(v);
+        },
+        looks = (cells, faces) => {
+          const C = T.failC.length,
+            F = T.failF.length;
+          for (const c of cells) {
+            const b = this.shape(c) < s0[c] ? 1 : 0;
+            if (b && !badC[c]) T.failC.push(c);
+            badC[c] = b;
           }
-          const q = n ? fade(r) / (fade(r - 1) || 1) / n : 0;
-          X[3 * v] = x * q;
-          X[3 * v + 1] = y * q;
-          X[3 * v + 2] = z * q;
-          if (tie) tie(v, X);
-        }
-        for (let s = 0; s < 4; s++)
+          for (const f of faces) {
+            const b = ar[f] < a0[f] || (ne[f] >= 0 && l0[f] > -2 && this.lean(f) < l0[f]) ? 1 : 0;
+            if (b && !badF[f]) T.failF.push(f);
+            badF[f] = b;
+          }
+          if (C) T.failC = T.failC.filter(c => badC[c]);
+          if (F) T.failF = T.failF.filter(f => badF[f]);
+        };
+      for (let it = 0; it < 48; it++) {
+        T.rounds = it + 1;
+        const changed = [],
+          loose = [];
+        for (const v of T.next)
+          if (sc[v] !== used[v] && !fp[v]) {
+            fp[v] = 1;
+            (set[v] ? changed : loose).push(v);
+          }
+        for (const v of changed) fp[v] = 0;
+        for (const v of loose) fp[v] = 0;
+        T.next = [];
+        let dirty = changed;
+        if (T.fresh || changed.length > 0.25 * marked.length) {
+          dirty = null;
+          T.fresh = false;
+          T.all = true;
+          for (const v of marked) for (let d = 0; d < 3; d++) X[3 * v + d] = sc[v] * D[3 * v + d];
+          // first guess: carry the wall's movement inward, fading with distance; then smooth it
           for (const v of B.free) {
             let x = 0,
               y = 0,
-              z = 0;
-            const a = B.l0[v],
-              b = B.l1[v];
-            for (let k = a; k < b; k++) {
-              const w = 3 * B.ls[k];
-              x += X[w];
-              y += X[w + 1];
-              z += X[w + 2];
+              z = 0,
+              n = 0;
+            const r = ring[v];
+            for (let k = la[v]; k < lb[v]; k++) {
+              const w = ls[k];
+              if (ring[w] < r) {
+                x += X[3 * w];
+                y += X[3 * w + 1];
+                z += X[3 * w + 2];
+                n++;
+              }
             }
-            const q = 0.5 / (b - a || 1);
-            X[3 * v] = 0.5 * X[3 * v] + x * q;
-            X[3 * v + 1] = 0.5 * X[3 * v + 1] + y * q;
-            X[3 * v + 2] = 0.5 * X[3 * v + 2] + z * q;
-            if (tie) tie(v, X);
+            const q = n ? fade(r) / (fade(r - 1) || 1) / n : 0;
+            X[3 * v] = x * q;
+            X[3 * v + 1] = y * q;
+            X[3 * v + 2] = z * q;
+            if (tie) tie(v, X, 3 * v);
           }
-        for (const v of B.pts) for (let d = 0; d < 3; d++) P[3 * v + d] = P0[3 * v + d] + (set[v] ? 1 : sc[v]) * X[3 * v + d];
-        for (const f of B.faces) this.geom(f);
-        for (const c of B.cells) this.center(c);
-        mark.fill(0);
+          for (let s = 0; s < 4; s++)
+            for (const v of B.free) {
+              let x = 0,
+                y = 0,
+                z = 0;
+              const a = la[v],
+                b = lb[v];
+              for (let k = a; k < b; k++) {
+                const w = 3 * ls[k];
+                x += X[w];
+                y += X[w + 1];
+                z += X[w + 2];
+              }
+              const q = 0.5 / (b - a || 1);
+              X[3 * v] = 0.5 * X[3 * v] + x * q;
+              X[3 * v + 1] = 0.5 * X[3 * v + 1] + y * q;
+              X[3 * v + 2] = 0.5 * X[3 * v + 2] + z * q;
+              if (tie) tie(v, X, 3 * v);
+            }
+          for (const v of B.pts) {
+            used[v] = sc[v];
+            for (let d = 0; d < 3; d++) P[3 * v + d] = P0[3 * v + d] + (set[v] ? 1 : sc[v]) * X[3 * v + d];
+          }
+          for (const f of B.faces) this.geom(f);
+          for (const c of B.cells) this.center(c);
+          looks(B.cells, B.faces);
+        } else if (changed.length || loose.length) {
+          // the same for the change alone, over the points it reaches
+          const near = [];
+          let cur = changed;
+          for (let r = 0; r < T.reach && cur.length; r++) {
+            const nx = [];
+            for (const v of cur)
+              for (let k = la[v]; k < lb[v]; k++) {
+                const w = ls[k];
+                if (!fp[w] && !set[w] && ring[w] && ring[w] < 250 && !(fixed && fixed[w])) {
+                  fp[w] = 1;
+                  nx.push(w);
+                }
+              }
+            for (const v of nx) near.push(v);
+            cur = nx;
+          }
+          for (const v of near) fp[v] = 0;
+          const key = Float64Array.from(near, v => ring[v] * np + v).sort(),
+            nc = changed.length,
+            n1 = nc + key.length,
+            at = new Int32Array(n1),
+            dX = new Float64Array(3 * n1);
+          changed.forEach((v, i) => {
+            at[i] = v;
+            for (let d = 0; d < 3; d++) {
+              const x = sc[v] * D[3 * v + d];
+              dX[3 * i + d] = x - X[3 * v + d];
+              X[3 * v + d] = x;
+            }
+          });
+          for (let i = nc; i < n1; i++) at[i] = key[i - nc] % np;
+          for (let i = 0; i < n1; i++) loc[at[i]] = i;
+          for (let i = nc; i < n1; i++) {
+            const v = at[i],
+              r = ring[v];
+            let x = 0,
+              y = 0,
+              z = 0,
+              n = 0;
+            for (let k = la[v]; k < lb[v]; k++) {
+              const w = ls[k];
+              if (ring[w] >= r) continue;
+              n++;
+              const j = 3 * loc[w];
+              if (j < 0) continue;
+              x += dX[j];
+              y += dX[j + 1];
+              z += dX[j + 2];
+            }
+            const q = n ? fade(r) / (fade(r - 1) || 1) / n : 0;
+            dX[3 * i] = x * q;
+            dX[3 * i + 1] = y * q;
+            dX[3 * i + 2] = z * q;
+            if (tie) tie(v, dX, 3 * i);
+          }
+          for (let s = 0; s < 4; s++)
+            for (let i = nc; i < n1; i++) {
+              const v = at[i],
+                a = la[v],
+                b = lb[v];
+              let x = 0,
+                y = 0,
+                z = 0;
+              for (let k = a; k < b; k++) {
+                const j = 3 * loc[ls[k]];
+                if (j < 0) continue;
+                x += dX[j];
+                y += dX[j + 1];
+                z += dX[j + 2];
+              }
+              const q = 0.5 / (b - a || 1);
+              dX[3 * i] = 0.5 * dX[3 * i] + x * q;
+              dX[3 * i + 1] = 0.5 * dX[3 * i + 1] + y * q;
+              dX[3 * i + 2] = 0.5 * dX[3 * i + 2] + z * q;
+              if (tie) tie(v, dX, 3 * i);
+            }
+          const act = [],
+            faces = [],
+            cells = [],
+            sides = [],
+            put = (v, sure) => {
+              const o = 3 * v,
+                k = set[v] ? 1 : sc[v],
+                x = P0[o] + k * X[o],
+                y = P0[o + 1] + k * X[o + 1],
+                z = P0[o + 2] + k * X[o + 2];
+              if (!sure && Math.abs(x - P[o]) + Math.abs(y - P[o + 1]) + Math.abs(z - P[o + 2]) < T.eps) return;
+              P[o] = x;
+              P[o + 1] = y;
+              P[o + 2] = z;
+              act.push(v);
+            };
+          for (let i = 0; i < n1; i++) {
+            const v = at[i];
+            if (i >= nc) for (let d = 0; d < 3; d++) X[3 * v + d] += dX[3 * i + d];
+            const own = sc[v] !== used[v];
+            used[v] = sc[v];
+            put(v, own);
+          }
+          for (const v of loose)
+            if (loc[v] < 0) {
+              used[v] = sc[v];
+              put(v, true);
+            }
+          for (let i = 0; i < n1; i++) loc[at[i]] = -1;
+          for (const v of act) {
+            if (!T.went[v]) {
+              T.went[v] = 1;
+              T.trail.push(v);
+            }
+            for (let k = p0[v]; k < p0[v + 1]; k++) {
+              const f = pf[k];
+              if (ff[f]) continue;
+              ff[f] = 1;
+              faces.push(f);
+              this.geom(f);
+            }
+          }
+          for (const f of faces) {
+            ff[f] = 0;
+            for (const c of [ow[f], ne[f]])
+              if (c >= 0 && !fc[c]) {
+                fc[c] = 1;
+                cells.push(c);
+                this.center(c);
+              }
+          }
+          for (const c of cells) {
+            fc[c] = 0;
+            for (let k = c0[c]; k < c0[c + 1]; k++)
+              if (!ff[cl[k]]) {
+                ff[cl[k]] = 1;
+                sides.push(cl[k]);
+              }
+          }
+          for (const f of sides) ff[f] = 0;
+          looks(cells, sides);
+        }
+        for (const v of mk) mark[v] = 0;
+        mk = [];
         let n = 0;
         const cellPts = c => {
           n++;
-          for (let k = this.c0[c]; k < this.c0[c + 1]; k++)
-            for (let i = M.fO[this.cl[k]]; i < M.fO[this.cl[k] + 1]; i++) {
-              const v = M.fN[i],
-                r = root[v];
-              if (r >= 0) mark[r] = 1;
-              if (it > 26) mark[v] = 1;
+          for (let k = c0[c]; k < c0[c + 1]; k++)
+            for (let i = fO[cl[k]]; i < fO[cl[k] + 1]; i++) {
+              const v = fN[i];
+              if (root[v] >= 0) hit(root[v]);
+              if (it > stop) hit(v);
             }
         };
-        for (let i = 0; i < B.cells.length; i++) if (this.shape(B.cells[i]) < s0[i]) cellPts(B.cells[i]);
-        for (let i = 0; i < B.faces.length; i++) {
-          const f = B.faces[i];
-          if (ar[f] < a0[i] || (M.ne[f] >= 0 && this.lean(f) < l0[i])) {
-            cellPts(M.ow[f]);
-            if (M.ne[f] >= 0) cellPts(M.ne[f]);
-          }
+        for (const c of T.failC) cellPts(c);
+        for (const f of T.failF) {
+          cellPts(ow[f]);
+          if (ne[f] >= 0) cellPts(ne[f]);
         }
-        const n1 = n,
-          n2 = also ? also(X, sc, mark) || 0 : 0;
+        const n2 = also ? also(X, sc, hit, drop, dirty) || 0 : 0;
+        if (cad.trace) cad.trace('step', { it, cells: n, wall: n2, changed: dirty ? dirty.length : -1 });
         n += n2;
-        if (cad.trace && it % 3 === 0)
-          cad.trace('round ' + it, { cells: n1, wall: n2, held: marked.filter(v => sc[v] < 1).length, dropped: marked.filter(v => !sc[v]).length });
-        if (!n) break;
-        stats.held = n;
-        if (it > 30) for (const v of B.pts) if (mark[v] === 1) for (let k = B.l0[v]; k < B.l1[v]; k++) if (!mark[B.ls[k]]) mark[B.ls[k]] = 2;
-        const k = it < 8 ? 0.9 : it < 18 ? 0.75 : it < 26 ? 0.5 : 0;
-        for (const v of B.pts)
-          if (mark[v]) {
-            sc[v] *= k;
-            if (set[v] && sc[v] < least) sc[v] = 0;
-          }
+        if (!n && !T.next.length) break;
+        if (it > stop + 4)
+          for (const v of mk.slice())
+            for (let k = la[v]; k < lb[v]; k++)
+              if (!mark[ls[k]]) {
+                mark[ls[k]] = 2;
+                mk.push(ls[k]);
+              }
+        let less = [];
+        for (const v of mk) {
+          if (!(sc[v] > 0)) continue;
+          // gently at first; it counts how often this very point was held back, so that one which joins late is not cut down at once
+          const m = set[v] ? held[v]++ : it;
+          sc[v] *= it >= stop ? 0 : again ? (m < 3 ? 0.8 : 0.5) : m < 8 ? 0.9 : m < 18 ? 0.75 : 0.5;
+          if (set[v] && sc[v] < floor(v)) sc[v] = 0;
+          T.next.push(v);
+          if (set[v] && sc[v] > 0) less.push(v);
+        }
         // neighbouring wall points should not differ too much
-        if (it < 26)
-          for (let s = 0; s < 2; s++)
-            for (const v of marked)
-              if (sc[v] > 0)
-                for (let k = B.l0[v]; k < B.l1[v]; k++) {
-                  const w = B.ls[k];
-                  if (set[w] && sc[w] > 0 && sc[v] > 1.7 * sc[w]) sc[v] = 1.7 * sc[w];
+        if (it < stop)
+          for (let s = 0; s < 12 && less.length; s++) {
+            const more = [];
+            for (const w of less)
+              for (let k = la[w]; k < lb[w]; k++) {
+                const v = ls[k];
+                if (set[v] && sc[v] > even * sc[w]) {
+                  sc[v] = even * sc[w];
+                  T.next.push(v);
+                  more.push(v);
                 }
+              }
+            less = more;
+          }
       }
-      this.P0 = P0;
-      this.X = X;
-      this.B = B;
-      this.stats = stats;
-      return sc;
+      for (const v of mk) mark[v] = 0;
+      this.stats = { rounds: T.rounds };
     }
   }
   const typeOf = n =>
@@ -2502,18 +3453,50 @@
   function finish(M, S, c) {
     const { o, h, sgn, tell, lap } = c;
     if (o.flow === 'inside') for (let f = 0; f < M.kd.length; f++) if (M.kd[f] > 0) M.kd[f] = 7;
-    const mv = new Mover(M),
-      notes = [];
+    let mv = new Mover(M);
+    const notes = [];
     lap('links');
     const planes = new Uint8Array(mv.np);
     for (let f = 0; f < mv.nf; f++) {
       const k = M.kd[f];
       if (k > 0 && k < 7) for (let i = M.fO[f]; i < M.fO[f + 1]; i++) planes[M.fN[i]] |= 1 << ((k - 1) >> 1);
     }
-    const reg = new Int32Array(mv.nf).fill(-1);
-    let fit = null;
+    let reg = new Int32Array(mv.nf).fill(-1),
+      fit = null;
     tell('Fitting cells to the surface');
     fit = snap(M, S, mv, planes, reg, { h, sgn, move: o.snap !== false });
+    // where fitting still damaged a cell, that spot goes back to the stepped surface
+    const pin = new Uint8Array(mv.np),
+      check = (lean = 0.02) => faults({ dim: 3, nodes: M.P, fOff: M.fO, fN: M.fN, owner: M.ow, neigh: M.ne, nf: M.ow.length, nc: M.nc }, lean);
+    for (let pass = 0; fit.moved && pass < 6; pass++) {
+      const bad = check();
+      if (!bad.length) break;
+      if (cad.trace) cad.trace('damaged by fitting', bad.length);
+      const more = new Uint8Array(mv.np);
+      for (const c of bad) for (let k = mv.c0[c]; k < mv.c0[c + 1]; k++) for (let i = M.fO[mv.cl[k]]; i < M.fO[mv.cl[k] + 1]; i++) more[M.fN[i]] = 1;
+      for (let r = 0; r <= pass; r++) mv.spread(more);
+      for (let v = 0; v < mv.np; v++) if (more[v]) pin[v] = 1;
+      fit = fit.redo(pin);
+    }
+    delete fit.redo;
+    if (fit.moved) {
+      const skip = new Set(),
+        was = { fN: M.fN, fO: M.fO, ow: M.ow, ne: M.ne, kd: M.kd },
+        before = new Set(check());
+      for (let pass = 0; pass < 4; pass++) {
+        const r = joinWalls(M, mv, reg, skip);
+        if (!r) break;
+        Object.assign(M, r.faces);
+        const bad = check().filter(c => !before.has(c));
+        if (!bad.length) {
+          reg = r.reg;
+          mv = new Mover(M);
+          break;
+        }
+        Object.assign(M, was);
+        for (const c of bad) skip.add(c);
+      }
+    }
     lap('snap');
     /* zones: box sides, then the named faces of the part */
     const names = [],
@@ -2543,48 +3526,81 @@
         }
     for (let f = 0; f < mv.nf; f++)
       if (M.kd[f] === 7) {
-        const F = S.faces[S.faceOf[reg[f]]] || { name: 'skin' };
+        let k = S.faceOf[reg[f]];
+        if (S.loose[reg[f]]) {
+          // a wrapped skin is one smooth piece, so each wall face takes the name of the skin it lies on
+          S.skin.nearest(mv.C[3 * f], mv.C[3 * f + 1], mv.C[3 * f + 2]);
+          k = S.named(S.skin.at);
+        }
+        const F = S.faces[k] || { name: 'skin' };
         zn[f] = zone(F.name, F.type || typeOf(F.name));
       }
     const N = Math.max(0, Math.min(12, Math.round(o.layers || 0))),
       how = {
         N,
+        h,
         ratio: Math.max(1, +o.ratio || 1.2),
         thick: Math.max(0.1, Math.min(1.5, +o.thick || 0.6)),
         first: Math.max(0, +o.first || 0),
-        skip: null,
-        share: null,
+        most: 0.65, // the whole stack, in wall cells: higher ones leave more bare wall than they are worth
+        h,
       };
+    const poor = new Set(N ? check(0.18) : []);
+    const L = N ? layers(M, mv, zn, types, planes, how) : null;
     let lay = null,
       mesh;
+    // the whole mesh, what is known about its layers, and the wall points behind its damaged cells; in a function of its own, so that all else goes
+    const whole = pass => {
+      let all = L && L.build();
+      const x = pack(all || { P: M.P, fN: M.fN, fO: M.fO, ow: M.ow, ne: M.ne, zn, nc: M.nc }, names, types),
+        l = all && { first: all.first, share: all.share, top: all.top },
+        points = all && all.points;
+      all = null; // its arrays are as large as the mesh
+      // steep faces count as damage too, except where the fitted cells had them before
+      const g = MR.geometry(x);
+      let bad = l && pass < 4 ? faults(x, 0.18, g).filter(c => !poor.has(c)) : [];
+      if (!bad.length) bad = faults(x, 0.02, g);
+      return [bad.length && (L || o.snap !== false) ? null : x, l, l && bad.length ? points(bad) : bad];
+    };
     // wall layers are dropped locally, only where they would damage a cell
     for (let pass = 0; ; pass++) {
-      let out = { P: M.P, fN: M.fN, fO: M.fO, ow: M.ow, ne: M.ne, zn, nc: M.nc };
-      if (N) {
-        if (!pass) tell('Adding wall layers');
-        lay = layers(M, mv, zn, types, planes, how);
-        if (lay) out = lay;
+      let bad = [];
+      if (L) {
+        tell(pass ? 'Checking wall layers, round ' + pass : 'Adding wall layers');
+        L.move();
         lap('layers');
+        // a round changes a few spots: look there first, and at the whole mesh once they are clean
+        if (pass) bad = L.look(pass < 4 ? c => !poor.has(c) : null);
       }
-      if (!pass) tell('Finishing');
-      mesh = pack(out, names, types);
-      const bad = faults(mesh, lay ? (pass < 5 ? 0.18 : 0.05) : 0.02);
+      if (!bad.length) {
+        if (!L) tell('Finishing');
+        mesh = lay = null;
+        [mesh, lay, bad] = whole(pass);
+      }
       lap('check');
       if (!bad.length) break;
-      if (cad.trace) cad.trace('damaged cells', bad.length);
-      if (lay && pass < 7) {
-        how.skip = how.skip || new Uint8Array(mv.np);
-        const more = new Uint8Array(mv.np);
-        for (const c of bad) for (const v of lay.points(c)) more[v] = 1;
-        if (pass > 1) mv.spread(more);
-        for (let v = 0; v < mv.np; v++) if (more[v]) how.skip[v] = 1;
-        how.share = lay.kept;
-        mv.undo();
+      if (cad.trace) cad.trace('damaged cells', bad.count || bad.length);
+      /* The layers go only round the cells that stay damaged; where damage keeps coming back at the edge of such a bare patch, the patch grows, and
+         round a new patch the stacks get lower, so that the cells above its edge are cut less deep. */
+      if (L && pass < 24) {
+        lay = mesh = null;
+        let near = L.wider(bad, pass > 20 ? 8 : pass > 14 ? 3 : pass > 7 ? 2 : pass > 4 ? 1 : 0);
+        L.bare(near);
+        // only round the patches made in this round: changing the others would bring back damage that is already gone
+        if (pass > 2)
+          for (const q of [0.3, 0.42, 0.54]) {
+            const was = new Set(near);
+            near = L.wider(near, 1);
+            L.lower(
+              near.filter(v => !was.has(v)),
+              q,
+            );
+          }
         continue;
       }
       if (N) {
         const again = cad.mesh(c.parts, { ...o, layers: 0 });
-        again.notes.push('Wall layers were left out because they damaged some cells.');
+        again.notes.push('There are no wall layers on this mesh: they damaged some cells, so they were left out.');
         return again;
       }
       if (o.snap === false) break;
@@ -2598,17 +3614,104 @@
       notes.push(
         `${plural(N, 'wall layer')} on ${lay.share.toFixed(1)}% of the wall, first cell about ${+(lay.first * 1000).toPrecision(3)} mm high.`,
       );
+    if (lay && lay.top < 0.07)
+      notes.push(
+        `The topmost layer is about ${Math.round(1 / lay.top)} times thinner than the cells above it, which can make a run blow up. Use more layers, a larger growth rate or a higher first layer.`,
+      );
     if (c.extra) notes.push(`${plural(c.extra, 'separate space')} not connected to the main flow ${c.extra === 1 ? 'was' : 'were'} left out.`);
     if (c.thin > 0.01 * M.kd.reduce((n, k) => n + (k === 7), 0))
       notes.push('Some walls are thinner than a cell; they are kept as walls with fluid on both sides.');
+    const share = c.tight / (fit.points || 1e9);
+    if (c.ext3 && c.tight > 20)
+      notes.push('Gaps narrower than about one and a half cells were filled in. Use more cells across the part to keep them open.');
+    if (!c.ext3 && share > 0.02)
+      notes.push('Parts of the passage are only about one cell wide, where the flow cannot be worked out well. Use more cells across the part.');
     if (!c.ext3 && !mesh.zones.some(z => /inlet/.test(z.type)))
-      notes.push('No face is named as an inlet yet. Name one face inlet and one outlet, or set them under Boundaries.');
+      notes.push('No face is named as an inlet yet. Name one face inlet and one outlet, or set them under Boundary Conditions.');
+    if (L && !lay) notes.push('There are no wall layers on this mesh: they damaged some cells, so they were left out.');
     lap('order');
     mesh.notes = notes;
     mesh.fit = { ...fit, layers: lay ? { first: lay.first, share: lay.share } : null };
     mesh.log = { ...c.log, total: Math.round(now() - c.T0) };
     mesh.surface = h;
     return mesh;
+  }
+  /* A cell that meets one smooth piece of skin with two or three of its faces gets a single wall face there: once fitted, they lie nearly in one plane,
+     and slivers among them would make sliver cells in the wall layers. */
+  function joinWalls(M, mv, reg, skip) {
+    const { fN, fO, ow, ne, kd } = M,
+      { A, ar } = mv,
+      gone = new Uint8Array(mv.nf),
+      made = new Map();
+    // outline of a few faces: the sides they share cancel; null when what is left is not one simple loop
+    const ring = L => {
+      const next = new Map();
+      for (const f of L)
+        for (let k = fO[f]; k < fO[f + 1]; k++) {
+          const a = fN[k],
+            b = fN[k + 1 < fO[f + 1] ? k + 1 : fO[f]];
+          if (next.get(b) === a) next.delete(b);
+          else if (next.has(a)) return null;
+          else next.set(a, b);
+        }
+      const s = next.keys().next().value,
+        out = [];
+      let v = s;
+      do {
+        if (v === undefined || out.length > next.size) return null;
+        out.push(v);
+        v = next.get(v);
+      } while (v !== s);
+      return out.length === next.size && out.length > 2 ? out : null;
+    };
+    for (let c = 0; c < M.nc; c++) {
+      let L = null;
+      for (let k = mv.c0[c]; k < mv.c0[c + 1]; k++) if (kd[mv.cl[k]] === 7 && ne[mv.cl[k]] < 0) (L = L || []).push(mv.cl[k]);
+      if (!L || L.length < 2 || skip.has(c)) continue;
+      while (L.length > 1) {
+        const group = [L.shift()];
+        let n = [A[3 * group[0]], A[3 * group[0] + 1], A[3 * group[0] + 2]],
+          loop = null;
+        for (let i = 0; i < L.length; i++) {
+          const g = L[i],
+            l = Math.hypot(...n);
+          if (reg[g] !== reg[group[0]] || A[3 * g] * n[0] + A[3 * g + 1] * n[1] + A[3 * g + 2] * n[2] < 0.7 * ar[g] * l) continue;
+          const q = ring([...group, g]);
+          if (!q) continue;
+          loop = q;
+          group.push(g);
+          L.splice(i, 1);
+          n = n.map((v, d) => v + A[3 * g + d]);
+          i = -1;
+        }
+        if (!loop) continue;
+        made.set(group[0], loop);
+        for (const g of group.slice(1)) gone[g] = 1;
+      }
+    }
+    if (!made.size) return null;
+    const N = new Grow(Int32Array, fN.length),
+      O = new Grow(Int32Array, fO.length),
+      keep = [];
+    O.push(0);
+    for (let f = 0; f < mv.nf; f++) {
+      if (gone[f]) continue;
+      keep.push(f);
+      const q = made.get(f);
+      if (q) for (const v of q) N.push(v);
+      else for (let k = fO[f]; k < fO[f + 1]; k++) N.push(fN[k]);
+      O.push(N.n);
+    }
+    return {
+      faces: {
+        fN: N.out(),
+        fO: O.out(),
+        ow: Int32Array.from(keep, f => ow[f]),
+        ne: Int32Array.from(keep, f => ne[f]),
+        kd: Int8Array.from(keep, f => kd[f]),
+      },
+      reg: Int32Array.from(keep, f => reg[f]),
+    };
   }
   // interior faces first, then one block per zone
   function pack(out, names, types) {
@@ -2644,7 +3747,7 @@
     }
     return {
       dim: 3,
-      nodes: P.out(),
+      nodes: P.end(),
       fOff,
       fN,
       owner,
@@ -2658,9 +3761,8 @@
     };
   }
   // cells that are inside out, not closed, or have a face that looks the wrong way, as the solver will see them
-  function faults(mesh, lean) {
+  function faults(mesh, lean, g = MR.geometry(mesh)) {
     const { nf, nc, owner, neigh } = mesh,
-      g = MR.geometry(mesh),
       s = new Float64Array(3 * nc),
       a = new Float64Array(nc),
       V = new Float64Array(nc),
@@ -2863,6 +3965,15 @@
       const L = [...cn].sort((a, b) => b[1] - a[1]);
       kind[i] = Math.min(3, L.length);
       for (let k = 0; k < Math.min(3, L.length); k++) R[3 * i + k] = L[k][0];
+      // the rim of a sheet without thickness: walls that look opposite ways meet here, and the point belongs on the free edge
+      if (S.open && L.length === 1)
+        for (let k = w0[i]; k < w0[i + 1] && kind[i] < 2; k++)
+          for (let l = w0[i]; l < k; l++) {
+            const f = wl[k],
+              g = wl[l],
+              dot = mv.A[3 * f] * mv.A[3 * g] + mv.A[3 * f + 1] * mv.A[3 * g + 1] + mv.A[3 * f + 2] * mv.A[3 * g + 2];
+            if (dot < -0.5 * mv.ar[f] * mv.ar[g]) kind[i] = 2;
+          }
     }
     // corners go to the closest wall point that touches all their faces
     const spot = new Map();
@@ -3037,38 +4148,66 @@
       }
       if (!near) break;
     }
-    const crowded = (X, sc, mark) => {
+    const crowded = (X, sc, hit) => {
       let n = 0;
       for (const [a, b, l] of pairs)
         if (gapOf(P, a, b) < 0.15 * l && (sc[a] > 0 || sc[b] > 0)) {
-          mark[a] = mark[b] = 1;
+          hit(a);
+          hit(b);
           n++;
         }
       return n;
     };
-    const set = new Uint8Array(np),
-      D = new Float64Array(3 * np);
-    for (let i = 0; i < nw; i++) {
-      const v = 3 * wp[i];
-      set[wp[i]] = 1;
-      for (let d = 0; d < 3; d++) D[v + d] = Q[3 * i + d] - P[v + d];
-    }
-    const tie = (v, X) => {
-        const m = planes[v];
-        if (m) for (let d = 0; d < 3; d++) if (m & (1 << d)) X[3 * v + d] = 0;
-      },
-      sc = mv.push(set, D, { rings: 3, tie, also: crowded });
-    let on = 0,
-      worst = 0;
-    for (const v of wp) {
-      const d = Math.hypot(D[3 * v], D[3 * v + 1], D[3 * v + 2]) * (1 - sc[v]);
-      if (d < 0.02 * h) on++;
-      worst = Math.max(worst, d / h);
-    }
-    assign();
-    return { moved: true, pct: (100 * on) / nw, worst, points: nw, rounds: mv.stats.rounds };
+    const D = new Float64Array(3 * np),
+      start = P.slice(),
+      left = i => Math.hypot(Q[3 * i] - P[3 * wp[i]], Q[3 * i + 1] - P[3 * wp[i] + 1], Q[3 * i + 2] - P[3 * wp[i] + 2]);
+    // move the wall points to their places; pinned ones stay where the stepped surface has them
+    const go = pin => {
+      if (pin) {
+        P.set(start);
+        mv.refresh();
+        for (let i = 0; i < nw; i++) if (pin[wp[i]]) for (let d = 0; d < 3; d++) Q[3 * i + d] = P[3 * wp[i] + d];
+      }
+      let on = 0,
+        worst = 0,
+        tries = 0;
+      // points held back the first time get another try from the new positions, while that still helps; the ones in place stay put
+      for (let pass = 0; pass < 4; pass++) {
+        const set = new Uint8Array(np),
+          fixed = pass ? new Uint8Array(np) : null,
+          tie = (v, X, o) => {
+            const m = planes[v];
+            if (m) for (let d = 0; d < 3; d++) if (m & (1 << d)) X[o + d] = 0;
+          };
+        for (let i = 0; i < nw; i++) {
+          if (pass && left(i) < 0.02 * h) {
+            fixed[wp[i]] = 1;
+            continue;
+          }
+          set[wp[i]] = 1;
+          for (let d = 0; d < 3; d++) D[3 * wp[i] + d] = Q[3 * i + d] - P[3 * wp[i] + d];
+        }
+        mv.push(set, D, { rings: 3, tie, also: crowded, again: pass > 0, fixed });
+        tries += mv.stats.rounds;
+        const was = on;
+        on = worst = 0;
+        for (let i = 0; i < nw; i++) {
+          const d = left(i);
+          if (d < 0.02 * h && !(pin && pin[wp[i]])) on++;
+          worst = Math.max(worst, d / h);
+        }
+        if (cad.trace) cad.trace('on the surface', (100 * on) / nw);
+        if (on > 0.998 * nw || (pass && on - was < 0.005 * nw)) break;
+      }
+      assign();
+      return { moved: true, pct: (100 * on) / nw, worst, points: nw, rounds: tries, redo: go };
+    };
+    return go(null);
   }
-  function layers(M, mv, zn, types, planes, { N, ratio, thick, first: h1, skip, share }) {
+  /* Wall layers: made once, then worked out in rounds that go on from each other.
+     move() works out how far every wall point can go; look() checks the cells round what moved since the last check; build() makes the whole mesh;
+     bare() and lower() take the layers away, or make them lower, at some wall points. */
+  function layers(M, mv, zn, types, planes, { N, ratio, thick, first: h1, most, h }) {
     const { P, fN, fO, ow, ne } = M,
       { np, nf, A, ar } = mv,
       wf = [],
@@ -3104,12 +4243,11 @@
         if (l > 0.25 && L.length < 3) L.push(m.map(x => x / l));
       }
     }
-    const tie = (v, X) => {
+    const tie = (v, X, o) => {
       const L = slide.get(v);
       if (L)
         for (const e of L) {
-          const o = 3 * v,
-            d = X[o] * e[0] + X[o + 1] * e[1] + X[o + 2] * e[2];
+          const d = X[o] * e[0] + X[o + 1] * e[1] + X[o + 2] * e[2];
           X[o] -= d * e[0];
           X[o + 1] -= d * e[1];
           X[o + 2] -= d * e[2];
@@ -3142,17 +4280,36 @@
         for (let j = 0; j < i; j++) if (ends[i].some(e => ends[j].includes(e))) g[Math.max(root(i), root(j))] = Math.min(root(i), root(j));
       if (L.some((_, i) => root(i) !== root(0)) && !slide.has(v)) touch[v] = 1;
     }
+    const frac = [0];
+    for (let k = 1; k <= N; k++) frac.push(Math.abs(ratio - 1) < 1e-6 ? k / N : (ratio ** k - 1) / (ratio ** N - 1));
+    /* No layers on slivers of wall. The thin cells on one touch a large neighbour through next to nothing, yet the solver's least-squares slopes
+       count them as much as any other neighbour; their pressure then drives the large cell, and the run blows up from there. */
+    for (const f of wf) {
+      let round = 0;
+      const n = fO[f + 1] - fO[f],
+        s = M.size[ow[f]];
+      for (let k = 0; k < n; k++) {
+        const a = 3 * fN[fO[f] + k],
+          b = 3 * fN[fO[f] + ((k + 1) % n)];
+        round += Math.hypot(P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]);
+      }
+      if (ar[f] < 0.15 * s * s || 4 * ar[f] < 0.35 * s * round) for (let k = fO[f]; k < fO[f + 1]; k++) touch[fN[k]] = 1;
+    }
     const D = new Float64Array(3 * np),
       all = h1 * (Math.abs(ratio - 1) < 1e-6 ? N : (ratio ** N - 1) / (ratio - 1)), // whole thickness when the first height is given
-      want = new Float64Array(np);
+      want = new Float64Array(np),
+      span = new Float32Array(np); // the size a stack is measured by, over how far the point leans
     for (const [v, L] of at) {
       if (touch[v]) continue;
       let n = [0, 0, 0],
-        s = 0;
+        s = 0,
+        sum = 0;
       for (const f of L) {
         for (let d = 0; d < 3; d++) n[d] -= A[3 * f + d] / ar[f];
-        s += Math.sqrt(ar[f]) / L.length;
+        s += ar[f] * Math.min(Math.sqrt(ar[f]), M.size[ow[f]]);
+        sum += ar[f];
       }
+      s /= sum; // mostly the size of the larger faces: one small face among them must not pinch the layer
       const unit = a => {
         const l = Math.hypot(...a) || 1;
         return a.map(x => x / l);
@@ -3175,7 +4332,6 @@
         if (m > 0.95) break;
         n = unit(n.map((x, d) => x - (0.35 * A[3 * f + d]) / ar[f]));
       }
-      tie(0, [0, 0, 0]);
       const S1 = slide.get(v);
       if (S1) {
         for (const e of S1) {
@@ -3185,7 +4341,8 @@
         n = unit(n);
       }
       const [m] = least();
-      want[v] = m > 0.18 && !(skip && skip[v]) ? ((h1 ? Math.min(all, 1.2 * s) : thick * s) / Math.max(m, 0.5)) * (share ? share[v] : 1) : 0;
+      span[v] = s / Math.max(m, 0.5);
+      want[v] = m > 0.18 ? Math.min(h1 ? all / Math.max(m, 0.5) : thick * span[v], most * span[v]) : 0;
       for (let d = 0; d < 3; d++) D[3 * v + d] = want[v] * n[d];
     }
     if (cad.trace)
@@ -3194,8 +4351,7 @@
         touching: [...at.keys()].filter(v => touch[v]).length,
         moving: [...at.keys()].filter(v => want[v] > 0).length,
       });
-    const frac = [0];
-    for (let k = 1; k <= N; k++) frac.push(Math.abs(ratio - 1) < 1e-6 ? k / N : (ratio ** k - 1) / (ratio ** N - 1));
+    const asked = (Math.min(h1 ? all / h : thick, most) || 0) * (1 - frac[N - 1]); // the topmost layer as asked for, in surface cells
     /* A wall face's layer must not fold over. Where only some of its points move, the layer thins out to nothing.
        The first and last cell on each face are measured the way the solver does it: every side has to look away from the middle. */
     const poly3 = new Float64Array(3 * 64),
@@ -3250,170 +4406,423 @@
           if (!(d > (i < 2 ? 0.03 * thickness : Math.min(wide, 2 * thickness)))) return false;
         }
         return true;
+      };
+    let first1 = true,
+      later = false,
+      weak = []; // wall faces whose layer cannot stand as it is
+    const isWeak = new Uint8Array(nf),
+      flag = new Uint8Array(nf),
+      facesAt = pts => {
+        const L = [];
+        for (const v of pts)
+          for (const f of at.get(v) || [])
+            if (!flag[f]) {
+              flag[f] = 1;
+              L.push(f);
+            }
+        for (const f of L) flag[f] = 0;
+        return L;
       },
-      seen = new Float64Array(nf).fill(-1),
-      was = new Uint8Array(nf);
-    let first1 = true;
-    const also = (X, sc, mark) => {
+      slight = Math.min(0.07, 0.5 * asked);
+    const also = (X, sc, hit, drop, changed) => {
       let n = 0;
+      /* A point whose layer has shrunk to a fifth of what was wanted gets none. Nor does one whose topmost layer would be far thinner than the cell
+         above it. Across such a jump the pressure of the thin cell and the speed of the big one drive each other up, and the run blows up: seen at
+         0.03 of a cell, not at 0.06. */
+      for (const v of changed || at.keys())
+        if (sc[v] > 0 && ((later && sc[v] < 0.2) || sc[v] * want[v] * (1 - frac[N - 1]) < slight * M.size[ow[at.get(v)[0]]])) drop(v);
       const hopeless = []; // no thickness would do here: leave the layer out at once instead of thinning everything around it
-      for (const f of wf) {
+      for (const f of changed ? facesAt(changed) : wf) {
+        const n0 = fO[f + 1] - fO[f],
+          wn = this0[f];
         let a = 0,
-          sig = 0;
-        for (let k = fO[f], i = 1; k < fO[f + 1]; k++, i++)
-          if (moves(fN[k]) && sc[fN[k]] > 0) {
-            a++;
-            sig += i * sc[fN[k]];
+          bad = false;
+        for (let k = fO[f]; k < fO[f + 1]; k++) if (moves(fN[k]) && sc[fN[k]] > 0) a++;
+        if (a) {
+          if (A[3 * f] * wn[0] + A[3 * f + 1] * wn[1] + A[3 * f + 2] * wn[2] < 0.5 * ar[f]) bad = true;
+          else {
+            for (let k = fO[f]; k < fO[f + 1]; k++) {
+              const v = fN[k],
+                o = 3 * v,
+                l = Math.hypot(X[o], X[o + 1], X[o + 2]);
+              if (l > 0 && -(X[o] * wn[0] + X[o + 1] * wn[1] + X[o + 2] * wn[2]) < 0.12 * l) bad = true;
+            }
+            const fine = q => a < n0 || (stands(f, X, 0, q * frac[1]) && (N < 2 || stands(f, X, q * frac[N - 1], q)));
+            if (!bad) bad = !fine(1);
+            if (bad && first1 && !fine(0.3)) hopeless.push(f);
           }
-        if (!a) continue;
-        let bad = false;
-        const wn = this0[f];
-        if (A[3 * f] * wn[0] + A[3 * f + 1] * wn[1] + A[3 * f + 2] * wn[2] < 0.5 * ar[f]) bad = true;
-        else if (sig === seen[f]) bad = !!was[f];
-        else {
-          for (let k = fO[f]; k < fO[f + 1]; k++) {
-            const v = fN[k],
-              o = 3 * v,
-              l = Math.hypot(X[o], X[o + 1], X[o + 2]);
-            if (l > 0 && -(X[o] * wn[0] + X[o + 1] * wn[1] + X[o + 2] * wn[2]) < 0.12 * l) bad = true;
-          }
-          if (!bad) bad = !stands(f, X, 0, frac[1]) || (N > 1 && !stands(f, X, frac[N - 1], 1));
-          if (bad && first1 && (!stands(f, X, 0, 0.3 * frac[1]) || (N > 1 && !stands(f, X, 0.3 * frac[N - 1], 0.3)))) hopeless.push(f);
-          seen[f] = sig;
-          was[f] = bad ? 1 : 0;
         }
-        if (bad) {
-          n++;
-          for (let k = fO[f]; k < fO[f + 1]; k++) mark[fN[k]] = 1;
-        }
+        if (bad && !isWeak[f]) weak.push(f);
+        isWeak[f] = bad ? 1 : 0;
       }
       first1 = false;
-      for (const f of hopeless) for (let k = fO[f]; k < fO[f + 1]; k++) sc[fN[k]] = 0;
+      weak = weak.filter(f => isWeak[f]);
+      for (const f of weak) {
+        n++;
+        for (let k = fO[f]; k < fO[f + 1]; k++) hit(fN[k]);
+      }
+      for (const f of hopeless) for (let k = fO[f]; k < fO[f + 1]; k++) drop(fN[k]);
       return n;
     };
     const this0 = {};
     for (const f of wf) this0[f] = [A[3 * f] / ar[f], A[3 * f + 1] / ar[f], A[3 * f + 2] / ar[f]];
-    const sc = mv.push(set, D, { rings: 4, tie, also, least: share ? 0.4 : 0.22, tol: 0.25, cos: 0.24 }),
-      P0 = mv.P0,
-      live = v => want[v] > 0 && sc[v] > 0;
-    /* new points and cells between the old wall and the moved one */
-    const base = new Int32Array(np).fill(-1),
-      Pn = new Grow(Float64Array, P.length + 64);
-    for (const x of P) Pn.push(x);
-    let first = 0,
-      cnt = 0;
-    for (const v of at.keys())
-      if (live(v)) {
+    const T = mv.begin(set, D, { rings: 4, tie, also, least: 0.22, tol: 0.14, cos: 0.24, even: 1.3 }),
+      { sc, P0, trail, went, p0, pf } = T,
+      live = v => want[v] > 0 && sc[v] > 0,
+      base = new Int32Array(np).fill(-1),
+      stackOf = new Int32Array(nf).fill(-1),
+      part = new Uint8Array(nf),
+      key = (a, b) => (a < b ? a * np + b : b * np + a);
+    const move = () => {
+      if (later) {
+        // from here on a point that loses more than half of what it has left gets nothing
+        if (typeof T.least === 'number') T.least = new Float32Array(np);
+        for (const v of T.marked) T.least[v] = Math.max(0.2, 0.4 * sc[v]);
+      }
+      mv.run(T);
+      later = true;
+    };
+    const clear = () => {
+      if (T.all) went.fill(0);
+      else for (const v of trail) went[v] = 0;
+      trail.length = 0;
+      T.all = false;
+    };
+    // the cells round everything that moved since the last look: 2 for those to judge, 1 for those that only complete them
+    const { c0, cl } = mv,
+      state = new Uint8Array(M.nc);
+    const around = () => {
+      const core = [],
+        cells = [],
+        faces = [],
+        take = (L, c, k) => {
+          if (c < 0 || state[c]) return;
+          state[c] = k;
+          L.push(c);
+        };
+      for (const v of trail) for (let k = p0[v]; k < p0[v + 1]; k++) take(core, ow[pf[k]], 2), take(core, ne[pf[k]], 2);
+      for (let i = 0, n = core.length; i < n; i++)
+        for (let k = c0[core[i]]; k < c0[core[i] + 1]; k++) take(core, ow[cl[k]], 2), take(core, ne[cl[k]], 2);
+      for (const c of core) {
+        cells.push(c);
+        for (let k = c0[c]; k < c0[c + 1]; k++) {
+          take(cells, ow[cl[k]], 1), take(cells, ne[cl[k]], 1);
+          for (let i = fO[cl[k]]; i < fO[cl[k] + 1]; i++)
+            for (let j = p0[fN[i]]; j < p0[fN[i] + 1]; j++) take(cells, ow[pf[j]], 1), take(cells, ne[pf[j]], 1);
+        }
+      }
+      for (const c of cells)
+        for (let k = c0[c]; k < c0[c + 1]; k++)
+          if (!flag[cl[k]]) {
+            flag[cl[k]] = 1;
+            faces.push(cl[k]);
+          }
+      for (const f of faces) flag[f] = 0;
+      return { cells, faces };
+    };
+    const loc = T.loc; // free again whenever the mover is not at work
+    /* new points and cells between the old wall and the moved one, for the whole mesh or for some of its faces */
+    const build = some => {
+      const wall = some ? some.filter(f => isW[f]) : wf,
+        pts = [],
+        own = [],
+        size = some ? 8 * some.length + 64 : nf + (3 * N + 1) * wf.length + 64;
+      let lift = 0,
+        tall = 0;
+      if (!some) {
+        for (const v of at.keys()) if (live(v)) lift++;
+        for (const f of wf) tall += fO[f + 1] - fO[f];
+      }
+      const Pn = new Grow(Float64Array, some ? 12 * some.length + 64 : P.length + 3 * N * lift);
+      if (!some) for (const x of P) Pn.push(x);
+      // a point of the mesh before the layers, by its number in the new one
+      const id = some
+        ? v => {
+            if (loc[v] < 0) {
+              loc[v] = Pn.n / 3;
+              own.push(v);
+              for (let d = 0; d < 3; d++) Pn.push(P[3 * v + d]);
+            }
+            return loc[v];
+          }
+        : v => v;
+      let first = 0,
+        cnt = 0;
+      const rise = v => {
+        if (base[v] >= 0 || !live(v)) return;
         base[v] = Pn.n / 3;
+        pts.push(v);
         for (let k = 0; k < N; k++) for (let d = 0; d < 3; d++) Pn.push(P0[3 * v + d] + frac[k] * (P[3 * v + d] - P0[3 * v + d]));
         first += frac[1] * Math.hypot(P[3 * v] - P0[3 * v], P[3 * v + 1] - P0[3 * v + 1], P[3 * v + 2] - P0[3 * v + 2]);
         cnt++;
+      };
+      if (some) for (const f of wall) for (let k = fO[f]; k < fO[f + 1]; k++) rise(fN[k]);
+      else for (const v of at.keys()) rise(v);
+      if (!cnt && !some) return null;
+      const pt = (v, k) => (k === N || base[v] < 0 ? id(v) : base[v] + k),
+        FN = new Grow(Int32Array, some ? 4 * size : fN.length + 3 * N * tall + 1024),
+        FO = new Grow(Int32Array, size),
+        O = new Grow(Int32Array, size),
+        E = new Grow(Int32Array, size),
+        Z = new Grow(Int32Array, size);
+      FO.push(0);
+      const poly = (vs, a, b, z) => {
+        const u = vs.filter((v, i) => v !== vs[(i + 1) % vs.length]);
+        if (u.length < 3) return;
+        for (const v of u) FN.push(v);
+        FO.push(FN.n);
+        O.push(a);
+        E.push(b);
+        Z.push(z);
+      };
+      /* A face lifted at all its points carries N cells. Where only some are lifted the layers stop: the space under the lifted corners goes to the cell
+       above, which then also borders the sides of the stacks beside it. No wedges or slivers are left, which the flow solver would fail on. */
+      const faceOf = [];
+      let ns = 0,
+        area = 0,
+        covered = 0;
+      for (const f of wall) {
+        area += ar[f];
+        let a = 0;
+        for (let k = fO[f]; k < fO[f + 1]; k++) if (base[fN[k]] >= 0) a++;
+        if (!a) continue;
+        if (a < fO[f + 1] - fO[f]) {
+          part[f] = 1;
+          continue;
+        }
+        stackOf[f] = ns;
+        ns += N;
+        while (faceOf.length < ns) faceOf.push(f);
+        covered += ar[f];
       }
-    if (!cnt) return null;
-    const pt = (v, k) => (k === N || base[v] < 0 ? v : base[v] + k),
-      FN = new Grow(Int32Array, fN.length * 2),
-      FO = new Grow(Int32Array, nf * 2),
-      O = new Grow(Int32Array, nf * 2),
-      E = new Grow(Int32Array, nf * 2),
-      Z = new Grow(Int32Array, nf * 2);
-    FO.push(0);
-    const poly = (vs, a, b, z) => {
-      const u = vs.filter((v, i) => v !== vs[(i + 1) % vs.length]);
-      if (u.length < 3) return;
-      for (const v of u) FN.push(v);
-      FO.push(FN.n);
-      O.push(a);
-      E.push(b);
-      Z.push(z);
-    };
-    const stackOf = new Int32Array(nf).fill(-1),
-      faceOf = [];
-    let ns = 0,
-      area = 0,
-      covered = 0;
-    for (const f of wf) {
-      area += ar[f];
-      let a = 0;
-      for (let k = fO[f]; k < fO[f + 1]; k++) if (base[fN[k]] >= 0) a++;
-      if (a) {
-        faceOf.push(f);
-        stackOf[f] = ns++;
-        covered += (ar[f] * a) / (fO[f + 1] - fO[f]);
+      const done = () => {
+        for (const v of pts) base[v] = -1;
+        for (const v of own) loc[v] = -1;
+        for (const f of wall) {
+          stackOf[f] = -1;
+          part[f] = 0;
+        }
+      };
+      if (!ns && !some) {
+        done();
+        return null;
       }
-    }
-    const cell = (f, k) => M.nc + stackOf[f] * N + k,
-      key = (a, b) => (a < b ? a * np + b : b * np + a),
-      rim = new Map();
-    for (let f = 0; f < nf; f++)
-      if (ne[f] < 0 && !isW[f])
+      const cell = (f, k) => (part[f] ? ow[f] : M.nc + stackOf[f] + k),
+        rim = new Map(),
+        count = some ? some.length : nf;
+      for (let i = 0; i < count; i++) {
+        const f = some ? some[i] : i;
+        if (ne[f] < 0 && !isW[f])
+          for (let k = fO[f]; k < fO[f + 1]; k++) {
+            const a = fN[k],
+              b = fN[k + 1 < fO[f + 1] ? k + 1 : fO[f]];
+            if (base[a] >= 0 || base[b] >= 0) rim.set(key(a, b), zn[f]);
+          }
+      }
+      // the upright faces over a wall edge, between two stacks or between a stack and a boundary (g < 0)
+      const upright = (f, g, a, b, z) => {
+        const one = part[f] && (g < 0 || part[g]),
+          n = one ? 1 : N;
+        if (one && g >= 0 && (ow[f] === ow[g] || drawn.has(key(a, b)))) return;
+        for (let k = 0; k < n; k++) {
+          const top = one ? N : k + 1;
+          poly([pt(a, k), pt(a, top), pt(b, top), pt(b, k)], cell(f, k), g < 0 ? -1 : cell(g, k), z);
+        }
+      };
+      /* Two neighbouring cells that both reach down to the wall keep one common face: it is drawn down to the wall, instead of a second small face
+       below it. down: face -> the wall edges it is drawn down to. */
+      const down = new Map(),
+        twin = new Map(),
+        drawn = new Set();
+      for (const f of wall) {
+        if (!part[f]) continue;
         for (let k = fO[f]; k < fO[f + 1]; k++) {
           const a = fN[k],
-            b = fN[k + 1 < fO[f + 1] ? k + 1 : fO[f]];
-          if (base[a] >= 0 || base[b] >= 0) rim.set(key(a, b), zn[f]);
-        }
-    const open = new Map();
-    for (let f = 0; f < nf; f++) {
-      const vs = Array.from(fN.subarray(fO[f], fO[f + 1]));
-      if (stackOf[f] < 0) {
-        poly(vs, ow[f], ne[f], zn[f]);
-        continue;
-      }
-      poly(vs, ow[f], cell(f, N - 1), -1);
-      poly(
-        vs.map(v => pt(v, 0)),
-        cell(f, 0),
-        -1,
-        zn[f],
-      );
-      const rv = vs.slice().reverse();
-      for (let k = 1; k < N; k++)
-        poly(
-          rv.map(v => pt(v, k)),
-          cell(f, k - 1),
-          cell(f, k),
-          -1,
-        );
-      vs.forEach((a, i) => {
-        const b = vs[(i + 1) % vs.length];
-        if (base[a] < 0 && base[b] < 0) return;
-        const q = key(a, b),
-          g = open.get(q);
-        if (g === undefined) {
-          open.set(q, [f, a, b]);
-          return;
-        }
-        open.delete(q);
-        for (let k = 0; k < N; k++) poly([pt(a, k), pt(a, k + 1), pt(b, k + 1), pt(b, k)], cell(f, k), cell(g[0], k), -1);
-      });
-    }
-    for (const [q, [f, a, b]] of open) {
-      const z = rim.has(q) ? rim.get(q) : zn[f];
-      for (let k = 0; k < N; k++) poly([pt(a, k), pt(a, k + 1), pt(b, k + 1), pt(b, k)], cell(f, k), -1, z);
-    }
-    return {
-      P: Pn.out(),
-      fN: FN.out(),
-      fO: FO.out(),
-      ow: O.out(),
-      ne: E.out(),
-      zn: Z.out(),
-      nc: M.nc + ns * N,
-      first: first / cnt,
-      share: (100 * covered) / area,
-      kept: share ? sc.map((v, i) => v * share[i]) : sc, // how much of the wanted thickness each point got: the next pass starts there
-      // wall points behind a damaged cell of the finished mesh, so their layer can be dropped
-      points(c) {
-        const out = [],
-          take = f => {
-            for (let k = fO[f]; k < fO[f + 1]; k++) out.push(fN[k]);
-          };
-        if (c >= M.nc) take(faceOf[((c - M.nc) / N) | 0]);
-        else
-          for (let k = mv.c0[c]; k < mv.c0[c + 1]; k++) {
-            const f = mv.cl[k];
-            for (let i = fO[f]; i < fO[f + 1]; i++) if (set[fN[i]]) out.push(fN[i]);
+            b = fN[k + 1 < fO[f + 1] ? k + 1 : fO[f]],
+            q = key(a, b),
+            g = twin.get(q);
+          if (base[a] < 0 && base[b] < 0) continue;
+          if (g === undefined) {
+            twin.set(q, f);
+            continue;
           }
-        return out;
+          if (ow[f] === ow[g]) continue;
+          for (let i = mv.c0[ow[f]]; i < mv.c0[ow[f] + 1]; i++) {
+            const e = mv.cl[i];
+            if (ne[e] < 0 || (ow[e] !== ow[g] && ne[e] !== ow[g])) continue;
+            const n = fO[e + 1] - fO[e];
+            for (let j = 0; j < n; j++) {
+              const c = fN[fO[e] + j],
+                d = fN[fO[e] + ((j + 1) % n)];
+              if ((c === a && d === b) || (c === b && d === a)) {
+                (down.get(e) || down.set(e, new Set()).get(e)).add(q);
+                drawn.add(q);
+              }
+            }
+          }
+        }
+      }
+      const open = new Map();
+      for (let i = 0; i < count; i++) {
+        const f = some ? some[i] : i,
+          stack = stackOf[f] >= 0,
+          L = down.size && !stack && !part[f] ? down.get(f) : null;
+        if (!stack && !part[f] && !L) {
+          // the common case: a face the layers leave as it is
+          for (let k = fO[f]; k < fO[f + 1]; k++) FN.push(id(fN[k]));
+          FO.push(FN.n);
+          O.push(ow[f]);
+          E.push(ne[f]);
+          Z.push(zn[f]);
+          continue;
+        }
+        let vs = Array.from(fN.subarray(fO[f], fO[f + 1]));
+        if (L) {
+          vs = vs.flatMap((a, i) => {
+            const b = vs[(i + 1) % vs.length];
+            if (!L.has(key(a, b))) return [id(a)];
+            // along a drawn-down edge the outline goes a, foot of a, foot of b, b
+            return [id(a), ...(base[a] >= 0 ? [pt(a, 0)] : []), ...(base[b] >= 0 ? [pt(b, 0)] : [])];
+          });
+          // two such edges in a row share a foot: going up from it and straight down again is left out
+          if (L.size > 1)
+            for (let i = 0; i < vs.length && vs.length > 4; ) {
+              const n = vs.length;
+              if (vs[i] !== vs[(i + 2) % n]) i++;
+              else {
+                const y = (i + 1) % n,
+                  z = (i + 2) % n;
+                vs = vs.filter((_, k) => k !== y && k !== z);
+                i = 0;
+              }
+            }
+          poly(vs, ow[f], ne[f], zn[f]);
+          continue;
+        }
+        if (stack) {
+          poly(vs.map(id), ow[f], cell(f, N - 1), -1);
+          const rv = vs.slice().reverse();
+          for (let k = 1; k < N; k++)
+            poly(
+              rv.map(v => pt(v, k)),
+              cell(f, k - 1),
+              cell(f, k),
+              -1,
+            );
+        }
+        poly(
+          vs.map(v => pt(v, 0)),
+          cell(f, 0),
+          -1,
+          zn[f],
+        );
+        vs.forEach((a, i) => {
+          const b = vs[(i + 1) % vs.length];
+          if (base[a] < 0 && base[b] < 0) return;
+          const q = key(a, b),
+            g = open.get(q);
+          if (g === undefined) {
+            open.set(q, [f, a, b]);
+            return;
+          }
+          open.delete(q);
+          upright(f, g[0], a, b, -1);
+        });
+      }
+      for (const [q, [f, a, b]] of open) upright(f, -1, a, b, rim.has(q) ? rim.get(q) : zn[f]);
+      done();
+      if (!some) clear();
+      return {
+        P: Pn.end(),
+        fN: FN.end(),
+        fO: FO.end(),
+        ow: O.end(),
+        ne: E.end(),
+        zn: Z.end(),
+        nc: M.nc + ns,
+        first: first / cnt,
+        top: asked,
+        share: (100 * covered) / area,
+        // wall points behind damaged cells, so their layers can be dropped
+        points(cells) {
+          const out = [];
+          for (const c of cells)
+            if (c >= M.nc) for (let f = faceOf[c - M.nc], k = fO[f]; k < fO[f + 1]; k++) out.push(fN[k]);
+            else for (let k = c0[c]; k < c0[c + 1]; k++) for (let i = fO[cl[k]]; i < fO[cl[k] + 1]; i++) if (set[fN[i]]) out.push(fN[i]);
+          out.count = cells.length;
+          return out;
+        },
+        home: c => ow[faceOf[c - M.nc]],
+      };
+    };
+    // wall points behind the damaged cells round what moved; nothing when all of it moved, or when no cell there is damaged
+    const look = keep => {
+      if (T.all) return [];
+      const { cells, faces } = around(),
+        m = build(faces),
+        real = [],
+        num = new Map(),
+        to = c => {
+          if (c < 0) return -1;
+          let i = num.get(c);
+          if (i === undefined) {
+            num.set(c, (i = real.length));
+            real.push(c);
+          }
+          return i;
+        },
+        owner = m.ow.map(to),
+        neigh = m.ne.map(to),
+        judged = i => state[real[i] < M.nc ? real[i] : m.home(real[i])] === 2,
+        mesh = { dim: 3, nodes: m.P, fOff: m.fO, fN: m.fN, owner, neigh, nf: owner.length, nc: real.length };
+      const g = MR.geometry(mesh);
+      let bad = keep
+        ? faults(mesh, 0.18, g)
+            .filter(judged)
+            .map(i => real[i])
+            .filter(keep)
+        : [];
+      if (!bad.length)
+        bad = faults(mesh, 0.02, g)
+          .filter(judged)
+          .map(i => real[i]);
+      for (const c of cells) state[c] = 0;
+      clear();
+      if (cad.trace) cad.trace('looked', { cells: real.length, bad: bad.length });
+      return bad.length ? m.points(bad) : bad;
+    };
+    const wider = (pts, rings) => {
+      const on = new Set(pts);
+      let L = [...on];
+      for (let r = 0; r < rings; r++) {
+        const more = [];
+        for (const f of facesAt(L))
+          for (let k = fO[f]; k < fO[f + 1]; k++)
+            if (!on.has(fN[k])) {
+              on.add(fN[k]);
+              more.push(fN[k]);
+            }
+        L = more;
+      }
+      return [...on];
+    };
+    const least = (v, x) => {
+      if (sc[v] > x) {
+        sc[v] = x;
+        T.next.push(v);
+      }
+    };
+    return {
+      move,
+      look,
+      build: () => build(null),
+      wider,
+      bare: pts => {
+        for (const v of pts) least(v, 0);
+      },
+      lower: (pts, q) => {
+        q = Math.max(q, Math.min(most, 0.1 / (1 - frac[N - 1])));
+        for (const v of pts) if (want[v] > 0) least(v, (q * span[v]) / want[v]);
       },
     };
   }
@@ -3690,6 +5099,7 @@ function mrMethod(types, ret, kind, give) {
     place: p.place,
     how: p.how,
     found: p.raw.found,
+    wrapped: p.raw.wrapped || null,
     solids: p.solids,
     pts: b64(Float32Array.from(p.raw.pts)),
     tri: small(p.raw.tri),
@@ -3709,6 +5119,7 @@ function mrMethod(types, ret, kind, give) {
         cadFace: o.cadFace ? big(o.cadFace) : null,
         clean: true,
         found: o.found,
+        wrapped: o.wrapped || undefined,
       },
       p = cad.split(cad.prepare(raw, o.place), o.how);
     if (o.faces.length === p.faces.length)
@@ -3734,6 +5145,8 @@ function mrMethod(types, ret, kind, give) {
       });
     return q;
   };
+  // in the worker: a way to tell the page which step is going on
+  const saying = () => (typeof importScripts === 'function' && typeof postMessage === 'function' ? text => postMessage({ ev: 'cad', text }) : null);
   const store = (cad.store = new Map());
   let serial = 0;
   cad.last = [];
@@ -3832,7 +5245,9 @@ function mrMethod(types, ret, kind, give) {
           : extra && extra.parts
             ? extra.parts.map(q => (q.v ? cad.unpack(q) : q))
             : get(extra && extra.ids);
-      return cad.mesh(parts, optionsOf(p));
+      // in the worker, say which step is going on
+      const tell = saying();
+      return cad.mesh(parts, { ...optionsOf(p), ...(tell ? { tell } : {}) });
     },
   };
   if (MR.templates && !MR.templates.some(t => t.id === 'cad')) MR.templates.push(cad.template);
@@ -3878,6 +5293,8 @@ function mrMethod(types, ret, kind, give) {
       bounds: p.bounds,
       solids: p.solids,
       hasCad: !!p.cadFace,
+      wrapped: p.raw.wrapped || null,
+      canUnwrap: !!p.before,
       unitKnown: !!p.raw.unit && !/\.bre?p$/i.test(p.file || ''), // STEP, IGES and 3MF say what they are drawn in
       make: p.make || null,
       flow: p.flow || null,
@@ -3910,8 +5327,12 @@ function mrMethod(types, ret, kind, give) {
       .slice(0, 40);
   MR.commands = Object.assign(MR.commands || {}, {
     // bytes of an STL, OBJ or 3MF file, or a raw part that the page read from STEP -> what was found
-    'cad.open': async (_, { name, data, raw, unit, by, angle, fresh }) =>
-      keepPart(cad.split(cad.prepare(raw || (await cad.read(name, data)), { unit }), { by, angle }), fresh),
+    'cad.open': async (_, { name, data, raw, unit, by, angle, fresh }) => {
+      const p = cad.split(cad.prepare(raw || (await cad.read(name, data)), { unit }), { by, angle });
+      // an assembly with very many faces starts with one name per body
+      if (!by && ((p.solids.length > 1 && p.faces.length > 40) || p.faces.length > 400)) cad.split(p, { by: 'part', angle });
+      return keepPart(p, fresh);
+    },
     'cad.make': (_, { make, fresh }) => {
       const p = cad.make(make),
         q = cad.samples.find(x => x.id === make);
@@ -3938,6 +5359,25 @@ function mrMethod(types, ret, kind, give) {
         q = cad.change(p, o);
       store.set(id, Object.assign(q, { flow: p.flow }));
       return card(id);
+    },
+    // close the flat openings of a skin; each becomes a face
+    'cad.cap': (_, { part: id }) => {
+      const q = cad.cap(get([id])[0]);
+      store.set(id, q);
+      return { ...card(id), capped: q.capped, uncapped: q.uncapped };
+    },
+    // one sealed skin round all open parts; undo brings them back
+    'cad.wrap': (_, { size, gap, undo }) => {
+      if (undo) {
+        const p = get()[0];
+        if (!p.before) throw Error('This part was not wrapped here. Open the file again for the original.');
+        store.clear();
+        cad.last = [];
+        return p.before.map(q => keepPart(q));
+      }
+      const before = get();
+      const w = cad.wrap(before, { size, gap, tell: saying() || undefined });
+      return [keepPart(Object.assign(w, { before }), true)];
     },
     // names: [{id, face, name, type}]; faces that share a name become one boundary
     'cad.name': (_, { names }) => {
@@ -3980,7 +5420,20 @@ function mrMethod(types, ret, kind, give) {
     },
     'cad.estimate': (_, { ids, make, params }) => {
       try {
-        return cad.mesh(make ? [cad.make(make)] : get(ids), { ...optionsOf(params), count: true });
+        const L = make ? [cad.make(make)] : get(ids),
+          o = { ...optionsOf(params), count: true };
+        if (o.size || !(o.cells > 240)) return cad.mesh(L, o);
+        const [a, b] = [120, 240].map(cells => cad.mesh(L, { ...o, cells, max: 1e9 })),
+          k = o.cells / 240,
+          grow = q => {
+            // halving the cells gives four times as many on the surface and eight times as many in the space round it: a = S / 4 + V / 8, b = S + V
+            const space = Math.max(0, 2 * b[q] - 8 * a[q]);
+            return Math.round((b[q] - space) * k ** 2 + space * k ** 3);
+          },
+          base = grow('base'),
+          wall = Math.round(b.wall * k ** 2),
+          cells = base + Math.max(0, Math.round(o.layers || 0)) * wall;
+        return { cells, base, wall, size: b.size / k, seconds: b.seconds * (cells / b.cells), over: cells > o.max };
       } catch (e) {
         return { error: e.message };
       }
@@ -4049,6 +5502,11 @@ function mrMethod(types, ret, kind, give) {
       ),
       T('Wake refinement', 'body of influence|refinement region|refinement box|wake box', '#cells'),
       T(
+        'Wrap a damaged model',
+        'shrink wrap|wrap|wrapper|surface wrapper|fault tolerant|seal|dirty geometry|faulty STL|repair STL|game model|3D print model',
+        '#wrap',
+      ),
+      T(
         'Check a part for gaps',
         'watertight|leak|free edges|free faces|multi connected edges|geometry repair|clean up geometry|wrap|shrink wrap|holes',
         '#part',
@@ -4065,10 +5523,10 @@ function mrMethod(types, ret, kind, give) {
         extra: { make: 'manifold' },
         setup(s) {
           Object.assign(s.material, { name: 'Water', rho: 998, mu: 0.001, cp: 4182, kt: 0.6 });
-          s.models.visc = 'sst';
+          s.models.visc = 'ke';
           if (s.bc.inlet) Object.assign(s.bc.inlet, { U: 1, TI: 5, mr: 10 });
           Object.assign(s.ref, { rho: 998, U: 1, A: 0.00196, L: 0.05 });
-          s.run.iter = 300;
+          s.run.iter = 200;
         },
         view: { field: 'velocity-magnitude', map: 'current' },
       },

@@ -154,10 +154,10 @@
         num = (x, d) => (x === undefined || x === '' || !isFinite(+x) ? d : +x);
       this.r1 = num(v.rho1, 998.2);
       this.r2 = num(v.rho2, 1.225);
-      this.m1 = num(v.mu1, 1.002e-3);
-      this.m2 = num(v.mu2, 1.789e-5);
+      this.m1 = S.inv ? 0 : num(v.mu1, 1.002e-3);
+      this.m2 = S.inv ? 0 : num(v.mu2, 1.789e-5);
       this.sigma = Math.max(0, num(v.sigma, 0));
-      this.co = num(v.co, 0.5);
+      this.co = num(v.co, 1);
       this.coi = num(v.coi, 0.4);
       this.nCorr = Math.max(2, Math.round(num(v.correctors, 3)));
       if (!(this.r1 > 0) || !(this.r2 > 0)) throw Error('Both phases need a density above zero.');
@@ -1936,7 +1936,6 @@
       const S = this.S,
         s = S.s_,
         no = Object.entries({
-          'an axisymmetric mesh': S.m.axi,
           'the ideal gas law': S.comp,
           'heat transfer': s.models.energy,
           'the tracer': s.models.scalar,
@@ -1949,6 +1948,7 @@
           'fans and porous jumps': S.jf || S.vi,
           'a far-field boundary': S.kind.some(k => k === FAR),
         }).find(([, on]) => on);
+      if (S.m.axi) throw Error('The free surface does not work on an axisymmetric mesh yet. Use a planar or a 3D one.');
       if (no) throw Error('The free surface does not work together with ' + no[0] + ' yet. Turn one of the two off.');
       if (!this.begun) this.reset();
     }
@@ -2127,6 +2127,7 @@
     return true;
   }
   /* ---------- joining the solver ---------- */
+  Object.assign((MR.bcText = MR.bcText || {}), { open: 1, wet: 1 }); // boundary settings that are choices, not formulas
   MR.ext = MR.ext || [];
   MR.ext.push({
     id: 'vof',
@@ -2140,6 +2141,7 @@
     phases: S => S.vof.bc(),
     iterate: S => S.vof.iterate(),
     advance: S => S.vof.advance(),
+    converged: () => false, // steady marching goes on for as many steps as were asked for: a small change per step does not mean settled
     save: S => ({
       al: Float64Array.from(S.vof.al),
       P: Float64Array.from(S.vof.P),
@@ -2205,7 +2207,8 @@
       const h = p.L / Math.max(2, Math.round(p.n)),
         e = 1e-6 * p.L,
         some = p.bw > 0 && p.bh > 0;
-      if (some && !(p.bx >= 0 && p.bx + p.bw <= p.L + e && p.bh < p.H - e)) throw Error('The block does not fit in the tank. Make it smaller or move it.');
+      if (some && !(p.bx >= 0 && p.bx + p.bw <= p.L + e && p.bh < p.H - e))
+        throw Error('The block does not fit in the tank. Make it smaller or move it.');
       // mesh lines through the stops, equal cells in between
       const line = stops => {
         const o = [0];
@@ -2245,7 +2248,7 @@
     find = (term, go, alias, field, note) => ({ term, go, alias: alias.split('|'), field, note }),
     levelHelp = 'Height of the liquid, measured upwards against gravity. A number, or a formula in t.',
     inlet = [
-      head('Free surface'),
+      head('Multiphase'),
       F('open', 'Open channel', 'bool', { def: false, help: 'Liquid enters below a set level and gas above it.' }),
       F('level', 'Free-surface level', 'expr', { unit: 'm', def: 0, help: levelHelp, show: (s, b) => on(s) && !!b.open }),
       F('vf', 'Volume fraction, liquid', 'expr', {
@@ -2260,11 +2263,11 @@
       {
         id: 'vof',
         group: 'setup',
-        title: 'Free surface (VOF)',
-        alias: ['volume of fluid', 'multiphase', 'two-phase', 'phases', 'open channel', 'surface tension', 'water level'],
+        title: 'Multiphase',
+        alias: ['free surface', 'VOF', 'volume of fluid', 'two-phase', 'phases', 'open channel', 'surface tension', 'water level'],
         note: 'Two fluids that do not mix, such as water and air, with a sharp surface between them.',
         fields: [
-          F('vof.on', 'Volume of fluid model', 'bool', {
+          F('vof.on', 'Volume of fluid (VOF)', 'bool', {
             def: false,
             show: null,
             help: 'Follows the surface between a liquid and a gas through time. Press Initialize after changing where the liquid starts.',
@@ -2273,6 +2276,7 @@
             'Heat transfer, the tracer and the ideal gas law do not work together with this model yet. Turn them off before you run.',
             s => on(s) && (s.models.energy || s.models.scalar || s.material.density === 'ideal-gas'),
           ),
+          note('This mesh is axisymmetric. The free surface needs a planar or a 3D one for now.', (s, b, geo) => on(s) && !!(geo && geo.axi)),
           note(
             'Time is set to Steady, so this marches forward with the largest safe step. Choose Transient under General to get results at set times.',
             s => on(s) && s.general.time !== 'transient',
@@ -2285,7 +2289,7 @@
           F('vof.rho2', 'Density', 'number', { unit: 'kg/m³', def: 1.225, min: 1e-12 }),
           F('vof.mu2', 'Viscosity', 'number', { unit: 'Pa·s', def: 1.789e-5, min: 0 }),
           head('Phase interaction'),
-          F('vof.sigma', 'Surface tension', 'number', {
+          F('vof.sigma', 'Surface tension coefficient', 'number', {
             unit: 'N/m',
             def: 0,
             min: 0,
@@ -2296,7 +2300,7 @@
             def: 90,
             min: 5,
             max: 175,
-            help: 'Measured through the liquid. Below 90° the liquid wets the walls, above 90° it beads. Any wall can set its own under Boundaries.',
+            help: 'Measured through the liquid. Below 90° the liquid wets the walls, above 90° it beads. Any wall can set its own under Boundary Conditions.',
             show: wets,
           }),
           head('Initial volume fraction'),
@@ -2325,7 +2329,7 @@
             help: 'The largest share of a cell the surface may cross at once. The surface moves in several small moves when one would be too large.',
           }),
           F('vof.co', 'Global Courant number', 'number', {
-            def: 0.5,
+            def: 1,
             min: 0.01,
             max: 2,
             step: 0.05,
@@ -2340,7 +2344,7 @@
       'mass-flow-inlet': inlet,
       'pressure-inlet': inlet,
       'pressure-outlet': [
-        head('Free surface'),
+        head('Multiphase'),
         F('open', 'Open channel', 'bool', { def: false, help: 'Liquid stands at a set level outside, and its weight is added to the pressure.' }),
         F('level', 'Free-surface level', 'expr', { unit: 'm', def: 0, help: levelHelp, show: (s, b) => on(s) && !!b.open }),
         F('vf', 'Backflow volume fraction', 'expr', {
@@ -2350,6 +2354,7 @@
         }),
       ],
       wall: [
+        head('Multiphase', wets),
         F('wet', 'Wall adhesion', 'select', {
           def: 'all',
           options: [
@@ -2382,8 +2387,19 @@
       ),
       find('Phases', 'vof', 'primary phase|secondary phase|phase properties|liquid density|gas density|two fluids', 'vof.rho1'),
       find('Surface tension', 'vof', 'sigma|CSF|continuum surface force|capillary|weber number|phase interaction', 'vof.sigma'),
-      find('Contact angle', 'vof', 'wall adhesion|wetting|hydrophobic|hydrophilic|meniscus', 'vof.angle', 'Shown once surface tension is above zero.'),
-      find('Initial volume fraction', 'vof', 'patch liquid|patch volume fraction|starting water level|water column|liquid level|fill level', 'vof.fill'),
+      find(
+        'Contact angle',
+        'vof',
+        'wall adhesion|wetting|hydrophobic|hydrophilic|meniscus',
+        'vof.angle',
+        'Shown once surface tension is above zero.',
+      ),
+      find(
+        'Initial volume fraction',
+        'vof',
+        'patch liquid|patch volume fraction|starting water level|water column|liquid level|fill level',
+        'vof.fill',
+      ),
       find(
         'Interface Courant number',
         'vof',
@@ -2405,15 +2421,21 @@
         'bc:open@pressure-outlet',
         'Turn on the free surface first.',
       ),
-      find('Liquid volume', 'reports', 'volume of liquid|amount of water|liquid holdup', '#volume', 'Take the integral of the liquid volume fraction.'),
+      find(
+        'Liquid volume',
+        'reports',
+        'volume of liquid|amount of water|liquid holdup',
+        '#volume',
+        'Take the integral of the liquid volume fraction.',
+      ),
     ],
     examples: [
       {
         id: 'dam-break',
         title: 'Dam break',
-        text: 'A column of water collapses, shoots along the floor, leaps over a block and slams into the far wall. A transient run you can watch live.',
+        text: 'A column of water collapses, shoots along the floor, leaps over a block and slams into the far wall, with a little splashing over the rim. A transient run you can watch live.',
         template: 'tank',
-        params: { top: 'closed' },
+        params: {},
         setup(s) {
           s.general.time = 'transient';
           s.general.gravity = [0, -9.81, 0];

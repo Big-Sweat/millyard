@@ -975,17 +975,17 @@
     if (Q && Q.bc)
       for (const z of (app.geo && app.geo.zones) || []) {
         const b = (s.bc && s.bc[z.name]) || {};
-        for (const f of Q.bc[b.type || z.type] || []) field(f, ['bc', z.name], b, 'Boundaries', z.name + ': ');
+        for (const f of Q.bc[b.type || z.type] || []) field(f, ['bc', z.name], b, 'Boundary Conditions', z.name + ': ');
       }
     if (Q && Q.cell)
       for (const z of (app.geo && app.geo.cellZones) || [])
-        for (const f of Q.cell) field(f, ['cells', z.name], (s.cells && s.cells[z.name]) || {}, 'Cell zones', z.name + ': ');
+        for (const f of Q.cell) field(f, ['cells', z.name], (s.cells && s.cells[z.name]) || {}, 'Cell Zone Conditions', z.name + ': ');
     if (Q && Q.panels)
       for (const p of Q.panels)
         if (
           p.group !== 'results' &&
           p.group !== 'mesh' &&
-          !['ref', 'init', 'monitors'].includes(p.id) &&
+          !['ref', 'init', 'monitors', 'residuals'].includes(p.id) &&
           (!p.show || safely(() => p.show(s, s, app.geo)))
         )
           for (const f of p.fields || []) if (!/^run\.(iter|steps)$/.test(f.path)) field(f, [], s, p.title, '');
@@ -997,9 +997,9 @@
         else if (typeof v === 'number') setting(path.concat(k), path.slice(1).concat(k).join(' '), '', group);
       }
     };
-    const plain = { bc: 'Boundaries', material: 'Material', general: 'General', ref: 'Reference values', controls: 'Controls', run: 'Run' };
+    const plain = { bc: 'Boundary Conditions', material: 'Materials', general: 'General', ref: 'Reference Values', controls: 'Solution Controls', run: 'Run Calculation' };
     for (const k in plain) if (!(Q && Q.panels) && s[k]) walk(s[k], [k], plain[k]);
-    const rank = g => ['Shape', 'Boundaries', 'Material', 'Models', 'General', 'Cell zones'].indexOf(g);
+    const rank = g => ['Shape', 'Boundary Conditions', 'Materials', 'Models', 'General', 'Cell Zone Conditions'].indexOf(g);
     return out.sort((a, b) =>
       a.group === b.group
         ? 0
@@ -1050,12 +1050,12 @@
   const inlets = () => zonesOf(t => /inlet|far/.test(t));
   const outlets = () => zonesOf(t => /outlet|outflow/.test(t));
   const PLAIN_FIELDS = [
-    ['velocity-magnitude', 'Speed', 'm/s'],
-    ['pressure', 'Pressure', 'Pa'],
-    ['total-pressure', 'Total pressure', 'Pa'],
-    ['temperature', 'Temperature', 'K'],
-    ['wall-shear-stress', 'Wall shear stress', 'Pa'],
-    ['y-plus', 'y+', ''],
+    ['velocity-magnitude', 'Velocity Magnitude', 'm/s'],
+    ['pressure', 'Static Pressure', 'Pa'],
+    ['total-pressure', 'Total Pressure', 'Pa'],
+    ['temperature', 'Static Temperature', 'K'],
+    ['wall-shear-stress', 'Wall Shear Stress', 'Pa'],
+    ['y-plus', 'Wall Y+', ''],
   ].map(([id, label, unit]) => ({ id, label, unit }));
   const fieldList = () => {
     const F = MR.schema && (MR.schema.fields || MR.schema.results);
@@ -1070,28 +1070,28 @@
     ['z', 'z direction'],
   ];
   const HOWS = [
-    ['area', 'Average over the area'],
-    ['mass', 'Average weighted by mass flow'],
-    ['min', 'Lowest'],
-    ['max', 'Highest'],
-    ['integral', 'Total over the area'],
+    ['area', 'Area-Weighted Average'],
+    ['mass', 'Mass-Weighted Average'],
+    ['min', 'Minimum'],
+    ['max', 'Maximum'],
+    ['integral', 'Integral'],
   ];
   const VOLS = [
-    ['mean', 'Average over the volume'],
-    ['min', 'Lowest'],
-    ['max', 'Highest'],
-    ['integral', 'Total over the volume'],
+    ['mean', 'Volume-Average'],
+    ['min', 'Minimum'],
+    ['max', 'Maximum'],
+    ['integral', 'Volume Integral'],
   ];
   const KINDS = [
-    ['coef', 'Force coefficient'],
+    ['coef', 'Force Coefficient'],
     ['force', 'Force'],
-    ['moment', 'Moment coefficient'],
-    ['drop', 'Pressure drop'],
-    ['flow', 'Mass flow'],
-    ['heat', 'Heat flow'],
-    ['surface', 'Value on a boundary'],
-    ['volume', 'Value in the whole flow'],
-    ['point', 'Value at a point'],
+    ['moment', 'Moment Coefficient'],
+    ['drop', 'Pressure Drop'],
+    ['flow', 'Mass Flow Rate'],
+    ['heat', 'Heat Transfer Rate'],
+    ['surface', 'Surface Integral'],
+    ['volume', 'Volume Integral'],
+    ['point', 'Value at a Point'],
   ];
   function newOutput(kind, old = {}) {
     const w = walls(),
@@ -1203,7 +1203,7 @@
         if (L > 0) return n.map(q => q / L);
       }
     }
-    return [1, 0, 0];
+    return MR.forceWays(s.ref, app.geo.dim, 0).drag;
   }
   const value = r => (typeof r === 'number' ? r : r && isNum(r.value) ? r.value : NaN);
   async function measure(o, memo = {}) {
@@ -1226,7 +1226,11 @@
       case 'force': {
         const F = await force(o.zone),
           e = flowDirection(s),
-          v = { x: F.x, y: F.y, z: F.z, drag: F.x * e[0] + F.y * e[1] + F.z * e[2], lift: -F.x * e[1] + F.y * e[0] }[o.dir];
+          up = MR.forceWays(R, app.geo.dim, 0).lift,
+          along = up[0] * e[0] + up[1] * e[1] + up[2] * e[2],
+          l = up.map((q, i) => q - along * e[i]), // the part of up that is across the stream
+          L = Math.hypot(...l) || 1,
+          v = { x: F.x, y: F.y, z: F.z, drag: F.x * e[0] + F.y * e[1] + F.z * e[2], lift: (F.x * l[0] + F.y * l[1] + F.z * l[2]) / L }[o.dir];
         return o.kind === 'coef' ? v / (q * R.A || 1) : v;
       }
       case 'moment':
@@ -1410,6 +1414,7 @@
       else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'hidden' || k === 'open') e[k] = v;
       else e.setAttribute(k, v === true ? '' : v);
     }
+    if (MR.named) kids = MR.named(tag, kids, attrs);
     e.append(...kids.flat(9).filter(c => c !== null && c !== undefined && c !== false && c !== 0));
     return e;
   }
@@ -1510,7 +1515,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
       'label',
       { class: 'st-check' },
       h('input', { type: 'checkbox', checked: !!o[k], onchange: e => ((o[k] = e.target.checked), after && after()) }),
-      h('span', null, label),
+      h('span', null, MR.named ? MR.named('label', [label]) : label),
     );
   const btn = (label, onclick, cls = '', more = {}) =>
     h('button', { type: 'button', class: cls === 'text' ? 'st-t' : ('st-b ' + cls).trim(), onclick, ...more }, label);
@@ -2057,6 +2062,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
             value: d.label,
             label: 'Setting to change',
             placeholder: 'Type to search',
+'aria-label': 'Search the settings',
             options: inputs,
             onpick: k => ((st.ins[i] = card(k)), form()),
           }),
@@ -2460,6 +2466,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
                     value: d.label,
                     label: 'Setting to change',
                     placeholder: 'Type to search',
+'aria-label': 'Search the settings',
                     options: usable,
                     onpick: k => ((st.ins[i] = card(k)), form()),
                   }),
@@ -3259,22 +3266,22 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
     T: 'Temperature',
     s: 'Tracer',
     k: 'Turbulence k',
-    eps: 'Turbulence ε',
-    omega: 'Turbulence ω',
-    nut: 'Turbulence ν̃',
+    eps: 'Epsilon',
+    omega: 'Omega',
+    nut: 'Nut',
   };
   const targetOf = (k, c) =>
     k === 'cont' ? c.cont : /^[uvw]$/.test(k) ? c.u : k === 'T' ? c.T : k === 's' ? c.s : /^(k|eps|omega|nut)$/.test(k) ? c.turb : undefined;
   const SECTIONS = [
-    ['mesh', 'Geometry and mesh'],
-    ['physics', 'Models and material'],
-    ['bounds', 'Boundaries'],
-    ['methods', 'Numerical methods'],
+    ['mesh', 'Geometry and Mesh'],
+    ['physics', 'Models and Materials'],
+    ['bounds', 'Boundary Conditions'],
+    ['methods', 'Solution Methods'],
     ['conv', 'Convergence'],
     ['forces', 'Forces'],
-    ['flux', 'Flows in and out'],
+    ['flux', 'Fluxes'],
     ['studies', 'Studies'],
-    ['limits', 'How far to trust this'],
+    ['limits', 'How Far to Trust This'],
   ];
   const optLabel = (f, v) => {
     const o = (f.options || []).find(q => q[0] === v);
@@ -3329,7 +3336,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
     for (const p of st.plots) C(p.spec, p.caption);
 
     if (on('mesh')) {
-      H('Geometry and mesh');
+      H('Geometry and Mesh');
       const len = disp('m'),
         size = (g.bounds ? g.bounds.hi.map((v, i) => len.to(v - g.bounds.lo[i])) : [])
           .slice(0, g.dim)
@@ -3355,7 +3362,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
         cautions.push('Some cells are strongly slanted (non-orthogonality up to ' + fmt(q.maxNon, 3) + '°), which can hurt accuracy near them.');
     }
     if (on('physics')) {
-      H('Models and material');
+      H('Models and Materials');
       const gen = describe((panelOf('general') || {}).fields, []),
         mod = describe((panelOf('models') || {}).fields, []);
       K(
@@ -3363,9 +3370,9 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
           ? gen.concat(mod)
           : [
               ['Time', s.general.time],
-              ['Flow model', s.models.visc],
+              ['Viscous Model', s.models.visc],
             ]
-        ).concat([['Material', s.material.name || '–']], describe((panelOf('material') || {}).fields, [])),
+        ).concat([['Fluid', s.material.name || '–']], describe((panelOf('material') || {}).fields, [])),
       );
       const extra = ((MR.schema || {}).panels || []).filter(
         p =>
@@ -3379,7 +3386,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
       }
     }
     if (on('bounds')) {
-      H('Boundaries');
+      H('Boundary Conditions');
       const bc = (MR.schema || {}).bc || {};
       T(
         ['Boundary', 'Type', 'Settings'],
@@ -3406,7 +3413,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
       if (zones.length > 1 || (zones[0] && zones[0][2] !== '–')) T(['Cell zone', 'Cells', 'Settings'], zones, { left: 3 });
     }
     if (on('methods')) {
-      H('Numerical methods');
+      H('Solution Methods');
       K(describe((panelOf('methods') || {}).fields, []));
       T(['Under-relaxation', 'Factor'], describe((panelOf('controls') || {}).fields, []));
     }
@@ -3507,7 +3514,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
           rows.map(r => r.map((v, i) => (i ? fmt(i > 3 * ax.length ? v : N.to(v)) : v))),
         );
         P(
-          (g.dim === 2 && !g.axi ? 'Forces are per metre of depth. ' : '') +
+          (g.dim === 2 && !g.axi ? 'Forces are per meter of depth. ' : '') +
             'Coefficients use a reference speed of ' +
             amount(R.U, 'm/s') +
             ', density ' +
@@ -3523,7 +3530,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
         inflow = sum('mdot', v => v > 0),
         net = sum('mdot');
       if (on('flux')) {
-        H('Flows in and out');
+        H('Fluxes');
         const [fm, fh, fa] = ['kg/s', 'W', 'm²'].map(disp);
         T(
           ['Boundary', 'Mass flow in (' + fm.unit + ')', ...(energy ? ['Heat in (' + fh.unit + ')'] : []), 'Area (' + fa.unit + ')'],
@@ -3609,7 +3616,7 @@ select.st-in{padding-right:2px;text-overflow:ellipsis}textarea.st-in{height:auto
         : 'The effect of the mesh has not been checked, so part of every number here may come from the mesh.',
     );
     if (on('limits')) {
-      H('How far to trust this');
+      H('How Far to Trust This');
       B.push({ t: 'list', rows: cautions });
       P(
         'These are computed predictions, not measurements. Turbulence and other models carry errors of their own that no convergence check reveals. Rillwork is not certified for design approval: check anything that matters against a second method or a test.',

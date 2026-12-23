@@ -1,0 +1,79 @@
+/* What the installed version changes in the look of the page: the top bar is the title bar. */
+#top {
+  -webkit-app-region: drag;
+  min-height: 46px;
+}
+#top button,
+#top input,
+#top label {
+  -webkit-app-region: no-drag;
+}
+/* room for the window's own buttons, wherever this system puts them */
+.win #top,
+.linux #top {
+  padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 10px);
+}
+.mac #top {
+  padding-left: 84px;
+}
+.mac:fullscreen #top {
+  padding-left: 12px;
+}
+/* a Mac has the menus in its menu bar */
+.mac #menus {
+  display: none;
+}
+#unsaved {
+  display: none;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: -6px;
+  border-radius: 50%;
+  background: var(--bar-ink);
+}
+.unsaved #unsaved {
+  display: block;
+}
+/* the start page */
+.start {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0 34px;
+}
+.start h3:first-child {
+  margin-top: 0;
+}
+.start .btns {
+  margin-top: 4px;
+}
+.recent {
+  display: grid;
+  margin: 0 -8px;
+}
+.recent button {
+  display: grid;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: start;
+}
+.recent button:hover {
+  background: var(--hover);
+}
+.recent b {
+  font-weight: 500;
+}
+.recent small {
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .start {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

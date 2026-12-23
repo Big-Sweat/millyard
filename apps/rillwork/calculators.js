@@ -7,6 +7,7 @@
     const e = document.createElement(tag);
     for (const k in props || {})
       k === 'class' ? (e.className = props[k]) : k.startsWith('on') ? e.addEventListener(k.slice(2), props[k]) : e.setAttribute(k, props[k]);
+    if (MR.named) kids = MR.named(tag, kids, props);
     e.append(...kids.filter(k => k !== null && k !== undefined && k !== false));
     return e;
   };
@@ -230,7 +231,7 @@
           ['plate', 'Along a surface'],
           ['pipe', 'Inside a pipe or duct'],
         ]),
-        field('Speed', 'U', 'm/s'),
+        field('Velocity', 'U', 'm/s'),
         field(v.kind === 'plate' ? 'Length along the flow' : 'Hydraulic diameter', 'L', 'm'),
         field('Target y+', 'y', '', '1 to resolve the wall, 30 to 100 for wall functions.'),
         field('Growth from layer to layer', 'g', ''),

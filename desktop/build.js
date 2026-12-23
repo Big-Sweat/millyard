@@ -7,7 +7,7 @@ const src = info.launcher ? path.join(__dirname, 'launcher') : path.join(__dirna
 fs.rmSync(out, { recursive: true, force: true }); fs.mkdirSync(out, { recursive: true });
 
 /* the app's own files: everything the page loads, nothing used only for development */
-const skip = new Set(['tests', 'src', 'tools', 'samples', 'desktop', 'dist', 'docs', 'node_modules', 'README.md', 'CONTRACT.md', 'serve.js']);
+const skip = new Set(['tests', 'src', 'tools', 'samples', 'desktop', 'dist', 'docs', 'node_modules', 'README.md', 'CONTRACT.md', 'HANDOVER.md', 'core', 'gpu', 'serve.js']);
 const copy = (a, b) => { const s = fs.statSync(a); if (s.isDirectory()) { fs.mkdirSync(b, { recursive: true }); for (const f of fs.readdirSync(a)) copy(path.join(a, f), path.join(b, f)); } else fs.copyFileSync(a, b); };
 for (const f of fs.readdirSync(src)) if (!skip.has(f) && !f.startsWith('.')) copy(path.join(src, f), path.join(out, f));
 

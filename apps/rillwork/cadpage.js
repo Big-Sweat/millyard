@@ -110,9 +110,13 @@
       job.cur = c.id;
       job.face = null;
       job.built = null;
-      if (!more) job.params = { ...defaults(), ...guess(c) };
+      if (!more) {
+        job.params = { ...defaults(), ...guess(c) };
+        job.wrapSize = job.wrapGap = 0;
+        job.fresh = true;
+      }
       took(await app.call('cad.list'));
-      app.log(`Opened ${file.name} (${ext.toUpperCase()}): ${c.report.says.join(' ')}`, c.report.closed ? 'ok' : 'warn');
+      app.log(`Opened ${file.name} (${ext.toUpperCase()}): ${c.report.says.join(' ')}`, c.report.warn ? 'warn' : 'ok');
       await stage.show(more);
     });
   }
@@ -127,6 +131,7 @@
       job.cur = c.id;
       job.face = null;
       job.built = null;
+      job.fresh = true;
       job.params = { ...defaults(), flow: q.flow, ...(q.flow === 'external' ? { floor: 'yes' } : { cells: 44, levels: 1 }) };
       took(await app.call('cad.list'));
       await stage.show();
@@ -138,6 +143,42 @@
       took(await app.call('cad.list'));
       await stage.show(keep);
     });
+  // an open skin, such as a pipe drawn without its ends, turned into a closed fluid volume
+  const cap = () =>
+    work('Closing openings…', async () => {
+      const c = await app.call('cad.cap', { part: part().id });
+      app.log(
+        `Closed ${c.capped} flat ${c.capped === 1 ? 'opening' : 'openings'}${c.uncapped ? `; ${c.uncapped} more are not flat and stay open` : ''}. Each is now a face that can be an inlet or an outlet.`,
+        'ok',
+      );
+      job.params = { ...job.params, flow: 'inside', levels: Math.min(+job.params.levels || 1, 2) };
+      took(await app.call('cad.list'));
+      await stage.show(true);
+    });
+  // a torn, open or overlapping model gets one sealed skin
+  const wrap = undo => {
+    job.wrapping = !undo; // so that the steps are shown
+    if (!undo) sign('Wrapping the part…');
+    return work(undo ? 'Going back to the original…' : 'Wrapping the part…', async () => {
+      const longest = Math.max(
+        ...[0, 1, 2].map(d => Math.max(...job.parts.map(p => p.bounds.hi[d])) - Math.min(...job.parts.map(p => p.bounds.lo[d]))),
+      );
+      await app.call('cad.wrap', undo ? { undo } : { size: job.wrapSize || longest / 200, gap: job.wrapGap || 0 });
+      job.cur = null;
+      took(await app.call('cad.list'));
+      const p = part();
+      if (!undo)
+        app.log(
+          `Wrapped in one skin of ${p.report.triangles.toLocaleString('en-US')} triangles, ${p.report.shells} ${p.report.shells === 1 ? 'piece' : 'pieces'}, step ${long(p.wrapped.size).text} ${long(1).unit}. Gaps up to ${long(p.wrapped.gap).text} ${long(1).unit} are closed.`,
+          'ok',
+        );
+      await stage.show();
+    }).finally(() => {
+      job.wrapping = false;
+      sign('');
+      draw();
+    });
+  };
   const name = (face, o) =>
     work('', async () => {
       await app.call('cad.name', { names: [{ id: part().id, face, ...o }] });
@@ -164,8 +205,26 @@
       draw();
     }, 350);
   }
+  // the app's own sign of work over the view, so that something is seen to happen from the first moment
+  const sign = text => {
+    const b = document.getElementById('busy'),
+      t = b && b.querySelector('span');
+    if (!t) return;
+    b.hidden = !text;
+    if (text) t.textContent = text;
+  };
+  const step = m => {
+    if (!job.building && !job.wrapping) return;
+    job.busy = m.text + '…';
+    sign(job.busy);
+    const now = document.getElementById('cad-step');
+    if (now) now.textContent = job.busy;
+  };
   async function build() {
-    await work('', async () => {
+    clearTimeout(wait);
+    job.building = true;
+    sign('Preparing the part…');
+    await work('Preparing the part…', async () => {
       const p = job.parts[0],
         extra = job.parts.length === 1 && p.make ? { make: p.make } : await app.call('cad.pack', {}),
         g = await app.mesh('cad', { ...job.params }, extra);
@@ -177,9 +236,22 @@
             if (f.name === z.name && app.setup.bc[z.name] && app.setup.bc[z.name].type !== f.type) app.set('bc.' + z.name + '.type', f.type);
       const r = await app.call('cad.notes');
       job.notes = r ? r.notes : null;
+      // easy to miss among the notes, and it changes what the drag means
+      for (const q of (r && r.notes) || []) if (/no wall layers on this mesh/.test(q)) app.log(q, 'warn');
       job.built = g.nc;
       job.face = null;
-      app.view({ mesh: true }); // show the cells that were just made, close to the part
+      const look = { mesh: true }; // show the cells that were just made
+      if (job.fresh) {
+        // another part is another case: its own name, and colours that start over
+        const e = document.getElementById('case-name');
+        if (e) {
+          e.value = (p.make ? cad.samples.find(q => q.id === p.make).name : (p.file || p.name).replace(/\.[^.]+$/, '')) || 'CAD part';
+          e.dispatchEvent(new Event('change'));
+        }
+        Object.assign(look, { field: 'velocity-magnitude', range: null, map: 'classic', bands: 20, log: false });
+        job.fresh = false;
+      }
+      app.view(look);
       if (app.viewer && job.params.flow === 'external') {
         const lo = [0, 1, 2].map(d => Math.min(...job.parts.map(q => q.bounds.lo[d]))),
           hi = [0, 1, 2].map(d => Math.max(...job.parts.map(q => q.bounds.hi[d]))),
@@ -187,6 +259,9 @@
         app.viewer.fit({ lo: lo.map(v => v - m), hi: hi.map(v => v + m) });
       }
     });
+    job.building = false;
+    sign('');
+    draw();
   }
   async function put(k, v) {
     job.params = { ...job.params, [k]: v };
@@ -323,15 +398,27 @@
       says = p.report.says.slice(1),
       units = Object.keys(cad.units).map(u => [
         u,
-        { m: 'metres', cm: 'centimetres', mm: 'millimetres', um: 'micrometres', in: 'inches', ft: 'feet' }[u] || u,
+        { m: 'meters', cm: 'centimeters', mm: 'millimeters', um: 'micrometers', in: 'inches', ft: 'feet' }[u] || u,
       ]);
     return [
       section(
         'part',
         '',
         ...job.parts.map(partCard),
-        p.report.closed ? '' : h('p.issue', { role: 'alert' }, says[0]),
-        h('p.note', {}, `${p.report.triangles.toLocaleString('en-US')} triangles. ${(p.report.closed ? says : says.slice(1)).join(' ')}`),
+        p.report.warn
+          ? h(
+              'p.issue',
+              { role: 'alert' },
+              p.report.warn,
+              h(
+                'div.btns',
+                {},
+                h('button.btn', { disabled: off, onclick: cap }, 'Close flat openings'),
+                h('button.btn', { disabled: off, onclick: () => wrap() }, 'Wrap the part'),
+              ),
+            )
+          : '',
+        h('p.note', {}, `${p.report.triangles.toLocaleString('en-US')} triangles. ${says.filter(t => t !== p.report.warn).join(' ')}`),
         h(
           'div.btns',
           {},
@@ -339,6 +426,7 @@
           h('button.btn', { disabled: off, title: 'Overlapping bodies are joined into one', onclick: () => choose(true) }, 'Add a part…'),
         ),
       ),
+      wrapping(p, off),
       section(
         'place',
         'Units, scale and direction',
@@ -426,8 +514,9 @@
         h(
           'button.btn.main',
           { id: 'cad-build', disabled: off || !!(e && e.error), onclick: build },
-          job.built ? 'Rebuild the mesh' : 'Build the mesh',
+          job.building ? 'Building…' : job.built ? 'Rebuild the mesh' : 'Build the mesh',
         ),
+        job.building ? h('p.note', { id: 'cad-step', role: 'status', style: 'flex-basis:100%' }, job.busy) : '',
         job.built && app.viewer
           ? h(
               'button.btn',
@@ -438,6 +527,44 @@
       ),
       job.notes ? h('p.note', {}, job.notes.join(' ')) : '',
     ];
+  }
+  function wrapping(p, off) {
+    const L = Math.max(...p.report.size);
+    if (p.wrapped)
+      return section(
+        'wrap',
+        'Wrap',
+        h(
+          'p.note',
+          {},
+          `Wrapped with a step of ${long(p.wrapped.size).text} ${long(1).unit}; gaps up to ${long(p.wrapped.gap).text} ${long(1).unit} are closed, and nothing inside counts. Edges are rounded to about one step.`,
+        ),
+        p.canUnwrap ? h('div.btns', {}, h('button.btn', { disabled: off, onclick: () => wrap(true) }, 'Back to the original')) : '',
+      );
+    return section(
+      'wrap',
+      'Wrap',
+      h(
+        'p.note',
+        {},
+        'For a model that is torn, open, or made of many overlapping pieces: lays one sealed skin round it. Set units and direction first.',
+      ),
+      row(
+        'cad-wrap',
+        'Wrap size',
+        number('cad-wrap', job.wrapSize || +(L / 200).toPrecision(2), v => (v > 0 ? ((job.wrapSize = v), draw()) : 0), 'm'),
+        'Detail that is kept. Half the surface cell size is a good choice.',
+        long(1).unit,
+      ),
+      row(
+        'cad-wrapgap',
+        'Close gaps up to',
+        number('cad-wrapgap', job.wrapGap || 2 * (job.wrapSize || +(L / 200).toPrecision(2)), v => (v > 0 ? ((job.wrapGap = v), draw()) : 0), 'm'),
+        'At least twice the wrap size. Raise it if the result comes out hollow.',
+        long(1).unit,
+      ),
+      h('div.btns', {}, h('button.btn', { id: 'cad-dowrap', disabled: off, onclick: () => wrap() }, 'Wrap the part')),
+    );
   }
   // flow inside a part needs a way in and a way out
   function inlets() {
@@ -496,6 +623,7 @@
       box = el;
       if (!job.params) job.params = defaults();
       app.on('mesh', onMesh);
+      app.on('cad', step);
       el.addEventListener('dragover', e => e.preventDefault());
       el.addEventListener('drop', e => {
         const f = e.dataTransfer && e.dataTransfer.files[0];
@@ -509,6 +637,7 @@
     },
     unmount() {
       app.off('mesh', onMesh);
+      app.off('cad', step);
       stage.hide();
       box = null;
     },

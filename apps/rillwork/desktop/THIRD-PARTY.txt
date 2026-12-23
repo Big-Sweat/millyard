@@ -1,0 +1,25 @@
+Rillwork contains work by others, used under these licences.
+The full texts are in the folder this file is in.
+
+Electron 45.8.2 (https://www.electronjs.org), MIT licence: Electron-LICENSE.txt
+Chromium, Node.js, FFmpeg and the other parts inside Electron: Chromium-LICENSES.html
+
+occt-import-js 0.0.23 (https://github.com/kovacsv/occt-import-js), GNU LGPL 2.1: occt-import-js-LICENSE.txt
+  It wraps Open CASCADE Technology (https://dev.opencascade.org), GNU LGPL 2.1 with an exception: occt-LICENSE.txt
+  Both are the unmodified files in the "step" folder beside this one. You may replace them with your own build;
+  the source code is at the two addresses.
+
+Delaunator 5.0.1 (https://github.com/mapbox/delaunator), ISC licence
+  Copyright (c) 2021, Mapbox
+  Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby
+  granted, provided that the above copyright notice and this permission notice appear in all copies.
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+  INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+  AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+  PERFORMANCE OF THIS SOFTWARE.
+  It includes robust-predicates by Vladimir Agafonkin, released to the public domain (Unlicense).
+
+Barlow and Barlow Semi Condensed (https://github.com/jpt/barlow), SIL Open Font License 1.1:
+  font-barlow-OFL.txt, font-barlow-semi-condensed-OFL.txt
+IBM Plex Mono (https://github.com/IBM/plex), SIL Open Font License 1.1: font-ibm-plex-mono-OFL.txt

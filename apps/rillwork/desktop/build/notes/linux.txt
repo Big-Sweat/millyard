@@ -1,0 +1,6 @@
+Rillwork for Linux: a build for testing
+
+Unpack the archive and start ./millrace. It keeps Chromium's sandbox on, which needs either user namespaces for ordinary
+programs, or the file chrome-sandbox owned by root with mode 4755. If it stops with a message about the sandbox, your system
+allows neither yet; do the second one for this program:
+    sudo chown root chrome-sandbox && sudo chmod 4755 chrome-sandbox

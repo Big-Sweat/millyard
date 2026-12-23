@@ -7,6 +7,7 @@
      onGrab({point, zone, x, y, event}) -> null | {move({point, x, y, event}), up({point, x, y, moved, event}), cancel?()}
                                                                            return an object to take over this drag (the sketcher does)
      onMenu({...same as onPick, clientX, clientY})                         right click without a drag
+     onBand({x0, y0, x1, y1} | null)                                       a drag that zooms to a box: draw a frame there, in CSS pixels of the canvas
      onError(text)                                                         WebGL 2 is missing
 
    Geometry and results
@@ -22,7 +23,7 @@
 
    Layers: V.setLayer(id, definition | null). Every layer may also carry {map, range, color, opacity, hidden}; without a range it shares the field's.
      {type:'tris', pos, val, light?}                       planes and isosurfaces: 9 numbers and 3 values per triangle
-     {type:'lines', lines:[{p, v, t}], width, until?}      streamlines and particle tracks; width in CSS pixels; until stops them at a time
+     {type:'lines', lines:[{p, v, t}], width, until?, edge?}      streamlines and particle tracks; width in CSS pixels; until stops them at a time
      {type:'vectors', pos, vec, val, scale, even?}         scale 1 is an automatic size; even:true draws every arrow the same length
      {type:'points', pos, val?, size, color}               size in CSS pixels
      {type:'sketch', loops:[{pts:[[x, y]...], closed, kind:'outer'|'body', colors?:[css per edge], active?, hover?, edge?}], cursor?, fill?}
@@ -34,6 +35,11 @@
      V.camera = {x, y, z, h, yaw, pitch}   get or set; h is the height of the view in metres at the target
      V.project([x, y, z]) -> {x, y, visible} in CSS pixels   V.unproject(clientX, clientY) -> [x, y, z] on z = 0   V.pixel metres per CSS pixel
      V.anchor(zone) -> [x, y, z]           a point in the middle of a zone, for labels
+     V.margin = 0                          CSS pixels at the right that fit() keeps free
+     V.pan(dx, dy)   V.zoom(factor, x?, y?)   V.turn(yaw, pitch)      in CSS pixels, about a point of the canvas (its middle if left out), and radians;
+                                           a factor below 1 zooms in
+     V.mouse, or MR.Viewer.mouse for every viewer = {left, middle, right, shiftLeft, ctrlLeft, shiftMiddle, ctrlMiddle}   what a drag does: 'rotate' | 'pan' | 'zoom' | 'box' | 'none'.
+                                           In 2D, rotate and none pan. Clicks, the wheel and fingers are not affected.
 
    Pictures and colours
      V.snapshot(scale, {bg:true}) -> Promise<Blob>   V.theme({bg, ink, grid, accent, river})   V.colorAt(map, t) -> css   V.colorOf(value) -> css
@@ -79,6 +85,17 @@
         [0.5, 0.955, 0.006, 200],
         [0.75, 0.68, 0.135, 38],
         [1, 0.4, 0.145, 27],
+      ],
+    },
+    // the same two ends for dark pages: zero sinks into the page and both ends shine
+    divergingNight: {
+      hidden: true,
+      lch: [
+        [0, 0.83, 0.1, 210],
+        [0.25, 0.56, 0.105, 226],
+        [0.5, 0.235, 0.018, 205],
+        [0.75, 0.57, 0.165, 32],
+        [1, 0.86, 0.125, 62],
       ],
     },
     classic: { label: 'Classic rainbow', rgb: ['#30338f', '#2f6fd6', '#25b3c6', '#48c26c', '#d9d83f', '#ef8730', '#b5201f'] },
@@ -1054,12 +1071,14 @@ void main() { o = uSolid; }`;
         opacity: 1,
         light: true,
         ortho: false,
+        stretch: 1, // 2D only: heights are drawn this many times larger, for long thin pipes and layers
         grid: false,
         triad: true,
         repeat: null,
         clip: null,
       };
       this.fo = { map: 'current', range: null, bands: 0, smooth: true, log: false };
+      this.mouse = null; // null: the map every viewer shares, Viewer.mouse
       this.layers = new Map();
       this.geo = null;
       this.field = null;
@@ -1234,7 +1253,8 @@ void main() { o = uSolid; }`;
         if (!(lo > 0)) lo = hi * 1e-4;
       }
       if (hi - lo <= Math.abs(hi) * 1e-9 + 1e-300) {
-        const d = Math.abs(hi) * 1e-3 || 1e-9;
+        if (!hi) return [0, 1]; // nothing anywhere
+        const d = Math.abs(hi) * 1e-3;
         return [lo - (this.fo.log ? 0 : d), hi + d];
       }
       return [lo, hi];
@@ -1295,7 +1315,12 @@ void main() { o = uSolid; }`;
         const [a, b] = this._centre('diverging', this.range);
         t = a * t + b;
       }
-      return css(sample(id, t));
+      return css(sample(this._map(id), t));
+    }
+    // the diverging map comes in two versions, for light and dark pages
+    _map(id) {
+      const b = this.th && this.th.bg;
+      return id === 'diverging' && b && 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2] < 0.35 ? 'divergingNight' : id;
     }
     colorOf(v) {
       const [lo, hi] = this.range;
@@ -1344,6 +1369,9 @@ void main() { o = uSolid; }`;
       if (this.opts.onView) this.opts.onView(this.camera);
     }
     // rows: right, up, toward the eye
+    get _tall() {
+      return this.three ? 1 : +this.s.stretch || 1;
+    }
     _axes() {
       const { yaw, pitch } = this.cam,
         sy = Math.sin(yaw),
@@ -1394,7 +1422,8 @@ void main() { o = uSolid; }`;
       const all = this._bounds(),
         b = target ? this._bounds(target) : all,
         el = this.canvas,
-        asp = (el.clientWidth || 1.6) / (el.clientHeight || 1),
+        aside = Math.min(this.margin || 0, 0.3 * (el.clientWidth || 0)), // buttons lie over this much of the right side
+        asp = ((el.clientWidth || 1.6) - aside) / (el.clientHeight || 1),
         c = b.hi.map((v, k) => (v + b.lo[k]) / 2);
       this.radius = Math.hypot(...all.hi.map((v, k) => v - all.lo[k])) / 2 || 1;
       const to = { ...this.cam, x: c[0], y: c[1], z: c[2] };
@@ -1434,10 +1463,26 @@ void main() { o = uSolid; }`;
         ['x', 'y', 'z'].forEach((a, k) => (to[a] = c[k] + m[0] * A[0][k] + m[1] * A[1][k] + m[2] * A[2][k]));
       } else {
         const d = b.hi.map((v, k) => v - b.lo[k]);
-        to.h = Math.max(d[1], d[0] / asp) * 1.1;
+        to.h = Math.max(d[1] * this._tall, d[0] / asp) * 1.1;
       }
       if (!(to.h > 0)) to.h = this.radius || 1;
+      const by = ((aside / 2) * to.h) / (el.clientHeight || 1),
+        r = this.three ? this._axes()[0] : [1, 0, 0];
+      ['x', 'y', 'z'].forEach((a, k) => (to[a] += by * r[k]));
       return to;
+    }
+    // a picture that gets narrower or lower still holds what was in sight before; a larger one goes back to it
+    _keepSight() {
+      const c = this.canvas,
+        W = c.clientWidth,
+        H = c.clientHeight,
+        s = this.sight;
+      if (!W || !H) return;
+      if (s && (s.W !== W || s.H !== H)) {
+        if (this.cam.h !== s.at) ((s.w = (this.cam.h * s.W) / s.H), (s.h = this.cam.h)); // moved by hand since
+        s.at = this.cam.h = Math.max(s.h, (s.w * H) / W);
+        ((s.W = W), (s.H = H));
+      } else if (!s) this.sight = { W, H, h: this.cam.h, w: (this.cam.h * W) / H, at: this.cam.h };
     }
     // points that stand for a zone, or for everything that is switched on
     _sample(target, b) {
@@ -1510,7 +1555,7 @@ void main() { o = uSolid; }`;
         c = this.cam,
         [r, u, d] = this._axes(),
         a = ((x - W / 2) / H) * c.h,
-        b = ((H / 2 - y) / H) * c.h,
+        b = (((H / 2 - y) / H) * c.h) / this._tall,
         T = [c.x, c.y, c.z],
         on = T.map((v, k) => v + a * r[k] + b * u[k]), // point on the plane through the target
         D = c.h / 2 / TAN;
@@ -1537,7 +1582,7 @@ void main() { o = uSolid; }`;
         D = c.h / 2 / TAN,
         k = !this.three || this.s.ortho ? 1 : D / Math.max(D - z, 1e-9 * D),
         sx = W / 2 + ((x * k) / c.h) * H,
-        sy = H / 2 - ((y * k) / c.h) * H;
+        sy = H / 2 - ((y * k * this._tall) / c.h) * H;
       return { x: sx, y: sy, visible: (!this.three || this.s.ortho || z < D) && sx >= 0 && sx <= W && sy >= 0 && sy <= H };
     }
     anchor(name) {
@@ -1736,7 +1781,7 @@ void main() { o = uSolid; }`;
         last = null,
         moved = false,
         grab = null,
-        pan = false,
+        does = 'pan',
         two = null,
         hover = null,
         wait = 0;
@@ -1755,6 +1800,7 @@ void main() { o = uSolid; }`;
         };
       on('pointerdown', e => {
         if (e.button > 2 || !this.ok) return;
+        if (e.button === 1) e.preventDefault(); // or some browsers start scrolling the page
         this._stop();
         c.focus({ preventScroll: true });
         try {
@@ -1774,7 +1820,7 @@ void main() { o = uSolid; }`;
         if (down.size > 2) return;
         start = last = p;
         moved = false;
-        pan = !this.three || e.button > 0 || e.shiftKey;
+        does = this._does(e);
         grab = null;
         if (this.opts.onGrab && e.button === 0) grab = this.opts.onGrab(info(e, { zone: this._pick(p[0], p[1]).zone })) || null;
         if (grab) e.preventDefault();
@@ -1799,18 +1845,16 @@ void main() { o = uSolid; }`;
         if (!moved && Math.hypot(p[0] - start[0], p[1] - start[1]) < (e.pointerType === 'touch' ? 8 : 4)) return;
         if (!moved) {
           moved = true;
-          if (!grab) c.style.cursor = 'grabbing';
+          if (!grab && does !== 'none') c.style.cursor = does === 'box' ? 'crosshair' : 'grabbing';
         }
         const dx = p[0] - last[0],
           dy = p[1] - last[1];
         last = p;
         if (grab) grab.move && grab.move(info(e));
-        else if (pan) this._pan(dx, dy);
-        else {
-          this.cam.yaw -= dx * 0.0085;
-          this.cam.pitch += dy * 0.0085;
-          this._moved();
-        }
+        else if (does === 'pan') this.pan(dx, dy);
+        else if (does === 'zoom') this.zoom(Math.exp(dy * 0.006), start[0], start[1]);
+        else if (does === 'rotate') this.turn(-dx * 0.0085, dy * 0.0085);
+        else if (does === 'box' && this.opts.onBand) this.opts.onBand({ x0: start[0], y0: start[1], x1: p[0], y1: p[1] });
       });
       const up = e => {
         if (!down.has(e.pointerId)) return;
@@ -1831,6 +1875,18 @@ void main() { o = uSolid; }`;
           if (cancel) g.cancel && g.cancel();
           else if (g.up) g.up(info(e, { moved }));
           return;
+        }
+        if (moved && does === 'box' && !g) {
+          if (this.opts.onBand) this.opts.onBand(null);
+          const q = xy(e),
+            W = c.clientWidth,
+            H = c.clientHeight,
+            f = Math.max(Math.abs(q[0] - start[0]) / W, Math.abs(q[1] - start[1]) / H);
+          // to the right: that box fills the picture. To the left: the picture shrinks into the box
+          if (!cancel && f > 0.01) {
+            this.pan(W / 2 - (start[0] + q[0]) / 2, H / 2 - (start[1] + q[1]) / 2);
+            this.zoom(q[0] > start[0] ? f : 1 / f);
+          }
         }
         if (moved || cancel) return;
         const [x, y] = xy(e),
@@ -1896,6 +1952,7 @@ void main() { o = uSolid; }`;
       if (G.ResizeObserver) {
         this.ro = new ResizeObserver(() => {
           if (!this.ok) return this._message();
+          this._keepSight();
           // draw at once: a resized canvas is blank until the next frame otherwise
           this.draw();
           if (this.opts.onView) this.opts.onView(this.camera);
@@ -1906,11 +1963,34 @@ void main() { o = uSolid; }`;
       G.addEventListener('resize', again);
       this.off.push(() => G.removeEventListener('resize', again));
     }
+    pan(dx, dy) {
+      this._stop();
+      this._pan(dx, dy);
+    }
+    zoom(f, x = this.canvas.clientWidth / 2, y = this.canvas.clientHeight / 2) {
+      this._stop();
+      this._zoom(f, x, y);
+    }
+    turn(yaw, pitch) {
+      if (!this.three) return;
+      this._stop();
+      this.cam.yaw += yaw;
+      this.cam.pitch += pitch;
+      this._moved();
+    }
+    // what a drag that starts with this event does
+    _does(e) {
+      const m = this.mouse || Viewer.mouse,
+        b = ['left', 'middle', 'right'][e.button] || 'left',
+        key = e.ctrlKey || e.metaKey ? 'ctrl' : e.shiftKey ? 'shift' : '',
+        d = e.pointerType === 'touch' ? 'rotate' : (key && m[key + b[0].toUpperCase() + b.slice(1)]) || m[b] || 'none';
+      return !this.three && (d === 'rotate' || d === 'none') ? 'pan' : d;
+    }
     _pan(dx, dy) {
       const k = this.pixel,
         [r, u] = this._axes(),
         c = this.cam;
-      ['x', 'y', 'z'].forEach((a, i) => (c[a] += (-dx * r[i] + dy * u[i]) * k));
+      ['x', 'y', 'z'].forEach((a, i) => (c[a] += (-dx * r[i] + (dy * u[i]) / this._tall) * k));
       this._moved();
     }
     // scale by f (below 1 zooms in) and keep the point under the pointer where it is
@@ -1973,7 +2053,7 @@ void main() { o = uSolid; }`;
         ortho = !this.three || this.s.ortho;
       if (!this.three) {
         P[0] = 2 / (c.h * asp);
-        P[5] = 2 / c.h;
+        P[5] = (2 * this._tall) / c.h;
         P[15] = 1;
       } else {
         const b = this._bounds(),
@@ -2030,7 +2110,10 @@ void main() { o = uSolid; }`;
       if (u.uAlpha) gl.uniform1f(u.uAlpha, finite(o.alpha, 1));
       if (u.uLight) gl.uniform1f(u.uLight, o.light || 0);
       if (u.uMode) gl.uniform1i(u.uMode, o.mode || 0);
-      if (u.uSolid) gl.uniform4fv(u.uSolid, o.color || [0, 0, 0, 1]);
+      if (u.uSolid) {
+        const q = o.color || [0, 0, 0, 1]; // three numbers mean solid
+        gl.uniform4f(u.uSolid, q[0], q[1], q[2], q.length > 3 ? q[3] : 1);
+      }
       if (u.uW) gl.uniform1f(u.uW, (o.width || 1) * F.r);
       if (u.uTube) gl.uniform1f(u.uTube, o.tube || 0);
       if (u.uDash) gl.uniform1f(u.uDash, (o.dash || 0) * F.r);
@@ -2044,7 +2127,7 @@ void main() { o = uSolid; }`;
         gl.uniform2f(u.uPost, k.post[0], k.post[1]);
         gl.uniform1f(u.uBands, k.bands);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this._texture(k.map));
+        gl.bindTexture(gl.TEXTURE_2D, this._texture(this._map(k.map)));
         gl.uniform1i(u.uMap, 0);
       }
       return u;
@@ -2560,6 +2643,8 @@ void main() { o = uSolid; }`;
         L.count = o / 15;
       }
       const solid = L.color || !L.lines[0].v;
+      // a thin dark edge keeps colored lines readable over contours of the same colors
+      if (L.edge && !solid) this._ribbons(F, copy, L.gpu.seg, 0, L.count, { mode: 2, color: [0.06, 0.13, 0.14], scale: null, width: finite(L.width, 2) + 1.8, alpha: 0.8 * finite(L.opacity, 1), tube: 0, pull: this.three ? 0.5e-4 : 0 });
       this._ribbons(F, copy, L.gpu.seg, 0, L.count, {
         mode: solid ? 2 : 1,
         color: parseColor(L.color, this.th.ink),
@@ -2688,7 +2773,8 @@ void main() { o = uSolid; }`;
         u = this._use('dot', F, copy, o);
       gl.uniform1f(u.uSize, size * F.r);
       gl.uniform1f(u.uRim, (size > 6 ? 1.5 : 0) * F.r);
-      gl.uniform4fv(u.uRimColor, o.rim || this.th.bg);
+      const rim = o.rim || this.th.bg;
+      gl.uniform4f(u.uRimColor, rim[0], rim[1], rim[2], rim.length > 3 ? rim[3] : 1);
       gl.bindVertexArray(vao);
       gl.drawArrays(gl.POINTS, 0, n);
     }
@@ -2913,7 +2999,10 @@ void main() { o = uSolid; }`;
       this.layers.clear();
     }
   }
-  Viewer.maps = Object.keys(MAPS).map(id => ({ id, label: MAPS[id].label }));
+  Viewer.maps = Object.keys(MAPS)
+    .filter(id => !MAPS[id].hidden)
+    .map(id => ({ id, label: MAPS[id].label }));
+  Viewer.mouse = { left: 'rotate', middle: 'pan', right: 'pan', shiftLeft: 'pan', ctrlLeft: 'zoom' };
   Viewer.table = table;
   MR.Viewer = Viewer;
 })(typeof globalThis !== 'undefined' ? globalThis : self);

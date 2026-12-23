@@ -1438,6 +1438,8 @@
       if (S.s_.particles.evaporate && S.s_.particles.vapour) S.s_.models.scalar = true;
     },
     before(S) {
+      if (coupled(S) && S.s_.particles.evaporate && S.s_.species && S.s_.species.on)
+        throw Error('Evaporating droplets cannot add their vapour to a gas mixture yet. Switch the gas mixture off and let the droplets carry vapour in the tracer.');
       if (S.tr || !coupled(S)) return;
       const p = S.s_.particles,
         n = Math.max(1, Math.round(num(p.every, 10)));
@@ -1513,7 +1515,7 @@
     // steady: follow every parcel through the present flow. transient: report the cloud as it is now
     'particles.track'({ S }, o = {}) {
       if (!S) throw Error('Build a mesh and apply the settings first.');
-      if (!S.s_.particles) throw Error('Turn particles on first, under Particles and droplets.');
+      if (!S.s_.particles) throw Error('Turn particles on first, under Discrete Phase.');
       const P = cloud(S);
       if (o.colour) S.s_.particles.colour = o.colour;
       if (S.tr) {
@@ -1580,7 +1582,7 @@
           ['solid', 'Solid grains'],
           ['water', 'Water'],
         ],
-        help: 'Water droplets can evaporate, if that is switched on under Particles and droplets.',
+        help: 'Water droplets can evaporate, if that is switched on under Discrete Phase.',
       }),
       I('rho', 'Density', 'number', { unit: 'kg/m³', def: D.rho, min: 0 }),
       I('mdot', 'Mass flow', 'number', {
@@ -1775,7 +1777,7 @@
         alias: ['spray', 'nozzle', 'particle source', 'release'],
         note: 'Where particles start, how many, how big and how fast.',
         fields: [
-          F('', 'Switch particles on first, under Particles and droplets.', 'note', { show: s => !has(s) }),
+          F('', 'Switch particles on first, under Discrete Phase.', 'note', { show: s => !has(s) }),
           ...slot(0),
           ...slot(1),
           ...slot(2),
@@ -2006,7 +2008,7 @@
     escaped: z => 'Left through ' + z,
     trapped: z => 'Stuck to ' + z,
     settled: z => 'Came to rest on ' + z,
-    evaporated: () => 'Evaporated',
+    evaporated: () => 'Dried up completely',
     limit: () => 'Still moving at the step limit',
     still: () => 'Stopped in still fluid',
     moving: () => 'In the flow now',
@@ -2171,7 +2173,7 @@
           ),
         ),
       ),
-      h('div.row', {}, h('label', { for: 'pt-colour' }, 'Colour by'), h('div.ctl', {}, pick)),
+      h('div.row', {}, h('label', { for: 'pt-colour' }, 'Color By'), h('div.ctl', {}, pick)),
     );
     if (ui.note) kids.push(h('p.issue', { role: 'alert' }, ui.note));
     if (r && r.parcels) {
@@ -2183,7 +2185,7 @@
             if (v[i] < lo) lo = v[i];
             if (v[i] > hi) hi = v[i];
           }
-        if (lo <= hi) kids.push(h('p.note', {}, `Colours run from ${n(lo, COLOURS[ui.colour][1])} to ${n(hi, COLOURS[ui.colour][1])}.`));
+        if (lo <= hi) kids.push(h('p.note', {}, `Colors run from ${n(lo, COLOURS[ui.colour][1])} to ${n(hi, COLOURS[ui.colour][1])}.`));
       }
       kids.push(
         h('h3', {}, 'Where they end up'),
@@ -2194,7 +2196,7 @@
       );
       if (r.evaporated > 0)
         kids.push(
-          h('p.note', {}, `Water evaporated: ${n(r.evaporated, flow, 4)}, taking ${n(-r.heat, r.transient ? 'J' : 'W', 4)} of heat from the gas.`),
+          h('p.note', {}, `Water evaporated: ${n(r.evaporated, flow, 4)}, taking ${n(-r.heat, r.transient ? 'J' : 'W', 4)} of heat from the gas. This includes what left droplets that are still wet.`),
         );
       if (r.stay.n)
         kids.push(

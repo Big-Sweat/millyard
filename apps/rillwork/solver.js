@@ -143,6 +143,63 @@
     return r;
   };
 
+  /* The SST model's own solution next to a smooth wall (constant shear), in wall units, at y+ = 0.2 * 1.25^j. Taking the first cell's shear, omega and
+     production of k from here makes the friction nearly independent of where that cell sits: within about 5% from y+ 0.5 to 250, where a switch at
+     y+ 11 swings from 14% low to 19% high and never settles. Made with a separate one-dimensional solver on a very fine mesh. */
+  const SSTW = (() => {
+    const U = [
+      0.1993, 0.2491, 0.3114, 0.3892, 0.4865, 0.6081, 0.7602, 0.9502, 1.188, 1.485, 1.856, 2.319, 2.895, 3.606, 4.466, 5.458, 6.528, 7.606, 8.644, 9.628,
+      10.54, 11.38, 12.17, 12.92, 13.63, 14.3, 14.96, 15.6, 16.21, 16.82, 17.42, 18, 18.58, 19.16, 19.73, 20.29, 20.85, 21.41, 21.97, 22.53, 23.08, 23.64,
+      24.19, 24.74
+      ],
+      W = [
+      2000, 1280, 819.2, 524.3, 335.6, 214.8, 137.5, 88.01, 56.37, 36.14, 23.23, 15.01, 9.804, 6.534, 4.492, 3.201, 2.344, 1.741, 1.299, 0.9694, 0.7238,
+      0.5436, 0.4112, 0.3133, 0.2403, 0.1855, 0.1439, 0.1122, 0.08785, 0.06901, 0.05438, 0.04296, 0.03401, 0.02697, 0.02142, 0.01704, 0.01357, 0.01081,
+      0.008622, 0.006881, 0.005495, 0.00439, 0.003509, 0.002806
+      ],
+      P = [
+      8.98e-9, 2.87e-8, 9.191e-8, 2.945e-7, 9.445e-7, 3.03e-6, 9.721e-6, 3.119e-5, 1e-4, 3.201e-4, 0.00102, 0.003216, 0.009864, 0.02839, 0.07141, 0.1426,
+      0.2134, 0.2468, 0.2404, 0.2116, 0.1744, 0.1393, 0.1101, 0.08644, 0.06771, 0.05304, 0.04161, 0.0327, 0.02575, 0.02032, 0.01607, 0.01273, 0.01009,
+      0.008018, 0.006376, 0.005075, 0.004043, 0.003223, 0.00257, 0.002051, 0.001637, 0.001307, 0.001044, 8.339e-4
+      ],
+      n = U.length,
+      L0 = Math.log(0.2),
+      H = Math.log(1.25),
+      ln = a => Float64Array.from(a, Math.log),
+      LU = ln(U),
+      LW = ln(W),
+      LP = ln(P),
+      LR = LU.map((v, j) => v + L0 + j * H), // log of y+ U+
+      at = (A, y, lo, hi) => {
+        const x = (Math.log(y) - L0) / H;
+        if (x <= 0) return Math.exp(A[0] + lo * x * H);
+        if (x >= n - 1) return Math.exp(A[n - 1] + hi * (x - n + 1) * H);
+        const j = x | 0;
+        return Math.exp(A[j] + (x - j) * (A[j + 1] - A[j]));
+      };
+    return {
+      u: y => (y < 0.2 ? y : at(LU, y, 1, 0.1)),
+      w: y => at(LW, y, -2, -1),
+      p: y => at(LP, y, 4, -1),
+      // y+ from the cell Reynolds number U y / nu = y+ U+
+      y(R) {
+        if (R <= Math.exp(LR[0])) return Math.sqrt(R);
+        const x = Math.log(R);
+        let a = 0,
+          b = n - 1;
+        if (x >= LR[b]) return Math.exp(L0 + b * H + (x - LR[b]) / 1.1);
+        while (b - a > 1) {
+          const m = (a + b) >> 1;
+          LR[m] <= x ? (a = m) : (b = m);
+        }
+        return Math.exp(L0 + (a + (x - LR[a]) / (LR[b] - LR[a])) * H);
+      },
+    };
+  })();
+  const EDGE = ['pb', 'ub', 'vb', 'wb', 'Tb', 'kb', 'eb', 'ntb', 'sb', 'rhob', 'mw', 'utau', 'yp', 'gamb'];
+  const PACE = +(typeof process !== 'undefined' && process.env.PACE) || 2,
+    PFLOOR = +(typeof process !== 'undefined' && process.env.PFLOOR) || 0.03,
+    PTURN = +(typeof process !== 'undefined' && process.env.PTURN) || 0.05;
   /* ---------- algebraic multigrid ---------- */
   class AMG {
     constructor(n, ia, ja) {
@@ -160,7 +217,8 @@
         for (let k = ia[i]; k < ia[i + 1]; k++) {
           const v = -a[k],
             j = ja[k];
-          if (agg[j] < 0 && j !== i) {
+          if (j === i) continue; // a periodic pair one cell wide: the cell is its own neighbour
+          if (agg[j] < 0) {
             if (v > m) {
               m = v;
               b = j;
@@ -552,6 +610,7 @@
 
   /* ---------- extensions ----------
      Physics add-ons live in their own files and push an object of optional hooks onto MR.ext:
+       reset(S)                        first thing in every initialize(): forget what the last run left behind
        init(S)                         after the solver object exists and after every initialize()
        set(S)                          after setup is applied
        props(S)                        after density and viscosity are updated (may overwrite S.rho, S.mu)
@@ -594,7 +653,7 @@
     cells: {},
     bc: {},
     methods: { scheme: 'simplec', grad: 'lsq', mom: 'second', turb: 'second', energy: 'second', limiter: 'auto', time: 'second' },
-    controls: { p: 0.3, u: 0.7, k: 0.8, e: 0.8, mut: 1, T: 1, s: 1, rho: 1 },
+    controls: { p: 0.3, u: 0.7, k: 0.8, e: 0.8, mut: 1, T: 1, s: 1, rho: 1, mutMax: '' },
     ref: { rho: 1.225, U: 1, A: 1, L: 1, cx: 0, cy: 0, cz: 0 },
     conv: { on: true, cont: 1e-4, u: 1e-5, T: 1e-6, turb: 1e-4, s: 1e-5 },
     run: { iter: 300, dt: 0.01, steps: 200, inner: 20 },
@@ -653,6 +712,38 @@
   MR.KIND = KIND; // add-ons may map their own boundary types onto these kinds
   MR.bcText = MR.bcText || {}; // boundary settings that hold words, not expressions
 
+  // main axes of a symmetric 3 x 3 matrix [xx, xy, xz, yy, yz, zz]: unit vectors into T, their sizes returned
+  function axes3(A, T) {
+    const a = [
+        [A[0], A[1], A[2]],
+        [A[1], A[3], A[4]],
+        [A[2], A[4], A[5]],
+      ],
+      v = [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+      ];
+    for (let turn = 0; turn < 12; turn++) {
+      if (Math.abs(a[0][1]) + Math.abs(a[0][2]) + Math.abs(a[1][2]) < 1e-14) break;
+      for (const [p, q] of [
+        [0, 1],
+        [0, 2],
+        [1, 2],
+      ]) {
+        if (Math.abs(a[p][q]) < 1e-300) continue;
+        const h = (a[q][q] - a[p][p]) / (2 * a[p][q]),
+          t = (h < 0 ? -1 : 1) / (Math.abs(h) + Math.sqrt(h * h + 1)),
+          c = 1 / Math.sqrt(t * t + 1),
+          s = t * c;
+        for (let i = 0; i < 3; i++) [a[i][p], a[i][q]] = [c * a[i][p] - s * a[i][q], s * a[i][p] + c * a[i][q]];
+        for (let i = 0; i < 3; i++) [a[p][i], a[q][i]] = [c * a[p][i] - s * a[q][i], s * a[p][i] + c * a[q][i]];
+        for (let i = 0; i < 3; i++) [v[i][p], v[i][q]] = [c * v[i][p] - s * v[i][q], s * v[i][p] + c * v[i][q]];
+      }
+    }
+    for (let k = 0; k < 3; k++) for (let i = 0; i < 3; i++) T[k][i] = v[i][k];
+    return [a[0][0], a[1][1], a[2][2]];
+  }
   class Solver {
     constructor(mesh, setup) {
       this.m = mesh;
@@ -893,6 +984,80 @@
         M[k + 5] = two ? 0 : (a * e - b * b) * D;
       }
       this.M = M;
+      if (!two) this.flatCells();
+    }
+    /* A cell squeezed into a corner can have open neighbours that lie almost in one plane with it. The slope across that plane is then hardly a
+       difference at all divided by hardly a distance: the pressure slope drives the speed, the speed raises the pressure, and one cell in a million
+       runs away with the whole flow. Walls do not help, since the pressure on them is itself taken from that slope. In such cells the slope stays in
+       the plane its neighbours can speak for. Corners of tetrahedral meshes with one or two neighbours are left alone; they hold still by themselves. */
+    flatCells() {
+      const { nc, nInt, nf, owner, neigh } = this.m,
+        { M, dx, dy, dz } = this,
+        slot = new Int32Array(nc).fill(-1);
+      let n = 0;
+      for (let f = nInt; f < nf; f++) if (slot[owner[f]] < 0) slot[owner[f]] = n++;
+      for (let c = 0; c < nc; c++) if (slot[c] < 0 && !(M[6 * c] + M[6 * c + 3] + M[6 * c + 5] < 5)) slot[c] = n++;
+      const N = new Float64Array(6 * n), // from the open sides only
+        W = new Float64Array(6 * n), // from the sides on the boundary
+        open = new Uint8Array(n),
+        shut = new Uint8Array(n);
+      const add = (A, k, x, y, z) => {
+        const w = 1 / (x * x + y * y + z * z);
+        A[k] += w * x * x;
+        A[k + 1] += w * x * y;
+        A[k + 2] += w * x * z;
+        A[k + 3] += w * y * y;
+        A[k + 4] += w * y * z;
+        A[k + 5] += w * z * z;
+      };
+      for (let f = 0; f < nInt; f++)
+        for (let k = slot[owner[f]], q = 0; q < 2; q++, k = slot[neigh[f]])
+          if (k >= 0) {
+            add(N, 6 * k, dx[f], dy[f], dz[f]);
+            open[k]++;
+          }
+      for (let f = nInt; f < nf; f++) {
+        const k = slot[owner[f]];
+        add(W, 6 * k, this.rPx[f], this.rPy[f], this.rPz[f]);
+        shut[k]++;
+      }
+      this.flat = 0;
+      const A = new Float64Array(6),
+        T = [new Float64Array(3), new Float64Array(3), new Float64Array(3)];
+      for (let c = 0; c < nc; c++) {
+        const k = slot[c];
+        if (k < 0 || (open[k] < 3 && open[k] + shut[k] < 5)) continue;
+        for (let q = 0; q < 6; q++) A[q] = N[6 * k + q];
+        // cheap test first: the determinant of a sound cell is far from zero
+        const det = A[0] * (A[3] * A[5] - A[4] * A[4]) - A[1] * (A[1] * A[5] - A[4] * A[2]) + A[2] * (A[1] * A[4] - A[3] * A[2]),
+          tr = A[0] + A[3] + A[5];
+        if (det > 0.1 * 0.25 * tr * tr) continue;
+        const L = axes3(A, T);
+        if (!(Math.min(...L) < 0.1)) continue;
+        this.flat++;
+        for (let q = 0; q < 6; q++) A[q] += W[6 * k + q];
+        const on = [0, 1, 2].filter(i => L[i] >= 0.1),
+          F = (a, b) => a[0] * (A[0] * b[0] + A[1] * b[1] + A[2] * b[2]) + a[1] * (A[1] * b[0] + A[3] * b[1] + A[4] * b[2]) + a[2] * (A[2] * b[0] + A[4] * b[1] + A[5] * b[2]);
+        const put = (q, i, j) => {
+          let v = 0;
+          if (on.length === 1) v = (T[on[0]][i] * T[on[0]][j]) / F(T[on[0]], T[on[0]]);
+          else if (on.length === 2) {
+            const [s, t] = [T[on[0]], T[on[1]]],
+              a = F(s, s),
+              b = F(s, t),
+              d = F(t, t),
+              D = 1 / (a * d - b * b);
+            v = D * (d * s[i] * s[j] - b * (s[i] * t[j] + t[i] * s[j]) + a * t[i] * t[j]);
+          }
+          M[6 * c + q] = v;
+        };
+        put(0, 0, 0);
+        put(1, 0, 1);
+        put(2, 0, 2);
+        put(3, 1, 1);
+        put(4, 1, 2);
+        put(5, 2, 2);
+      }
     }
     /* ---------- setup ---------- */
     set(setup) {
@@ -939,6 +1104,7 @@
       // add-on turbulence models name the built-in family whose variables and wall laws they share
       this.xt = MR.turb[s.models.visc] || null;
       this.fam = this.xt ? this.xt.family : s.models.visc;
+      this.sstw = s.models.visc === 'sst' || s.models.visc === 'sstdes'; // near-wall values from the SST table
       this.comp = s.material.density === 'ideal-gas';
       if (this.comp) s.models.energy = true;
       this.hasP = this.kind.some(k => k === POUT || k === PIN || k === FAR);
@@ -965,10 +1131,39 @@
       this.limTol = this.shock ? 0.02 : 0.1;
       this.vofWall = null; // wall pressure from the free-surface add-on, when it is on
       this.hook('set');
+      this.mutAir = this.mutCap; // an open-air wind profile asks for a ceiling of its own
       if (this.rho[0] && this.inited) {
         this.props(1);
         this.applyBC();
       }
+      this.capMut();
+    }
+    /* Ceiling for the turbulent viscosity, in molecular ones. The usual 1e5 is meant for ordinary sizes: mixing behind a body grows with its size,
+       to about 0.02 of speed times width, and for a ship in the open that is hundreds of times more. Held at 1e5 such a wake never settles. */
+    capMut() {
+      const M = this.s_.material,
+        set = +this.s_.controls.mutMax;
+      this.mutCap = this.mutAir || 0;
+      if (!this.turb) return;
+      if (set > 0) return void (this.mutCap = set);
+      const g = this.g,
+        lo = [1e300, 1e300, 1e300],
+        hi = [-1e300, -1e300, -1e300];
+      this.m.zones.forEach((z, q) => {
+        if (KIND[this.zb[q].type] !== WALL || this.zb[q].slip === 'slip') return;
+        for (let f = z.start; f < z.start + z.count; f++)
+          [g.fx[f], g.fy[f], g.fz[f]].forEach((x, d) => {
+            if (x < lo[d]) lo[d] = x;
+            if (x > hi[d]) hi[d] = x;
+          });
+      });
+      const L = lo.map((v, d) => Math.max(0, hi[d] - v)),
+        breadth = this.two ? Math.min(L[0], L[1]) : Math.min(...L);
+      let u = 0;
+      for (let i = 0; i < this.nb; i++) if (this.kind[i] === INLET || this.kind[i] === FAR) u = Math.max(u, Math.hypot(this.ub[i], this.vb[i], this.wb[i]));
+      const most = (0.02 * M.rho * u * breadth) / M.mu,
+        least = this.mutCap || (this.fam === 'sa' ? 1e6 : 1e5);
+      if (most > least && !this.inv) this.mutCap = most;
     }
     env(f) {
       const g = this.g;
@@ -1051,6 +1246,13 @@
       this.uf.fill(0);
       this.mut.fill(0);
       this.pc.fill(0);
+      /* What the first iteration reads from the one before it. After a run that blew up any of it would spoil this one too: gradients, the
+         strain rate, boundary values, and whatever the add-ons keep. */
+      this.inited = false;
+      this.gr = {};
+      this.S_ = null;
+      for (const k of ['ub', 'vb', 'wb', 'pb', 'Tb', 'kb', 'eb', 'ntb', 'sb', 'q']) this[k].fill(0);
+      this.hook('reset');
       this.moni = [];
       let U = [0, 0, 0],
         T = 300,
@@ -1132,6 +1334,7 @@
       this.e.fill(this.fam === 'sst' ? k / (nu * mr) : (CMU * k * k) / (nu * mr));
       this.nt.fill(nu * nuTilda(mr));
       this.props(1, true);
+      this.capMut();
       if (this.turb && s.models.visc !== 'les') this.eddy(1);
       this.applyBC();
       if (o.mode === 'hybrid' && !o.quick) this.potential(U);
@@ -1185,16 +1388,84 @@
         }
       }
       if ((!any && !drop) || !out) return;
+      // Open sides along the stream (air past a plate or a car): held at one potential they would suck the whole stream out sideways,
+      // and the first iterations then build a false layer ahead of the body that takes a thousand more to wash away. Let the stream pass them instead.
+      let open = null;
+      if (fed && !drop) {
+        let X = 0,
+          Y = 0,
+          Z = 0,
+          A = 0;
+        for (let f = nInt; f < nf; f++) {
+          const i = f - nInt;
+          if (this.kind[i] !== INLET) continue;
+          X += this.ub[i] * this.Sm[f];
+          Y += this.vb[i] * this.Sm[f];
+          Z += this.wb[i] * this.Sm[f];
+          A += this.Sm[f];
+        }
+        X /= A;
+        Y /= A;
+        Z /= A;
+        let cap = 0,
+          side = 0;
+        const U = Math.hypot(X, Y, Z),
+          q = new Float64Array(this.nb);
+        for (let f = nInt; f < nf; f++) {
+          const i = f - nInt,
+            k = this.kind[i];
+          if (k !== POUT && k !== OUTF) continue;
+          const F = X * g.Sx[f] + Y * g.Sy[f] + Z * g.Sz[f];
+          if (F < 0.2 * U * this.Sm[f]) side += this.Sm[f];
+          if (F > 0) cap += q[i] = F;
+        }
+        if (cap > 0.5 * -inn && side > A && !this.kind.some(k => k === PIN)) {
+          open = q;
+          for (let f = nInt; f < nf; f++) {
+            const i = f - nInt,
+              k = this.kind[i];
+            if (k !== POUT && k !== OUTF) continue;
+            q[i] *= -inn / cap;
+            d[owner[f]] -= this.gD[f];
+            b[owner[f]] += q[i];
+          }
+        }
+      }
       const phi = new Float64Array(nc);
       this.amg.setup(a, d, true);
       this.amg.solve(phi, b, 1e-8, 150, true);
       this.amg.ready = false;
-      const pb = new Float64Array(this.nb);
+      const pb = new Float64Array(this.nb),
+        b0 = b.slice();
+      // two more passes for faces that are not square to the line between their cells, or the start is patchy on triangles
+      for (let pass = 0; pass < 3; pass++) {
+        if (pass) {
+          const G = this.grad('p0', phi, pb);
+          b.set(b0);
+          for (let f = 0; f < nInt; f++) {
+            const P = owner[f],
+              N = neigh[f],
+              q = this.fw[f],
+              r = 1 - q,
+              h = this.gD[f],
+              t =
+                (q * G[3 * P] + r * G[3 * N]) * (g.Sx[f] - h * this.dx[f]) +
+                (q * G[3 * P + 1] + r * G[3 * N + 1]) * (g.Sy[f] - h * this.dy[f]) +
+                (q * G[3 * P + 2] + r * G[3 * N + 2]) * (g.Sz[f] - h * this.dz[f]);
+            b[P] += t;
+            b[N] -= t;
+          }
+          this.amg.setup(a, d, true);
+          this.amg.solve(phi, b, 1e-4, 60, true);
+          this.amg.ready = false;
+        }
       for (let f = nInt; f < nf; f++) {
         const i = f - nInt,
           k = this.kind[i];
         pb[i] =
-          k === POUT || k === OUTF || k === PIN
+          open && (k === POUT || k === OUTF)
+            ? phi[owner[f]] + open[i] / this.gD[f]
+            : k === POUT || k === OUTF || k === PIN
             ? k === PIN && !fed
               ? -1
               : 0
@@ -1202,6 +1473,7 @@
               (k === INLET
                 ? (((this.ub[i] * g.Sx[f] + this.vb[i] * g.Sy[f] + this.wb[i] * g.Sz[f]) / (this.Sm[f] || 1e-300)) * this.Sm[f]) / this.gD[f]
                 : 0);
+      }
       }
       let mx = 0;
       if (drop) {
@@ -1658,6 +1930,11 @@
         visc = this.fam,
         g = this.g;
       if (!this.mw) this.mw = new Float64Array(this.nb);
+      if (!this.ys) {
+        this.ys = new Float64Array(this.nb); // distance of the first cell in wall units, by the velocity scale the wall law uses
+        this.ws = new Float64Array(this.nb); // slope of wall shear against speed, less one
+      }
+      this.ws.fill(0);
       for (let f = nInt; f < nf; f++) {
         const i = f - nInt,
           c = owner[f],
@@ -1702,6 +1979,30 @@
             }
             mw = Math.max(mu, (r * ut * ut * y) / Ut);
             yp = (y * ut) / nu;
+            if (yp > 1) {
+              const up = Ut / ut,
+                ku = Math.min(KAPPA * up, 50);
+              this.ws[i] = Math.max(2 / (1 + yp / (up * (1 + (KAPPA * (Math.exp(ku) - 1 - ku - (ku * ku) / 2)) / Ew))) - 1, 0);
+            }
+          } else if (this.sstw && !this.rgh) {
+            // velocity scale: from the speed, or from k where that is larger (separated and reattaching flow)
+            const uu = (SSTW.y((Ut * y) / nu) * nu) / y,
+              uk = Math.pow(CMU, 0.25) * Math.sqrt(Math.max(this.k[c], 0)),
+              us = Math.max(uu, uk),
+              ys = (y * us) / nu,
+              Pr = (mu * M.cp) / M.kt,
+              q = (0.01 * (Pr * ys) ** 4) / (1 + 5 * Pr ** 3 * ys);
+            mw = (mu * ys) / SSTW.u(ys);
+            ut = Math.sqrt((mw * Ut) / y / r);
+            this.ys[i] = ys;
+            if (uu >= uk) this.ws[i] = Math.max(2 / (1 + Math.log(SSTW.u(1.05 * ys) / SSTW.u(ys)) / Math.log(1.05)) - 1, 0);
+            this.utau[i] = ut;
+            this.yp[i] = (y * ut) / nu;
+            this.mw[i] = mw;
+            // heat: Kader's smooth temperature law
+            const tp = Pr * ys * Math.exp(-q) + (q > 1e-3 ? (2.12 * Math.log(1 + ys) + (3.85 * Math.cbrt(Pr) - 1.3) ** 2 + 2.12 * Math.log(Pr)) * Math.exp(-1 / q) : 0);
+            this.gamb[i] = this.inv ? 0 : (mu * ys) / Math.max(tp, 1e-12);
+            continue;
           } else {
             const us = Math.pow(CMU, 0.25) * Math.sqrt(Math.max(this.k[c], 0));
             yp = (y * us) / nu;
@@ -1732,6 +2033,13 @@
         this.mw[i] = mw;
         this.gamb[i] = kw;
       }
+    }
+    // omega and production of k in the first cell, from the SST table
+    sstWall(i, c, y, nu, r) {
+      const ys = this.ys[i],
+        us = (ys * nu) / y;
+      this.pin[c] += (SSTW.w(ys) * us * us) / nu;
+      this.Gk[c] += (r * SSTW.p(ys) * this.utau[i] ** 4) / nu;
     }
     /* ---------- gradients ---------- */
     grad(name, phi, phib, lim) {
@@ -1854,6 +2162,65 @@
         G[3 * c + 1] *= L[c];
         G[3 * c + 2] *= L[c];
       }
+    }
+    /* Omega falls as 1/y^2 beside a wall and as 1/y further out, far too steeply for the usual straight-line face rule: on ordinary wall meshes
+       that rule reads friction 4 to 10% low. omFace() gives the diffusivity at each interior face that carries the flux of the true power law between
+       the two cells, and omCell the ratio of the cell average of omega^2 to its centre value. Both tend to the plain scheme away from walls. */
+    omFace(gam) {
+      const { nc, nInt, nf, owner, neigh } = this.m,
+        { wd, e, mu, rho, fw } = this,
+        g = this.g,
+        gf = this.omf || (this.omf = new Float64Array(nInt)),
+        R = this.omr || (this.omr = new Float64Array(nc)),
+        X = this.omx || (this.omx = new Float64Array(nc));
+      if (this.wthFor !== wd) {
+        // thickness of every cell across the wall-normal direction
+        const wb = new Float64Array(nf - nInt);
+        for (let f = nInt; f < nf; f++) wb[f - nInt] = this.kind[f - nInt] === WALL ? 0 : wd[owner[f]];
+        const G = this.grad('wd', wd, wb),
+          A = new Float64Array(nc);
+        for (let f = 0; f < nf; f++) {
+          const P = owner[f];
+          A[P] += 0.5 * Math.abs(g.Sx[f] * G[3 * P] + g.Sy[f] * G[3 * P + 1] + g.Sz[f] * G[3 * P + 2]);
+          if (f < nInt) {
+            const N = neigh[f];
+            A[N] += 0.5 * Math.abs(g.Sx[f] * G[3 * N] + g.Sy[f] * G[3 * N + 1] + g.Sz[f] * G[3 * N + 2]);
+          }
+        }
+        this.wth = new Float64Array(nc);
+        for (let c = 0; c < nc; c++) this.wth[c] = A[c] > 0 ? (g.V[c] / A[c]) * Math.hypot(G[3 * c], G[3 * c + 1], G[3 * c + 2]) : 0;
+        this.wthFor = wd;
+      }
+      X.fill(1);
+      for (let f = 0; f < nInt; f++) {
+        const P = owner[f],
+          N = neigh[f],
+          x = fw[f];
+        gf[f] = x * gam[P] + (1 - x) * gam[N];
+        const p = wd[P] < wd[N] ? P : N,
+          q = p === P ? N : P,
+          d1 = wd[p],
+          d2 = wd[q],
+          L = Math.hypot(this.dx[f], this.dy[f], this.dz[f]);
+        if (!(d2 > 1.01 * d1) || !(e[p] > e[q]) || d2 - d1 < 0.5 * L) continue;
+        const df = x * wd[P] + (1 - x) * wd[N],
+          n = Math.min(Math.log(e[p] / e[q]) / Math.log(d2 / d1), 2.2),
+          ex = (n * e[p] * Math.pow(d1 / df, n)) / df,
+          k = Math.min(Math.max((ex * (d2 - d1)) / (e[p] - e[q]), 0.3), 1.5),
+          al = Math.min((d2 - d1) / L, 1);
+        gf[f] *= 1 + al * al * (k - 1);
+        if (n < X[q] || X[q] === 1) X[q] = n;
+      }
+      for (let c = 0; c < nc; c++) {
+        const d = wd[c],
+          h = 0.5 * Math.min(this.wth[c], 1.8 * d),
+          W = Math.min((6 * mu[c]) / (0.075 * rho[c] * d * d * e[c]), 1),
+          q = 2 * X[c];
+        R[c] = 1;
+        if (W < 0.01 || h < 0.02 * d || q < 1.2) continue;
+        R[c] = 1 + W * (((Math.pow(d - h, 1 - q) - Math.pow(d + h, 1 - q)) / (q - 1) / (2 * h)) * Math.pow(d, q) - 1);
+      }
+      return gf;
     }
     strain() {
       const { nc } = this.m,
@@ -2030,9 +2397,12 @@
             un = (u[c] - U) * nx + (v[c] - Y) * ny + (w[c] - Z) * nz;
           d[c] += D;
           if (k === WALL) {
-            bu[c] += D * (U + un * nx);
-            bv[c] += D * (Y + un * ny);
-            bw[c] += D * (Z + un * nz);
+            // wall shear grows faster than the speed under a wall law: follow its slope, or the first cell swings back and forth
+            const E = D * this.ws[i];
+            d[c] += E;
+            bu[c] += D * (U + un * nx) + E * u[c];
+            bv[c] += D * (Y + un * ny) + E * v[c];
+            bw[c] += D * (Z + un * nz) + E * w[c];
           } else {
             bu[c] += D * (u[c] - un * nx);
             bv[c] += D * (v[c] - un * ny);
@@ -2137,17 +2507,20 @@
       res.v = rs[1];
       if (three) res.w = rs[2];
       const con = me.scheme === 'simplec' && !this.shock; // the larger SIMPLEC steps are not stable through shocks
+      this.through();
+      const RX = this.RX || (this.RX = new Float64Array(nc));
       for (let c = 0; c < nc; c++) {
         let nbs = 0;
         if (con) for (let k = this.ia[c]; k < this.ia[c + 1]; k++) nbs -= a[k];
-        const D = d[c] / al,
-          x = D - d[c];
+        const x = d[c] * this.hold1(c, al, d[c]),
+          D = d[c] + x;
         bu[c] += x * u[c];
         bv[c] += x * v[c];
         bw[c] += x * w[c];
         d[c] = D;
+        RX[c] = x / D;
         this.DU[c] = V[c] / D;
-        this.DC[c] = V[c] / Math.max(D - nbs, 0.08 * D);
+        this.DC[c] = V[c] / Math.max(D - nbs, this.local && con ? Math.min(x, 0.08 * D) : 0.08 * D);
       }
       const L = this.ilu || (this.ilu = new ILU(nc, this.ia, this.ja));
       if (this.stiff) {
@@ -2239,6 +2612,34 @@
         );
       return res;
     }
+    /* How strongly a cell is held to its last value. The usual rule, a share (1/al - 1) of the whole diagonal, freezes thin wall layers: their diagonal
+       is nearly all cross-layer diffusion, thousands of times the flow through them, so upstream news takes thousands of iterations to pass. In steady
+       runs the hold is therefore measured against the flow through the cell, with a small floor. The converged answer is the same either way. */
+    through() {
+      const { nInt, nf, owner, neigh } = this.m,
+        md = this.md,
+        t = this.thr || (this.thr = new Float64Array(this.m.nc));
+      t.fill(0);
+      this.local = !this.tr && this.s_.methods.pace !== 'uniform';
+      if (!this.local) return;
+      for (let f = 0; f < nInt; f++) {
+        const q = 0.5 * Math.abs(md[f]);
+        t[owner[f]] += q;
+        t[neigh[f]] += q;
+      }
+      for (let f = nInt; f < nf; f++) t[owner[f]] += 0.5 * Math.abs(md[f]);
+      // turbulence and shear feed each other within one turnover of the eddies (1/strain); without this the buffer layer can swing between two states for ever
+      if (this.turb && this.gr.u) {
+        const S = this.strain(),
+          V = this.g.V,
+          rho = this.rho;
+        for (let c = 0; c < this.m.nc; c++) t[c] += PTURN * rho[c] * S[c] * V[c];
+      }
+    }
+    hold1(c, al, d) {
+      const h = 1 / al - 1;
+      return this.local ? Math.min(h, Math.max((PACE * h * this.thr[c]) / d, PFLOOR)) : h;
+    }
     resid3(Uref) {
       const { a, diag: d, ia, ja, u, v, w, bu, bv, bw } = this,
         n = this.m.nc;
@@ -2317,7 +2718,7 @@
     // what a boundary face keeps from the last iteration and the old time levels, so results don't depend on relaxation or step
     keepU(f, c, al, t0, t1, t2) {
       if (!this.have) return 0;
-      let U = (1 - al) * (this.uf[f] - this.ubar[f]);
+      let U = (this.RX ? this.RX[c] : 1 - al) * (this.uf[f] - this.ubar[f]);
       const o1 = this.old,
         o2 = this.old2 || o1;
       if (t0 && o1 && !this.ale) {
@@ -2355,7 +2756,7 @@
               p[P] -
               ((a * Gp[q] + b * Gp[r]) * this.dx[f] + (a * Gp[q + 1] + b * Gp[r + 1]) * this.dy[f] + (a * Gp[q + 2] + b * Gp[r + 2]) * this.dz[f]));
           if (this.have) {
-            U += (1 - al) * (uf[f] - prv[f]);
+            U += (this.RX ? a * this.RX[P] + b * this.RX[N] : 1 - al) * (uf[f] - prv[f]);
             if (this.ale && t0) U += this.ale.past(f, 0.5 * (rho[P] * DU[P] + rho[N] * DU[N]), t1, t2);
             else if (t0 && o1) {
               U += 0.5 * (o1.rho[P] * DU[P] + o1.rho[N] * DU[N]) * t1 * (o1.uf[f] - o1.ubar[f]);
@@ -2737,6 +3138,7 @@
             phi[c] = pin[c];
           }
       if (tx) return tx.solve(this, al, lo);
+      const tke = name === 'k' || name === 'e';
       let r = 0,
         s = 0;
       for (let i = 0; i < nc; i++) {
@@ -2748,7 +3150,10 @@
       }
       for (let i = 0; i < nc; i++) {
         if (pin && pin[i] > 0) continue;
-        const D = d[i] / al;
+        let h = this.hold1(i, al, d[i]);
+        // k, epsilon and omega: where decay outpaces the flow through the cell, keep the usual share for the decay term or the pair flips for ever
+        if (tke && this.local) h = Math.max(h, (1 / al - 1) * Math.min(1, (1.5 * Sp[i] * V[i]) / d[i]));
+        const D = d[i] * (1 + h);
         b[i] += (D - d[i]) * phi[i];
         d[i] = D;
       }
@@ -2940,22 +3345,29 @@
           sg = 2 / 3,
           kp = 0.41,
           cw1 = cb1 / kp ** 2 + (1 + cb2) / sg;
+        // growth minus decay of nt, per unit mass
+        const net = (n, nu, O, d) => {
+          const X = n / nu,
+            f1 = X ** 3 / (X ** 3 + 357.911),
+            f2 = 1 - X / (1 + X * f1),
+            kd = (kp * d) ** 2,
+            S = Math.max(O + (n / kd) * f2, 0.3 * O, 1e-12),
+            R = Math.min(n / (S * kd), 10),
+            gg = R + 0.3 * (R ** 6 - R),
+            fw = gg * Math.pow(65 / (gg ** 6 + 64), 1 / 6);
+          return cb1 * S * n - cw1 * fw * (n / d) ** 2;
+        };
         for (let c = 0; c < nc; c++) {
           const r = rho[c],
             nu = mu[c] / r,
-            n = Math.max(nt[c], 0),
-            X = n / nu,
-            f1 = X ** 3 / (X ** 3 + 357.911),
-            f2 = 1 - X / (1 + X * f1),
-            kd = (kp * wd[c]) ** 2,
-            S = Math.max(O[c] + (n / kd) * f2, 0.3 * O[c], 1e-12),
-            R = Math.min(n / (S * kd), 10),
-            gg = R + 0.3 * (R ** 6 - R),
-            fw = gg * Math.pow(65 / (gg ** 6 + 64), 1 / 6),
-            q = 3 * c;
+            n = Math.max(nt[c], 1e-6 * nu),
+            q = 3 * c,
+            F = net(n, nu, O[c], wd[c]),
+            // the decay term bends sharply: follow its slope (Newton), or the buffer layer flips between two states from one iteration to the next
+            J = Math.max((F - net(1.001 * n, nu, O[c], wd[c])) / (0.001 * n), -F / n, 0);
           gam[c] = (mu[c] + r * n) / sg;
-          Su[c] = r * (cb1 * S * n + (cb2 / sg) * (G[q] ** 2 + G[q + 1] ** 2 + G[q + 2] ** 2));
-          Sp[c] = (r * cw1 * fw * n) / wd[c] ** 2;
+          Su[c] = r * (F + J * n + (cb2 / sg) * (G[q] ** 2 + G[q + 1] ** 2 + G[q + 2] ** 2));
+          Sp[c] = r * J;
         }
         setG();
         // over rough open ground (y0) larger steps make the lowest cells swing back and forth for ever
@@ -2978,7 +3390,8 @@
             nu = mu[c] / r,
             us = Math.pow(CMU, 0.25) * Math.sqrt(k[c]);
           if (Gk[c] < 0) Gk[c] = 0;
-          if (sst) {
+          if (sst && !this.rgh) this.sstWall(i, c, y, nu, r);
+          else if (sst) {
             const wv = (6 * nu) / (0.075 * y * y),
               wl = Math.sqrt(k[c]) / (Math.pow(CMU, 0.25) * KAPPA * y);
             pin[c] += Math.hypot(wv, wl);
@@ -3029,7 +3442,12 @@
             Sp[c] = be * r * e[c] + Math.max(-cr, 0) / e[c];
           }
           setG();
+          const keep = this.gf,
+            gf = this.omFace(gam);
+          for (let c = 0; c < nc; c++) if (this.omr[c] !== 1) Sp[c] += (this.omr[c] - 1) * (F1[c] * 0.075 + (1 - F1[c]) * 0.0828) * rho[c] * e[c];
+          this.gf = gf;
           res.omega = this.scalar('e', gb, inflow, ct.e, sch, t0, t1, t2, pin, 1e-12);
+          this.gf = keep;
           for (let c = 0; c < nc; c++) {
             const f = F1[c];
             gam[c] = mu[c] + mut[c] * (f * 0.85 + 1 - f);
@@ -3656,7 +4074,8 @@
       // walk through faces toward the point
       const m = this.m,
         g = this.g;
-      let c = c0;
+      let c = c0,
+        was = -1;
       for (let it = 0; it < 400; it++) {
         let best = 1e-10,
           bf = -1;
@@ -3675,7 +4094,10 @@
         }
         if (bf < 0) return c;
         if (bf >= m.nInt || (m.per && this.sh[bf] >= 0)) return -1 - bf; // left the domain, or reached a periodic pair
-        c = m.owner[bf] === c ? m.neigh[bf] : m.owner[bf];
+        const to = m.owner[bf] === c ? m.neigh[bf] : m.owner[bf];
+        if ((to === was || it > 60) && best < 0.2) return c; // between two cells whose shared face is bent: either will do
+        was = c;
+        c = to;
       }
       return -1;
     }
@@ -3866,6 +4288,8 @@
     state() {
       const o = { time: this.time, iter: this.iter, step: this.step, hist: this.hist, f: {} };
       for (const k of ['u', 'v', 'w', 'p', 'T', 'k', 'e', 'nt', 's', 'mut', 'md', 'uf', 'ubar']) o.f[k] = Float64Array.from(this[k]);
+      o.b = {}; // values on boundary faces that follow the last iteration rather than the settings
+      for (const k of EDGE) if (this[k]) o.b[k] = Float64Array.from(this[k]);
       for (const x of MR.ext) if (x.save && (!x.active || x.active(this))) (o.x = o.x || {})[x.id] = x.save(this);
       return o;
     }
@@ -3881,7 +4305,16 @@
       this.props(1, true);
       this.applyBC();
       this.saveOld(true);
-      this.have = false;
+      if (o.b) for (const k in o.b) if (this[k] && this[k].length === o.b[k].length) this[k].set(o.b[k]);
+      // wall pressure is carried from the cell along its gradient, which must be there before the first step
+      for (let i = 0; i < 3; i++) {
+        this.grad('p', this.p, this.pb);
+        if (this.shock) this.grad('pl', this.p, this.pb, true);
+        if (!o.b) this.applyBC();
+      }
+      // the face velocities belong to the state: without them the first step after opening a case is a jolt that can upset a delicate run
+      const { uf, ubar } = o.f;
+      this.have = !!(uf && ubar && uf.length === this.uf.length && ubar.length === this.ubar.length && uf.some(v => v));
       this.inited = true;
     }
   }

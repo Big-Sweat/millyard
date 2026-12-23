@@ -770,17 +770,49 @@
   }
   // ordered node loop of each 2D cell
   function cellPolys(m) {
-    const lists = Array.from({ length: m.nc }, () => []);
+    const lists = Array.from({ length: m.nc }, () => []),
+      far = new Map(); // a joined periodic face carries the points of its first side; these are the matching points of the other side
+    for (const p of m.per || []) {
+      const tol = 1e-3 * Math.hypot(...p.T) || 1e-12,
+        grid = new Map(),
+        X = m.nodes,
+        key = (i, j) => i + ',' + j;
+      for (let v = 0; v < X.length / 3; v++) {
+        const k = key(Math.floor(X[3 * v] / tol), Math.floor(X[3 * v + 1] / tol));
+        (grid.get(k) || grid.set(k, []).get(k)).push(v);
+      }
+      const other = v => {
+        const x = X[3 * v] + p.T[0],
+          y = X[3 * v + 1] + p.T[1],
+          i = Math.floor(x / tol),
+          j = Math.floor(y / tol);
+        let best = v,
+          d = Infinity;
+        for (let a = -1; a < 2; a++)
+          for (let b = -1; b < 2; b++)
+            for (const q of grid.get(key(i + a, j + b)) || []) {
+              const e = (X[3 * q] - x) ** 2 + (X[3 * q + 1] - y) ** 2;
+              if (e < d) {
+                d = e;
+                best = q;
+              }
+            }
+        return best;
+      };
+      for (let f = p.start; f < p.start + p.count; f++) far.set(f, [other(m.fN[2 * f]), other(m.fN[2 * f + 1])]);
+    }
     for (let f = 0; f < m.nf; f++) {
       lists[m.owner[f]].push(f);
-      if (m.neigh[f] >= 0) lists[m.neigh[f]].push(f);
+      if (m.neigh[f] >= 0) lists[m.neigh[f]].push(far.has(f) ? -1 - f : f);
     }
     return lists.map((L, c) => {
       const nx = new Map();
       let any = -1;
-      for (const f of L) {
-        const a = m.fN[2 * f],
-          b = m.fN[2 * f + 1];
+      for (const h of L) {
+        const f = h < 0 ? -1 - h : h,
+          e = h < 0 ? far.get(f) : null,
+          a = e ? e[0] : m.fN[2 * f],
+          b = e ? e[1] : m.fN[2 * f + 1];
         (nx.get(a) || nx.set(a, []).get(a)).push(b);
         (nx.get(b) || nx.set(b, []).get(b)).push(a);
         any = a;

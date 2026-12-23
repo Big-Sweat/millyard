@@ -1,0 +1,10 @@
+{
+  "name": "rillwork",
+  "productName": "Rillwork",
+  "version": "0.3.8",
+  "description": "Flow simulation",
+  "author": "Millyard contributors",
+  "license": "MIT OR Apache-2.0",
+  "private": true,
+  "main": "desktop/main.js"
+}

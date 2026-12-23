@@ -7,6 +7,7 @@
   'use strict';
   const MR = (G.MR = G.MR || {});
   MR.ext = MR.ext || [];
+  MR.bcText = Object.assign(MR.bcText || {}, { frame: 1 }); // boundary settings that are choices, not formulas
   const SIGMA = 5.670374419e-8; // W/m2 K4
   const WALL = 0;
   const num = (v, d) => (v === undefined || v === '' || !isFinite(+v) ? d : +v);
@@ -391,6 +392,12 @@
     };
   }
   Object.assign(MR, { splitSolids: split, joinSolids: join, weld, fillBody, setZoneType });
+  // called for every new mesh: a zone may just have become solid or fluid, so the shared faces are sorted out again
+  const prep0 = MR.prepareMesh;
+  MR.prepareMesh = (m, setup) => {
+    const r = (prep0 && prep0(m, setup)) || m;
+    return r.cellZones && (r.pairs || r.thin || r.cellZones.some(z => z.type === 'solid')) ? split(join(r)) : r;
+  };
 
   /* ================= ready-made geometry that uses solids and rotating zones ================= */
   const P = (k, label, val, unit, extra) => ({ k, label, val, unit, ...extra });
@@ -410,7 +417,7 @@
   const circle = (r, n) => Array.from({ length: n }, (_, i) => [r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n)]);
   const templates = [
     {
-      id: 'heatsink',
+      id: 'metal-blocks', // `heatsink` and `stirrer` belong to the shapes add-on
       name: 'Solid blocks on a base plate',
       params: [
         P('H', 'Duct height', 0.02, 'm'),
@@ -511,8 +518,8 @@
       },
     },
     {
-      id: 'stirrer',
-      name: 'Stirrer in a round tank',
+      id: 'stirrer-plain',
+      name: 'Stirrer in a round tank, simple',
       params: [
         P('R', 'Tank radius', 0.1, 'm'),
         P('rt', 'Paddle tip radius', 0.045, 'm'),
@@ -860,7 +867,7 @@
       }
       if (al !== 1)
         for (let i = 0; i < nc; i++) {
-          const D = d[i] / al;
+          const D = d[i] * (1 + S.hold1(i, al, d[i]));
           b[i] += (D - d[i]) * T[i];
           d[i] = D;
         }
@@ -1140,16 +1147,24 @@
               );
         });
       }
-      const need =
-        st.models.energy &&
-        (any ||
-          (m.pairs && m.pairs.length) ||
+      const more =
+          any ||
+          (m.pairs && m.pairs.length > 0) ||
           (st.thermal && st.thermal.rad === 'p1') ||
-          S.zb.some(b => MR.KIND[b.type] === WALL && (b.thermal === 'convection' || (+b.eext > 0 && b.thermal !== 'temp'))));
+          S.zb.some(b => MR.KIND[b.type] === WALL && +b.eext > 0 && b.thermal !== 'temp'),
+        // gas mixtures solve a temperature equation of their own, which knows plain walls only; the main solver looks after convection there
+        gases = !!(st.species && st.species.on),
+        need = st.models.energy && !gases && (more || S.zb.some(b => MR.KIND[b.type] === WALL && b.thermal === 'convection'));
+      S.txStop = gases && st.models.energy && more ? 'Gas mixtures do not work together with solid parts or radiation yet. Switch one of them off.' : null;
       S.tx = need ? S.txKeep || (S.txKeep = new Thermal(S)) : null;
       if (S.tx) S.tx.configure();
       setSpin(S);
+      // in a closed vessel hardly anything flows through a cell, and holding cells against that alone lets a stirred tank swing for ever
+      if (S.spin && !S.kind.some(k => k !== WALL && k !== MR.KIND.symmetry)) st.methods.pace = 'uniform';
       S.turnWalls = turning(S);
+    },
+    before(S) {
+      if (S.txStop) throw Error(S.txStop);
     },
     // inside a rotating zone the stored mass flux is the one relative to the zone
     flux(S) {
@@ -1165,6 +1180,11 @@
         b[S.m.neigh[f]] -= S.rf[f] * n;
       }
       for (const [f, q] of d.edge) b[S.m.owner[f]] += S.rhob[f - S.m.nInt] * q;
+    },
+    reset(S) {
+      if (!S.txKeep) return;
+      S.txKeep.Tw.fill(300);
+      for (const k of ['q', 'qr', 'D', 'B', 'K', 'H', 'Te', 'Q', 'off', 'L', 'Hr', 'rc']) S.txKeep[k].fill(0);
     },
     init(S) {
       const m = S.m;
@@ -1437,4 +1457,113 @@
       }
     };
   }
+
+  /* ================= settings on screen ================= */
+  const F = (path, label, type, extra) => ({ path, label, type, ...extra }),
+    energy = s => !!s.models.energy || s.material.density === 'ideal-gas',
+    d3 = (s, l, g) => !!g && g.dim === 3,
+    p1 = s => energy(s) && !!s.thermal && s.thermal.rad === 'p1',
+    turns = s => Object.values(s.cells || {}).some(c => c && Math.abs(+c.omega) > 0),
+    // is the cell zone whose settings are l a solid?
+    solid = (s, l, g) => {
+      const name = Object.keys(s.cells || {}).find(k => s.cells[k] === l),
+        z = g && (g.cellZones || []).find(q => q.name === name);
+      return !!z && z.type === 'solid';
+    },
+    fluid = (s, l, g) => !solid(s, l, g),
+    is = (...how) => (s, l) => energy(s) && how.includes(l.thermal || 'coupled'),
+    T = (term, go, alias, field) => ({ term, go, alias: alias.split('|'), ...(field ? { field } : {}) }),
+    K = MR.solidDefaults,
+    solids = () => (MR.materials || []).filter(q => q.kind === 'solid' && q.kt > 0), // the library arrives after this file
+    solidList = F('mat', 'Material', 'select', {
+      def: 'al',
+      help: 'Fills in the values below. They can be changed afterwards.',
+      show: solid,
+      apply: (l, id) => {
+        const q = solids().find(q => q.id === id);
+        if (q) for (const k of ['kt', 'rho', 'cp']) if (q[k] !== undefined) l[k] = q[k];
+      },
+    }),
+    coupled = side => [
+      F('', 'Thermal', 'heading'),
+      F('', side ? 'The solid side of a wall between a solid and a fluid.' : 'A wall between a solid and a fluid. Coupled means heat passes through it.', 'note'),
+      F('thermal', 'Thermal conditions', 'select', { options: [['coupled', 'Coupled'], ['flux', 'Heat flux'], ['temp', 'Temperature'], ['convection', 'Convection']], show: energy }), // prettier-ignore
+      ...(side
+        ? []
+        : [
+            F('R', 'Contact resistance', 'expr', { unit: 'm²·K/W', def: 0, help: 'Zero means perfect contact.', show: is('coupled') }),
+            F('q', 'Heat generation at the wall', 'expr', { unit: 'W/m²', def: 0, help: 'Released in the wall itself, for example by a thin heater.', show: is('coupled') }),
+          ]),
+      F('q', 'Heat flux', 'expr', { unit: 'W/m²', help: 'Into this side. 0 is insulated.', show: is('flux') }),
+      F('T', 'Temperature', 'expr', { unit: 'K', show: is('temp') }),
+      F('h', 'Heat transfer coefficient', 'expr', { unit: 'W/m²·K', show: is('convection') }),
+      F('Tinf', 'Free stream temperature', 'expr', { unit: 'K', show: is('convection') }),
+      ...(side ? [] : [F('emis', 'Internal emissivity', 'expr', { def: 1, min: 0, max: 1, show: p1 })]),
+    ];
+  Object.defineProperty(solidList, 'options', { enumerable: true, get: () => [...solids().map(q => [q.id, q.name]), ['own', 'My own values']] });
+  (MR.schemaExt = MR.schemaExt || []).push({
+    id: 'thermal',
+    panels: [
+      {
+        id: 'radiation',
+        group: 'setup',
+        title: 'Radiation',
+        alias: ['thermal radiation', 'P1', 'P-1', 'absorbing gas', 'emissivity'],
+        fields: [
+          F('', 'Turn on the energy equation under Models first.', 'note', { show: s => !energy(s) }),
+          F('thermal.rad', 'Model', 'select', { def: '', options: [['', 'Off'], ['p1', 'P1']], show: energy }), // prettier-ignore
+          F('thermal.a', 'Absorption coefficient', 'number', { unit: '1/m', def: 0.2, min: 0, help: 'How strongly the gas absorbs and gives off radiation.', show: p1 }),
+          F('thermal.scat', 'Scattering coefficient', 'number', { unit: '1/m', def: 0, min: 0, show: p1 }),
+          F('thermal.aniso', 'Forward scattering factor', 'number', { def: 0, min: -1, max: 1, help: '-1 is all backward, 0 is even, 1 is all forward.', show: s => p1(s) && +s.thermal.scat > 0 }),
+          F('', 'P1 suits smoky or large gas volumes, where the absorption coefficient times the size of the space is about 1 or more. Through clear air it reads too high. Inlets and outlets count as black at their own temperature.', 'note', { show: p1 }), // prettier-ignore
+        ],
+      },
+    ],
+    cellTypes: [['fluid', 'Fluid'], ['solid', 'Solid']], // prettier-ignore
+    cell: [
+      F('', 'Solid Material', 'heading', { show: solid }),
+      solidList,
+      F('kt', 'Thermal conductivity', 'expr', { unit: 'W/m·K', def: K.kt, help: 'A number, or a formula in T, x, y and z.', show: solid }),
+      F('rho', 'Density', 'expr', { unit: 'kg/m³', def: K.rho, help: 'Only matters while temperatures change with time.', show: solid }),
+      F('cp', 'Specific heat Cp', 'expr', { unit: 'J/kg·K', def: K.cp, show: solid }),
+      F('T0', 'Initial temperature', 'expr', { unit: 'K', opt: 1, help: 'Leave empty to start with the rest of the domain.', show: solid }),
+      F('', 'Frame Motion', 'heading', { show: fluid }),
+      F('omega', 'Rotational velocity', 'number', { unit: 'rad/s', opt: 1, alias: ['moving reference frame', 'MRF'], help: 'The flow in this zone is solved in a frame that turns with it. Counter-clockwise is positive in 2D. Walls inside turn along.', show: fluid }), // prettier-ignore
+      ...['x', 'y', 'z'].map(q => F('o' + q, 'Rotation-axis origin ' + q, 'number', { unit: 'm', def: 0, show: (s, l, g) => fluid(s, l, g) && Math.abs(+(l || {}).omega) > 0 && (q !== 'z' || d3(s, l, g)) })), // prettier-ignore
+      ...['x', 'y', 'z'].map(q => F('a' + q, 'Rotation-axis direction ' + q, 'number', { def: q === 'z' ? 1 : 0, show: (s, l, g) => d3(s, l, g) && fluid(s, l, g) && Math.abs(+(l || {}).omega) > 0 })), // prettier-ignore
+    ],
+    bcTypes: [['interface', 'Coupled Wall'], ['interface-back', 'Coupled Wall, Solid Side']], // prettier-ignore
+    bc: {
+      interface: coupled(false),
+      'interface-back': coupled(true),
+      wall: [
+        F('', 'Radiation', 'heading', { show: energy }),
+        F('emis', 'Internal emissivity', 'expr', { def: 1, min: 0, max: 1, show: p1 }),
+        F('eext', 'External emissivity', 'expr', { def: 0, min: 0, max: 1, help: 'Above 0, the outside of this wall also radiates to its surroundings.', show: (s, l) => energy(s) && l.thermal !== 'temp' }),
+        F('Tsur', 'External radiation temperature', 'expr', { unit: 'K', def: 300, show: (s, l) => energy(s) && l.thermal !== 'temp' && !(+l.eext === 0 || l.eext === undefined || l.eext === '') }),
+        F('', 'Rotating Zone', 'heading', { show: turns }),
+        F('frame', 'Stationary relative to', 'select', { def: 'zone', options: [['zone', 'Adjacent Cell Zone'], ['lab', 'Absolute']], help: 'Only matters for a wall that touches a rotating zone. A casing that stands still is Absolute.', show: (s, l) => turns(s) && (l.motion || 'fixed') === 'fixed' }), // prettier-ignore
+      ],
+    },
+    results: [
+      { id: 'relative-velocity-magnitude', label: 'Relative Velocity Magnitude', unit: 'm/s', group: 'Velocity', show: turns },
+      { id: 'incident-radiation', label: 'Incident Radiation', unit: 'W/m²', group: 'Radiation', show: p1 },
+      { id: 'radiation-temperature', label: 'Radiation Temperature', unit: 'K', group: 'Radiation', show: p1 },
+      { id: 'radiative-heat-flux', label: 'Radiation Heat Flux', unit: 'W/m²', group: 'Wall Values', wall: true, show: p1 },
+    ],
+    search: [
+      T('Radiation', 'radiation', 'thermal radiation|P-1|P1|absorption coefficient|emissivity|radiative heat transfer|participating medium'),
+      T('Conjugate Heat Transfer', 'cells', 'CHT|solid heat conduction|solid zone|heat sink|fin|solid part|conduction in solids'),
+      T('Coupled Wall', 'bcs', 'wall between solid and fluid|two-sided wall|wall-shadow|shadow wall|contact resistance|interface wall'),
+      T('Moving Reference Frame', 'cells', 'MRF|rotating zone|frame motion|multiple reference frame|rotor|impeller|stirrer|propeller|frozen rotor'),
+      T('External Radiation', 'bcs', 'radiation to surroundings|external emissivity|wall radiation outside'),
+    ],
+    limits: {
+      remove: ['solids', 'radiation', 'rotation'],
+      add: [
+        { id: 'radiation-p1', text: 'Radiation other than P1: no view factors between surfaces, no beams, no sun.' },
+        { id: 'swirl-axi', text: 'Rotating zones and swirl in axisymmetric cases. Use a 3D mesh.' },
+      ],
+    },
+  });
 })(typeof globalThis !== 'undefined' ? globalThis : self);

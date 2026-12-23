@@ -1191,6 +1191,7 @@
       else if (k === 'value') e.value = v;
       else e.setAttribute(k, v === true ? '' : v);
     }
+    if (MR.named) kids = MR.named(tag, kids, at);
     for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c);
     return e;
   }

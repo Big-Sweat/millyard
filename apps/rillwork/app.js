@@ -5,7 +5,8 @@
    Names on screen (entries, settings, buttons, choices) are in Title Case; help, notes and messages are plain sentences. */
 (function () {
   'use strict';
-  const MR = (globalThis.MR = globalThis.MR || {});
+  const MR = (globalThis.MR = globalThis.MR || {}),
+    desk = MR.desk || null; // the desktop program (desktop/page/shell.js); null on the web, where every line that asks for it does nothing
 
   /* ================= 1 helpers ================= */
   const $ = s => document.querySelector(s),
@@ -19,6 +20,7 @@
       const v = props[k];
       if (v === undefined || v === null || v === false) continue;
       if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else if (k === 'value' && t === 'input') e.defaultValue = e.value = v; // what the box started with, so clearing it counts as a change
       else if (['value', 'checked', 'disabled', 'selected'].includes(k)) e[k] = v;
       else e.setAttribute(k, v === true ? '' : v);
     }
@@ -54,6 +56,7 @@
     contour: '<path d="M2.500 11c1-5 4-7.500 7-7.500s4.300 2.300 3.500 5-3 4.500-6 4.500-5-.5-4.500-2zM5.500 10c.6-2.600 2-4 3.700-4s2.200 1.200 1.700 2.500-1.500 2.200-3.200 2.200-2.400 0-2.200-.7z"/>',
     plane: '<path d="m2.500 10 4-6h7l-4 6zM2.500 12.800h7l1.300-2"/>',
     line: '<path d="M4 12 12 4"/><circle cx="3.300" cy="12.700" r="1.200"/><circle cx="12.700" cy="3.300" r="1.200"/>',
+    split: '<path d="M2.500 3.500h11v9h-11zM8 3.500v9M9.800 10l1.200-3 1 2"/>',
     wide: '<path d="M2.500 3.500h11v9h-11zM6 3.500v9M8.500 8h3M10 6.500 11.500 8 10 9.500"/>'
   };
   function icon(name) {
@@ -98,7 +101,7 @@
     // full precision for boxes people edit
     edit(v, unit) {
       if (v === undefined || v === null || v === '') return { text: '', unit: U.label(unit) };
-      if (MR.units && unit) return MR.units.edit(v, unit);
+      if (MR.units && unit) return MR.units.edit(typeof v === 'number' ? +v.toPrecision(8) : v, unit);
       return { text: isNum(v) ? fmt(+v, 9) : String(v), unit: unit || '' };
     },
     // {ok, value | expr, note?} or {ok:false, error}
@@ -139,23 +142,25 @@
   const store = {
     get(k) {
       try {
-        return JSON.parse(localStorage.getItem('rillwork.' + k));
+        return JSON.parse(localStorage.getItem('millrace.' + k));
       } catch (e) {
         return null;
       }
     },
     set(k, v) {
       try {
-        localStorage.setItem('rillwork.' + k, JSON.stringify(v));
+        localStorage.setItem('millrace.' + k, JSON.stringify(v));
         return true;
       } catch (e) {
         return false;
       }
     }
   };
+  // for screen readers only: the status line itself changes too often to be read out
+  const announce = text => ($('#say').textContent = text);
   function toast(text, ms = 4200) {
     const t = $('#toast');
-    t.textContent = text;
+    t.textContent = MR.wording ? MR.wording(text) : text;
     t.hidden = false;
     clearTimeout(toast.t);
     toast.t = setTimeout(() => (t.hidden = true), ms);
@@ -180,7 +185,7 @@
       /* no manifest: the core still runs */
     }
     const core = ['delaunator.min.js', 'mesh.js', 'solver.js'],
-      engine = [...core, ...parts.worker, ...parts.both, 'schema.js', 'worker.js'],
+      engine = [...core, ...(desk ? ['native.js', 'gpu.js'] : []), ...parts.worker, ...parts.both, 'schema.js', 'worker.js'],
       page = [...core, ...parts.worker, ...parts.both, 'schema.js', 'gfx.js', ...parts.page],
       all = [...new Set([...engine, ...page, 'checks.json'])];
     let n = 0;
@@ -193,6 +198,10 @@
     for (const f of ['mesh.js', 'solver.js', 'schema.js', 'worker.js', 'gfx.js']) if (!source[f]) throw Error('A part of the program (' + f + ') did not load. Check the connection and reload.');
     for (const f of page) {
       if (!source[f]) continue;
+      if (desk) {
+        await desk.script(f);
+        continue;
+      }
       const s = document.createElement('script');
       s.textContent = source[f] + '\n//# sourceURL=' + f;
       document.head.append(s);
@@ -200,6 +209,7 @@
     // one broken add-on must not take the engine down, so each part runs on its own
     const code = engine.filter(f => source[f]).map(f => `try {\n${source[f]}\n} catch (e) { postMessage({ ev: 'part', name: ${JSON.stringify(f)}, error: String(e && e.message || e) }); }`);
     MR.schemaMerge && MR.schemaMerge();
+    if (desk) return engine; // it reads the files itself, in this order
     return URL.createObjectURL(new Blob([code.join('\n;\n')], { type: 'text/javascript' }));
   }
 
@@ -209,7 +219,7 @@
     n: 0,
     wait: new Map(),
     start(url) {
-      this.w = new Worker(url);
+      this.w = desk ? desk.engine(url) : new Worker(url);
       return new Promise((ok, no) => {
         this.w.onmessage = e => {
           const m = e.data;
@@ -218,6 +228,7 @@
             this.wait.delete(m.id);
             if (p) m.ok ? p[0](m.result) : p[1](Error(m.error));
           } else if (m.ev === 'ready') ok();
+          else if (m.ev === 'trouble') log('Something went wrong inside the engine: ' + m.error, 'err');
           else if (m.ev === 'part') log(`The add-on ${m.name} could not start: ${m.error}`, 'err');
           else hear(m);
         };
@@ -234,7 +245,7 @@
       const id = ++engine.n;
       engine.wait.set(id, [ok, no]);
       try {
-        engine.w.postMessage({ id, cmd, ...args }, transfer);
+        engine.w.postMessage({ id, cmd, args }, transfer); // args stay apart: some commands have an id of their own
       } catch (e) {
         engine.wait.delete(id);
         no(e);
@@ -279,7 +290,9 @@
     rakes: [], // line surfaces: {name, a, b, on}
     points: [], // point surfaces: {name, p, on}
     iso: { on: false, field: 'pressure', value: 0, color: 'velocity-magnitude' },
-    custom: []
+    custom: [],
+    stretch: false, // draw a long thin 2D flow taller than it is
+    axes: {} // limits set for the charts, by chart
   });
   const A = {
     name: 'Untitled',
@@ -343,27 +356,56 @@
       undo.at = t;
       return;
     }
-    undo.past.push(JSON.stringify(A.setup));
+    undo.past.push({ s: JSON.stringify(A.setup), what: called(path) });
     if (undo.past.length > 200) undo.past.shift();
     undo.next = [];
     undo.path = path;
     undo.at = t;
   }
-  function step(back) {
+  // what a change is called when it is taken back: a setting by its name, a group of them by its page
+  function called(path) {
+    const K = keys(path || ''),
+      zone = K.length > 1 && /^(bc|cells)$/.test(K[0]) ? ' on ' + K[1] : '',
+      f = safe(() => findField(K.join('.')));
+    if (f && f.label) return f.label + zone;
+    return zone ? 'Conditions' + zone : { copy: 'Copied Conditions', material: 'Material', ref: 'Reference Values', methods: 'Solution Methods', controls: 'Under-Relaxation Factors', monitors: 'Report Definitions', init: 'Initial Values', load: 'Loaded Settings' }[K[0]] || 'Settings';
+  }
+  async function step(back) {
     if (sk.on) return sk.step(back);
     const from = back ? undo.past : undo.next,
       to = back ? undo.next : undo.past;
     if (!from.length) return toast(back ? 'Nothing to undo.' : 'Nothing to redo.');
-    to.push(JSON.stringify(A.setup));
-    A.setup = MR.fitSetup(JSON.parse(from.pop()), A.geo);
+    const e = from.pop();
+    if (e.case || e.op) {
+      // over a change of mesh: the mesh is built again as it was
+      if (!(await mayDrop('Going back to the other mesh starts the solution over.', back ? 'Undo' : 'Redo'))) return void from.push(e);
+      echo(back ? 'undo' : 'redo');
+      const now = before(),
+        rest = to.slice();
+      if (e.case) await backTo(e.case);
+      else await meshOp({ ...e.op, undoing: true });
+      if (now && e.case) ((back ? undo.next : undo.past).push(...(back ? rest : []), { case: now, what: e.what }));
+      log(`${back ? 'Undid' : 'Redid'}: ${e.what}.`);
+      toast(`${back ? 'Undid' : 'Redid'}: ${e.what}.`, 2500);
+      return changed();
+    }
+    if (e.patch) {
+      echo('undo');
+      if (await call('unpatch')) log(`Undid: ${e.what}.`);
+      return refresh();
+    }
+    to.push({ s: JSON.stringify(A.setup), what: e.what });
+    A.setup = MR.fitSetup(JSON.parse(e.s), A.geo);
     if (MR.units) newUnits();
     undo.path = '';
     A.bad = {};
     echo(back ? 'undo' : 'redo');
+    log(`${back ? 'Undid' : 'Redid'}: ${e.what}.`);
+    toast(`${back ? 'Undid' : 'Redid'}: ${e.what}.`, 2500);
     applySoon();
     changed();
   }
-  const show4 = v => (Array.isArray(v) ? v.join(' ') : v === undefined ? '' : String(v));
+  const show4 = v => (Array.isArray(v) && !v.some(x => x && typeof x === 'object') ? v.join(' ') : v === undefined ? '' : v && typeof v === 'object' ? JSON.stringify(v) : String(v));
   // the one way a setting changes, whether by mouse, console, search or add-on
   function set(path, value, o = {}) {
     if (!A.setup) return;
@@ -377,10 +419,18 @@
     put(path, value);
     delete A.bad[path];
     delete badText[path];
+    // some choices fill in others: a material that can freeze brings its liquid and solid values with it
+    const own = K[0] === 'cells' ? MR.schema.cell : K[0] === 'bc' ? MR.schema.bc[(A.setup.bc[K[1]] || {}).type] || [] : MR.schema.panels.flatMap(p => p.fields || []),
+      at = K[0] === 'cells' || K[0] === 'bc' ? K.slice(2).join('.') : path,
+      fill = own.find(f => f.path === at && f.apply);
+    if (fill) safe(() => fill.apply(K[0] === 'cells' || K[0] === 'bc' ? A.setup[K[0]][K[1]] : A.setup, value));
     if (K[0] === 'ref') delete A.setup.ref.from;
     if (K[0] === 'material' && ['rho', 'mu', 'cp', 'kt', 'M', 'beta'].includes(K[1])) A.setup.material.name = 'Custom';
     if (o.echo !== false) echo(K[0] === 'bc' ? `boundary ${quote(K[1])} ${K.slice(2).join('.')} ${show4(value)}` : K[0] === 'cells' ? `cell-zone ${quote(K[1])} ${K.slice(2).join('.')} ${show4(value)}` : `set ${path} ${show4(value)}`);
     if (path === 'general.time' && value === 'transient' && A.setup.run.dt === MR.defaultSetup().run.dt) suggestStep();
+    if (path === 'general.time' && A.running) (log('The run was stopped, because Time changed.', 'warn'), stop());
+    if (path === 'general.time') suggestMomentum();
+    else if (K[0] === 'controls') delete A.setup.controls.auto;
     applySoon();
     changed(path);
   }
@@ -397,8 +447,41 @@
     if (z) z.type = type;
     if (o.echo !== false) echo(`boundary ${quote(zone)} type ${type}`);
     A.needInit = A.needInit || !A.solved;
+    // a set outflow starts from what leaves here now, so it matches what the inlets bring in
+    if (type === 'mass-flow-outlet' && b.mdot === 1)
+      call('report.surface', { zone, how: 'flow' })
+        .then(q => q < 0 && A.setup.bc[zone] === b && ((b.mdot = +(-q).toPrecision(6)), applySoon(), changed('bc')))
+        .catch(() => 0);
     applySoon();
     changed('bc');
+    if (type === 'axis' && A.geo.dim === 2 && !A.geo.axi && !scripted && !quiet)
+      act(ask('Make the Case Axisymmetric?', `${zone} is now an axis. An axis only works when the mesh is taken as half a section through something round.`, [['yes', 'Make Axisymmetric'], ['', 'Keep Planar']]).then(say => say && setSpace(true)));
+  }
+  // planar or axisymmetric. Shapes that offer both are built again; any other 2D mesh is read the other way
+  async function setSpace(axi, say = true) {
+    if (is3()) throw Error('Only a 2D mesh can be axisymmetric.');
+    if (!!A.geo.axi === axi || !(await mayDrop('Changing this starts the solution over.', axi ? 'Make Axisymmetric' : 'Make Planar'))) return;
+    if (say) echo('mesh space ' + (axi ? 'axisymmetric' : 'planar'));
+    const t = A.recipe && A.recipe.template && templateOf(A.recipe.template),
+      round = q => /axisym/.test(q),
+      p = t && t.params.find(q => q.opts && q.opts.some(round)),
+      zones = Object.keys(A.setup.bc);
+    if (p) await buildMesh({ ...A.recipe, params: { ...A.recipe.params, [p.k]: p.opts.find(q => round(q) === axi) } }, { keep: true });
+    else {
+      const g = await meshOp({ op: 'space', axi }, '', (s, g) => {
+        for (const z of axi ? g.flat : zones.filter(z => s.bc[z].type === 'axis')) s.bc[z] = MR.defaultBC(axi ? 'axis' : 'symmetry', z);
+      });
+      if (axi) log(g.flat.length ? `On the axis: ${g.flat.join(', ')}.` : 'No boundary lies on y = 0, so the shape is hollow around the axis.');
+    }
+  }
+  // time steps settle best with momentum near its full update. Steady runs get the usual value back, and a value someone set stays
+  function suggestMomentum(say = true) {
+    const c = A.setup.controls,
+      usual = MR.defaultSetup().controls.u;
+    if (transient() && c.u === usual) Object.assign(c, { u: 0.9, auto: true });
+    else if (!transient() && c.auto && c.u === 0.9) ((c.u = usual), delete c.auto);
+    else return;
+    if (say) log(`The under-relaxation factor for momentum is now ${c.u}, the usual value for ${transient() ? 'transient' : 'steady'} runs.`);
   }
   // first guess for a time step: a fiftieth of the time to cross the domain
   function suggestStep() {
@@ -439,10 +522,8 @@
         applyNow.sent = sent;
         A.setupError = null;
         if (r.warning) log(r.warning + '.', 'warn');
-        if (r.stale) {
-          A.needInit = true;
-          log('That change needs a fresh start. The next run will initialize first.', 'warn');
-        }
+        if (r.stale && !A.stale) log('The solution was computed with another density law. Calculate will ask whether to carry on from it or start over.', 'warn');
+        A.stale = !!r.stale;
         emit('setup', A.setup);
         if (!A.running) refresh();
       } catch (e) {
@@ -462,9 +543,84 @@
     autosave();
   }
   const autosave = later(() => {
-    if (!touched || !A.setup || !A.recipe || A.recipe.import) return; // an imported mesh is too big to keep here
-    store.set('last', { ...caseState(), at: Date.now() });
+    if (desk) return desk.changed();
+    if (!touched || !A.setup || !A.recipe) return;
+    keepCase();
   }, 900);
+  /* The case stays in this browser, with its mesh where that cannot be built again and the results of the last run, so a reload loses nothing.
+     Three records in the browser's database: case, mesh and results; each names the mesh it belongs to. Without a database, only the settings are kept. */
+  const shelf = {
+    has: '', // the run these results are from
+    mesh: '',
+    off: false,
+    db() {
+      return (this.p = this.p || new Promise((ok, no) => {
+        const r = indexedDB.open('millrace', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('last');
+        r.onsuccess = () => ok(r.result);
+        r.onerror = r.onblocked = () => no(r.error || Error('blocked'));
+      }));
+    },
+    async do(mode, fn) {
+      const d = await this.db();
+      return new Promise((ok, no) => {
+        const t = d.transaction('last', mode),
+          out = fn(t.objectStore('last'));
+        t.oncomplete = () => ok(out);
+        t.onerror = t.onabort = () => no(t.error || Error('not stored'));
+      });
+    },
+    async read() {
+      const got = {};
+      await this.do('readonly', s => ['case', 'mesh', 'results'].forEach(k => ((q => (q.onsuccess = () => (got[k] = q.result)))(s.get(k)))));
+      return got;
+    }
+  };
+  const stamp = () => [A.meshKey, A.iter, A.time].join(':'),
+    ownMesh = () => !!(A.recipe.import || A.recipe.stl || A.recipe.changed || A.slow),
+    light = () => ({ ...caseState(), at: Date.now(), key: A.meshKey, mine: A.mine, clean: signed() === A.clean, solved: A.solved, iter: A.iter, time: A.time });
+  let keeping = Promise.resolve();
+  const keepCase = results => (keeping = keeping.then(() => keepNow(results)));
+  async function keepNow(results) {
+    if (MR.desk || !A.setup || !A.recipe || !A.geo) return;
+    const now = light(),
+      key = A.meshKey,
+      pages = {};
+    for (const x of MR.pageExt || []) {
+      const d = x.save && safe(() => x.save());
+      if (d) pages[x.id] = d;
+    }
+    try {
+      if (shelf.off) throw Error('off');
+      if (ownMesh() && shelf.mesh !== key) {
+        const mesh = await call('mesh.dump');
+        if (key !== A.meshKey) return; // another mesh meanwhile
+        await shelf.do('readwrite', s => s.put({ key, mesh }, 'mesh'));
+        shelf.mesh = key;
+      }
+      await shelf.do('readwrite', s => s.put(JSON.parse(JSON.stringify({ ...now, pages })), 'case'));
+      if (results && A.solved && stamp() !== shelf.has) {
+        const at = stamp(),
+          state = await call('state');
+        if (key !== A.meshKey) return;
+        await shelf.do('readwrite', s => s.put({ key, at, state, trace: { x: trace.x.slice(), t: trace.t.slice(), res: clone(trace.res), mon: clone(trace.mon) } }, 'results'));
+        shelf.has = at;
+      }
+      return true;
+    } catch (e) {
+      // no database here, or it is full: at least the settings
+      if (/^(SecurityError|InvalidStateError|UnknownError)$/.test(e.name)) shelf.off = true;
+      if (results && !shelf.told) {
+        shelf.told = true;
+        log(`These results ${e.name === 'QuotaExceededError' ? 'are too large for this browser to keep' : 'could not be kept in this browser'}. Write Case and Data under File saves them.`, 'warn');
+      }
+      store.set('last', now);
+      return false;
+    }
+  }
+  // results that a reload would lose
+  const atRisk = () => !MR.desk && A.mine && (A.running || (A.solved && shelf.has !== stamp()));
+  const OURS = ['Rillwork', 'Millrace']; // the second is the name this program had at first
   const caseState = () => ({ app: 'Rillwork', version: 1, name: A.name, recipe: A.recipe, setup: A.setup, view: A.view, sel: A.sel });
 
   /* ---------- meshes ---------- */
@@ -480,18 +636,25 @@
     } catch (e) {
       log(e.message, 'err');
       toast(e.message);
+      e.told = true;
       throw e;
     } finally {
       busy('');
     }
   }
   const templateOf = id => (MR.templates || []).find(t => t.id === id);
+  const NEW_SHAPE = 'A new shape starts a new case with its own settings.',
+    NEW_MESH = 'A new mesh keeps your settings and starts the solution over.';
   // recipe: {template, params, sketch, file, ops}. keep: hold on to the settings of boundaries that still exist
   async function buildMesh(recipe, o = {}) {
     const t = templateOf(recipe.template);
     if (!t) throw Error('There is no shape called "' + recipe.template + '".');
+    const wrong = shapeError(t, { ...MR.defaults(recipe.template), ...recipe.params }) || (t.sketch && recipe.sketch ? sketchError(recipe.sketch) : '');
+    if (wrong) throw Error(wrong);
     if (A.running) await stop();
-    const t0 = performance.now();
+    const t0 = performance.now(),
+      was = o.undo === false ? null : before();
+    if (t.stl && !recipe.file) recipe.file = A.partFile;
     return guarded('Building the mesh…', async () => {
       const extra = t.sketch ? recipe.sketch : t.stl ? recipe.file : recipe.extra;
       let g = await call('mesh.build', { template: recipe.template, params: recipe.params || {}, extra });
@@ -504,28 +667,68 @@
       A.recipe = { template: recipe.template, params: { ...MR.defaults(recipe.template), ...recipe.params }, ops: recipe.ops || [] };
       if (recipe.sketch) A.recipe.sketch = clone(recipe.sketch);
       if (recipe.extra) A.recipe.extra = recipe.extra;
-      if (t.stl) A.recipe.stl = recipe.fileName || (A.recipe && A.recipe.stl) || 'part.stl';
+      if (t.stl) ((A.recipe.stl = recipe.fileName || (was && was.recipe.stl) || 'part.stl'), (A.partFile = recipe.file));
+      // the directions picked for a part in a stream are those of drag and lift
+      const q = A.recipe.params,
+        q0 = (was && o.keep && was.recipe.params) || {},
+        ways1 = q.dir && q.upAxis && q.flow !== 'inside' && (q.dir !== q0.dir || q.upAxis !== q0.upAxis) ? { along: q.dir, up: '+' + q.upAxis } : null;
+      if (ways1 && !o.setup) o = { ...o, ways: ways1 };
+      A.slow = performance.now() - t0 > 1500; // quicker to keep than to build again
       await adopt(g, o);
-      log(`Built ${t.name.toLowerCase()}: ${plural(g.nc, 'cell')}, ${plural(g.zones.length, 'boundary', 'boundaries')}, in ${fmt((performance.now() - t0) / 1000, 2)} s.`, 'ok');
+      if (was) undo.past.push({ case: was, what: o.keep ? 'New Mesh Settings' : 'New Shape' });
+      log(`Built ${t.name}: ${plural(g.nc, 'cell')}, ${plural(g.zones.length, 'boundary', 'boundaries')}, in ${fmt((performance.now() - t0) / 1000, 2)} s.`, 'ok');
       return g;
     });
+  }
+  // walls have no speed, so a new 3D case would be one dark color: show a cut through the middle of it and see-through walls
+  function lookInside() {
+    const b = A.geo.bounds,
+      body = A.geo.zones.find(z => /^(body|part|car|wing|sphere|cylinder|box|building|cube)/i.test(z.name)),
+      n = MR.forceWays(A.setup.ref, 3, 0).side.map(Math.abs),
+      mid = z => {
+        const X = A.geo.pos,
+          lo = b.hi.slice(),
+          hi = b.lo.slice();
+        for (const i of z.tri) for (let k = 0; k < 3; k++) ((lo[k] = Math.min(lo[k], X[3 * i + k])), (hi[k] = Math.max(hi[k], X[3 * i + k])));
+        return lo.map((v, k) => (v + hi[k]) / 2);
+      },
+      size = b.hi.map((v, k) => v - b.lo[k]),
+      at = body ? mid(body) : b.lo.map((v, k) => v + size[k] / 2),
+      // half models: stay just inside the mirror plane
+      in1 = at.map((v, k) => clamp(v, b.lo[k] + 0.002 * size[k], b.hi[k] - 0.002 * size[k]));
+    Object.assign(A.view, { planes: [{ on: true, name: 'plane-1', origin: in1.map(v => +v.toPrecision(6)), normal: n }], opacity: body ? 0.35 : 0.25 });
+  }
+  // the case as it stands, if its mesh can be built again: what undo needs to go back over a change of mesh
+  function before() {
+    const r = A.recipe;
+    if (!A.setup || !r || !r.template || (r.template === 'stl' && !A.partFile) || (MR.study && MR.study.running)) return null;
+    return { recipe: { ...r, ops: (r.ops || []).slice() }, file: A.partFile, name: A.name, setup: JSON.stringify(A.setup), view: clone(A.view), past: undo.past.slice(-20) };
+  }
+  async function backTo(c) {
+    await buildMesh({ ...c.recipe, file: c.file, fileName: c.recipe.stl }, { setup: s => Object.assign(s, JSON.parse(c.setup)), view: c.view, undo: false });
+    A.name = c.name;
+    undo.past = c.past;
   }
   // take a new mesh into the case
   async function adopt(g, o = {}) {
     if (g.warning) log(g.warning, 'warn');
+    for (const n of g.notes || []) log(n, 'warn');
     const same = A.geo && A.geo.dim === g.dim && o.keep;
     A.geo = g;
     const units = A.setup ? unitsOf(A.setup) : store.get('units') || {};
     A.setup = o.keep && A.setup ? MR.fitSetup(A.setup, g) : MR.newSetup(g);
     Object.assign(A.setup.general, units);
-    for (const z of g.zones) z.type = A.setup.bc[z.name].type;
     if (o.setup) o.setup(A.setup);
+    if (o.ways) Object.assign(A.setup.ref, o.ways);
+    for (const z of g.zones) z.type = (A.setup.bc[z.name] || z).type;
     A.setup = MR.fitSetup(A.setup, g);
     if (MR.units) MR.units.fromSetup(A.setup.general);
     if (!o.keep) {
       undo.past = [];
       undo.next = [];
       A.view = { ...newView(), ...(o.view || {}) };
+      const v = A.view;
+      if (g.dim === 3 && (!o.view || (o.fresh && !v.planes.length && !v.lines.on && !v.iso.on && v.opacity === 1 && /velocity/.test(v.field)))) lookInside();
       if (!o.setup && !A.setup.monitors.length) guessMonitors();
     } else {
       const names = g.zones.map(z => z.name);
@@ -536,28 +739,36 @@
     A.bad = {};
     A.setupError = null;
     applyNow.sent = null;
-    A.solved = false;
+    A.solved = A.mine = A.stale = false;
     A.needInit = true;
     A.iter = A.time = 0;
     clearTrace();
     sk.leave();
     A.draft = null;
+    A.meshKey = Date.now().toString(36) + Math.random().toString(36).slice(2, 6); // which mesh the kept results belong to
+    if (!o.keep) go('graphics'); // the picture is fitted while it can be seen
     if (V) {
       V.setGeo(g, { keepView: same });
-      V.set({ zones: zonesShown(), mesh: A.view.mesh, outline: A.view.outline });
+      V.set({ zones: zonesShown(), mesh: A.view.mesh, outline: A.view.outline, stretch: tall() });
     }
+    drawTools();
     await applyNow();
     await initCase({ quiet: true });
     emit('mesh', g);
     changed();
   }
   // ops that change the current mesh (mark, periodic, scale) are kept so the case can be rebuilt
-  async function meshOp(op, text) {
+  async function meshOp(op, text, setup) {
     if (A.running) await stop();
+    const was = before(),
+      back = !was && op.op === 'scale' ? { op: 'scale', k: 1 / op.k } : null, // a mesh from a file
+      name = { mark: 'Marked Region', periodic: 'Periodic Zones', scale: 'Scale', space: '2D Space', zonetype: 'Cell Zone Type' }[op.op] || 'Mesh Change';
     return guarded(text || 'Changing the mesh…', async () => {
       const g = await call('mesh.' + op.op, op);
-      if (A.recipe && A.recipe.ops) A.recipe.ops.push(op);
-      await adopt(g, { keep: true });
+      if (A.recipe && A.recipe.ops) A.recipe.ops = [...A.recipe.ops, op];
+      else if (A.recipe) A.recipe.changed = true;
+      await adopt(g, { keep: true, setup: setup && (s => setup(s, g)) });
+      if (was || (back && !op.undoing)) undo.past.push(was ? { case: was, what: name } : { op: back, what: name });
       if (op.op === 'mark') log(`Marked ${plural(g.marked, 'cell')} as "${op.name}".`, 'ok');
       return g;
     });
@@ -587,6 +798,42 @@
       ];
   }
 
+  /* ---------- results and settings that are not in a file yet are never dropped without a question ---------- */
+  let scripted = 0; // a script is running: its lines are followed as they stand
+  const signed = () => JSON.stringify([A.recipe && A.recipe.params, A.setup]);
+  // the case is now as it is in its file, or fresh
+  const settled = () => ((A.mine = false), (A.clean = signed()));
+  // a question in a small window. choices: [[id, label], ...], the first is the main one. Gives the id, or null when it is closed
+  function ask(title, text, choices) {
+    return new Promise(done => {
+      const d = $('#sheet');
+      let said = null;
+      openSheet(title, [h('p', {}, text), h('div.btns.ask', {}, ...choices.map(([id, label], i) => h('button.btn' + (i ? '' : '.main'), { onclick: () => ((said = id), d.close()) }, label)))], { small: true });
+      const end = () => {
+        if (d.open) return; // the news of an earlier window closing
+        d.removeEventListener('close', end);
+        done(said);
+      };
+      d.addEventListener('close', end);
+      d.querySelector('.ask .main').focus();
+    });
+  }
+  // happens: what is about to happen, as a sentence. all: a different case is coming, so changed settings count too
+  async function mayDrop(happens, yes, all) {
+    const results = A.solved && A.mine;
+    if (scripted || (!results && !(all && A.clean && signed() !== A.clean))) return true;
+    const say = await ask(
+      results ? 'Results Not Saved' : 'Settings Not Saved',
+      `${results ? `The solution you have (${transient() ? U.text(A.time, 's') + ' of flow time' : plural(A.iter, 'iteration')})` : 'What you set up in this case'} is not in a file yet. ${happens}`,
+      [['go', yes], ['save', 'Write Case and Data First'], ['', 'Cancel']]
+    );
+    return say === 'go' || (say === 'save' && !!(await saveCase()));
+  }
+  // before another case takes the place of this one
+  const leave = (happens, yes) => (MR.desk ? MR.desk.leave() : mayDrop(happens, yes, true));
+  const startOver = async () => (await mayDrop('Initializing replaces it with a first guess.', 'Initialize')) && initCase();
+  const changeMesh = async op => (await mayDrop('Changing the mesh starts the solution over.', 'Change the Mesh')) && meshOp(op);
+
   /* ---------- start and run ---------- */
   function clearTrace() {
     trace.x = [];
@@ -614,41 +861,82 @@
     if (!o.quiet) echo('initialize');
     await applyNow();
     if (A.setupError) throw Error(A.setupError);
-    await call('init', { options: o.options || initOptions() });
+    const began = await call('init', { options: o.options || initOptions() });
+    if (began.note && !o.quiet) log(began.note, 'warn');
     A.needInit = false;
-    A.solved = false;
+    A.solved = A.mine = A.stale = false;
     A.iter = A.time = 0;
+    undo.past = undo.past.filter(e => !e.patch);
     clearTrace();
-    if (!o.quiet) log(`Initialized: ${{ hybrid: 'hybrid initialization', values: 'standard initialization', expr: 'initial values from formulas', inlet: 'inlet values everywhere', saved: 'the saved flow of this example' }[A.setup.init.mode] || A.setup.init.mode}.`, 'ok');
+    if (!o.quiet) log(`Initialized: ${{ hybrid: 'hybrid initialization', values: 'standard initialization', expr: 'initial values from formulas', inlet: 'inlet values everywhere', previous: 'from the last result', saved: 'the saved flow of this example' }[A.setup.init.mode] || A.setup.init.mode}.`, 'ok');
     await refresh();
     drawRunbar();
     drawOutline();
     drawStatus();
   }
   let finish = null;
+  // the second half of a double click does not stop what the first half started
+  const calc = () => (A.running ? performance.now() - A.runStart > 600 && act(stop()) : act(run()));
+  let starting = false; // between asking for a run and the engine taking it on
   async function run(o = {}) {
-    if (A.running) return { why: 'busy' };
+    if (A.running || starting) return { why: 'busy' };
+    starting = true;
+    try {
+      return await begin(o);
+    } finally {
+      starting = false;
+    }
+  }
+  async function begin(o) {
     if (!A.geo) throw Error('Build a mesh first.');
     if (sk.on) throw Error('Build the mesh from your sketch first.');
     await applyNow();
     if (A.setupError) throw Error(A.setupError);
+    const d = A.draft;
+    if (d && !o.auto && !o.addon && !scripted && A.recipe && !(d.template === 'stl' && !d.file) && (d.template !== A.recipe.template || changedShape())) {
+      const say = await ask('The Mesh Is Not the Shape on the Page', `The page shows ${(templateOf(d.template) || {}).name || 'a shape'} with settings that have not been built. The mesh on screen is still ${A.name}.`, [['old', 'Calculate on This Mesh'], ['', 'Go Back']]);
+      if (!say) return { why: 'canceled' };
+      A.draft = null;
+      if (A.sel === 'mesh') drawPanel(true, '#');
+    }
     const stopper = blockers()[0];
     if (stopper) {
       select(stopper.go);
       throw Error(stopper.text);
     }
     if (A.needInit) await initCase({ quiet: true });
+    else if (A.stale && A.solved && !scripted && !o.auto) {
+      const say = await ask(
+        'Carry On or Start Over?',
+        `The solution you have was computed with ${energyOn() && A.setup.material.density === 'ideal-gas' ? 'another density law. The density now follows the ideal gas law' : 'the ideal gas law. The density now follows another law'}. The calculation can carry on from it, or start from a fresh first guess.`,
+        [['on', 'Carry On'], ['over', 'Start Over'], ['', 'Cancel']]
+      );
+      if (!say) return { why: 'canceled' };
+      if (say === 'over') await initCase({ quiet: true });
+    }
+    A.stale = false;
+    undo.past = undo.past.filter(e => !e.patch);
     const tr = transient(),
       n = Math.max(1, Math.round((tr ? o.steps : o.iters) || o.n || (tr ? A.setup.run.steps : A.setup.run.iter)));
     if (o.echo !== false) echo('calculate ' + n);
+    if (desk && !o.auto) desk.mine();
     caseNote = null;
     A.running = true;
+    if (!o.auto) touched = true;
+    A.mine = A.mine || !o.auto; // results of an example's own first run are not worth a question
     A.runStart = performance.now();
+    A.began = Date.now();
     A.runTotal = n;
     A.runDone = 0;
     document.body.classList.add('running');
     drawRunbar();
     drawStatus();
+    announce('Calculating.');
+    if (/^(run|residuals)$/.test(A.sel)) drawPanel(true);
+    // the first run someone starts shows the residuals next to the picture, unless they said otherwise before
+    if (!o.auto && !o.addon && !A.sideShown && store.get('split') === null && !A.split && A.tab !== 'plot') ((A.sideShown = true), beside(true, false));
+    tape.box = null;
+    tape.n = 0;
     const ended = new Promise(r => (finish = r));
     try {
       await call('run', tr ? { steps: n, inner: o.inner, dt: o.dt } : { iters: n });
@@ -658,6 +946,7 @@
       drawRunbar();
       throw e;
     }
+    starting = false;
     return ended;
   }
   async function stop() {
@@ -669,6 +958,8 @@
     call('stop');
     await p;
   }
+  const keepSoon = later(() => !A.running && keepCase(true), 400);
+  setInterval(() => A.running && A.mine && Date.now() - (keepSoon.at || A.began) > 3e5 && ((keepSoon.at = Date.now()), keepCase(true)), 2e4); // and every five minutes of a long run
   // events the engine sends on its own
   function hear(m) {
     if (m.ev === 'progress') {
@@ -693,6 +984,7 @@
       A.solved = true;
       drawStatus();
       drawCharts();
+      printRun(m);
       live();
       emit('progress', m);
     } else if (m.ev === 'done') {
@@ -704,9 +996,15 @@
         log(m.error, 'err');
         toast(m.error, 7000);
         A.needInit = true;
-      } else if (m.why === 'converged') log(`Solution converged after ${what}, in ${fmt(secs, 3)} s.`, 'ok');
+      } else if (m.why === 'converged' && still()) log(`Converged after ${what}, but nothing moves.${still().replace(/^[^.]*\./, '')}`, 'warn');
+      else if (m.why === 'converged' && m.by === 'reports') log(`Stopped after ${what}, in ${fmt(secs, 3)} s: every report has stayed within ${fmt(A.setup.conv.within || 0.1)}% over the last ${fmt(A.setup.conv.window || 100)} iterations.`, 'ok');
+      else if (m.why === 'converged') log(`Solution converged after ${what}, in ${fmt(secs, 3)} s.`, 'ok');
       else if (m.why === 'stopped') log(`Stopped after ${what}.`);
-      else log(m.transient ? `Calculation complete: ${what} in ${fmt(secs, 3)} s, flow time ${U.text(m.time, 's')}.` : `Calculation complete: ${what} in ${fmt(secs, 3)} s${A.setup.conv.on ? ', without meeting every convergence criterion' : ''}.`, 'ok');
+      else if (m.transient) log(`Calculation complete: ${what} in ${fmt(secs, 3)} s, flow time ${U.text(m.time, 's')}.`, 'ok');
+      else {
+        const more = A.setup.conv.on ? standing() : '';
+        log(more ? `Not converged yet after ${what} in ${fmt(secs, 3)} s.${more}` : `Calculation complete: ${what} in ${fmt(secs, 3)} s.`, more ? 'warn' : 'ok');
+      }
       for (const [k, v] of lastMonitors()) log(`${k}: ${v}`);
       drawRunbar();
       drawOutline();
@@ -715,20 +1013,26 @@
       drawPanel(true);
       refresh();
       emit('done', m);
+      if (m.why === 'error') A.mine = false; // nothing worth keeping
+      else if (A.mine) keepSoon();
       const f = finish;
+      announce(m.why === 'converged' ? 'Solution converged.' : m.why === 'error' ? 'The run stopped with an error.' : 'The run ended.');
       finish = null;
       if (f) f({ why: m.why, error: m.error });
+    } else if (m.ev === 'log') {
+      log(m.text);
     } else if (m.ev === 'mesh') {
       // an add-on replaced the mesh and carried the solution over
       const keep = A.view,
         s = A.setup;
       A.geo = m.geo;
       A.setup = MR.fitSetup(s, m.geo);
+      if (A.recipe) A.recipe = { ...A.recipe, changed: true }; // building the shape again would not give this mesh, so a case file has to hold it
       for (const z of m.geo.zones) z.type = A.setup.bc[z.name].type;
       A.view = keep;
       if (V) {
         V.setGeo(m.geo, { keepView: true });
-        V.set({ zones: zonesShown(), mesh: A.view.mesh, outline: A.view.outline });
+        V.set({ zones: zonesShown(), mesh: A.view.mesh, outline: A.view.outline, stretch: tall() });
       }
       if (!m.keep) A.needInit = true;
       refresh();
@@ -736,13 +1040,111 @@
       emit('mesh', m.geo);
     } else emit(m.ev, m);
   }
+  // the run in the console, a line for each iteration or time step: residuals, then report values. A heading comes back every 20 lines
+  const tape = { box: null, n: 0 };
+  function printRun(m) {
+    if (mute || A.setup.conv.print === false) return;
+    const log1 = $('#log'),
+      tr = m.transient,
+      every = Math.max(1, Math.round(+A.setup.run.every || 1)),
+      R = resKeys(),
+      M = A.setup.monitors.filter(q => trace.mon[q.id]),
+      cut = s => (s.length > 20 ? s.slice(0, 19) + '…' : s),
+      heads = [tr ? 'Time Step' : 'Iteration', ...(tr ? ['Flow Time'] : []), ...R.map(k => (RES[k] ? RES[k][0] : k)), ...M.map(q => cut(q.name))],
+      wide = heads.map(t => Math.max(t.length, 9) + 2),
+      line = L => L.map((t, i) => t.padStart(wide[i])).join('') + '\n',
+      stick = log1.scrollHeight - log1.scrollTop - log1.clientHeight < 40;
+    for (const s of m.samples) {
+      const at = tr ? s.step : s.iter;
+      if (at % every) continue;
+      if (!tape.box || tape.box !== log1.lastElementChild) {
+        // something was said in between: go on below it
+        if (tape.box) while (tape.box.childNodes.length > 200) tape.box.firstChild.remove();
+        log1.append((tape.box = h('div.its', { 'aria-live': 'off' })));
+        tape.n = 0;
+      }
+      if (tape.n++ % 20 === 0) tape.box.append(h('b', {}, line(heads)));
+      tape.box.append(
+        line([String(at), ...(tr ? [U.text(s.time, 's', 4)] : []), ...R.map(k => (s.res[k] === undefined || !isFinite(s.res[k]) ? '' : (+s.res[k]).toExponential(3))), ...M.map(q => (isFinite(s.mon[q.id]) ? fmt(U.to(monitorUnit(q))(s.mon[q.id]), 5) : ''))])
+      );
+    }
+    if (tape.box) while (tape.box.childNodes.length > 1000) tape.box.firstChild.remove();
+    if (stick) log1.scrollTop = log1.scrollHeight;
+  }
   const lastMonitors = () =>
     A.setup.monitors
       .filter(m => trace.mon[m.id] && trace.mon[m.id].length)
       .map(m => [m.name, U.text(trace.mon[m.id][trace.mon[m.id].length - 1], monitorUnit(m), 5)]);
-  const monitorUnit = m => (m.kind === 'coef' || m.kind === 'moment' ? '' : m.kind === 'force' ? 'N' : m.kind === 'flow' ? 'kg/s' : (fieldInfo(m.field) || {}).unit || '');
+  const monitorUnit = m => (m.kind === 'coef' || m.kind === 'moment' ? '' : m.kind === 'force' ? 'N' : m.kind === 'flow' ? 'kg/s' : m.kind === 'vflow' ? 'm³/s' : (fieldInfo(m.field) || {}).unit || '');
 
   /* ---------- things worth pointing out ---------- */
+  const zero = v => v === undefined || v === '' || (isNum(v) && !+v),
+    big = v => (+v.toPrecision(2)).toLocaleString('en-US');
+  // why nothing would move in this case, or null when something drives the flow
+  function still() {
+    const s = A.setup,
+      on = q => q && q.on;
+    if (!s || !A.geo || on(s.motion) || on(s.vof) || s.init.mode === 'expr' || s.init.mode === 'saved') return null;
+    if (s.init.mode === 'values' && ['u', 'v', 'w'].some(k => !zero(s.init[k])) && transient()) return null;
+    if (s.general.gravity.some(v => +v) && (s.material.density !== 'constant' || (s.species && s.species.on))) return null;
+    if (Object.values(s.jumps || {}).some(d => d && d.on !== false)) return null;
+    if (Object.values(s.cells).some(c => ['fx', 'fy', 'fz', 'omega'].some(k => !zero(c[k])))) return null;
+    const P = [];
+    for (const b of Object.values(s.bc)) {
+      if (/fan|mass-flow|far-field/.test(b.type)) return null;
+      if (b.type === 'velocity-inlet' && !(b.mode === 'components' ? ['u', 'v', 'w'].every(k => zero(b[k])) : zero(b.U))) return null;
+      if (b.type === 'wall' && ((b.motion === 'moving' && ['u', 'v', 'w'].some(k => !zero(b[k]))) || (b.motion === 'rotating' && !zero(b.omega)))) return null;
+      if (/pressure|vent/.test(b.type)) P.push(zero(b.p0 !== undefined && b.type !== 'pressure-outlet' ? b.p0 : b.p) ? 0 : String(b.p0 !== undefined && b.type !== 'pressure-outlet' ? b.p0 : b.p));
+    }
+    if (new Set(P).size > 1 || P.some(v => v !== 0 && !isNum(v))) return null; // openings at different pressures
+    return 'Nothing here makes the fluid move. Give an inlet a speed, let a wall move or spin, set a zone rotating, or add gravity with a density that varies.';
+  }
+  // the size of a boundary in each direction, from its picture
+  function spread(z) {
+    const X = A.geo.pos,
+      I = z.edge && z.edge.length ? z.edge : z.tri,
+      lo = [1e300, 1e300, 1e300],
+      hi = [-1e300, -1e300, -1e300];
+    for (const i of I || []) for (let k = 0; k < 3; k++) ((lo[k] = Math.min(lo[k], X[3 * i + k])), (hi[k] = Math.max(hi[k], X[3 * i + k])));
+    return hi.map((v, k) => v - lo[k]);
+  }
+  // a rough Reynolds number: on the body in the stream if there is one, otherwise on the narrow side of the inlet
+  function reynolds() {
+    const s = A.setup,
+      Z = A.geo.zones;
+    let U = 0,
+      L = 0;
+    for (const z of Z) {
+      const b = s.bc[z.name];
+      if (!b || b.type !== 'velocity-inlet') continue;
+      const u = b.mode === 'components' ? Math.hypot(...['u', 'v', 'w'].map(k => (isNum(b[k]) ? +b[k] : 0))) : isNum(b.U) ? Math.abs(+b.U) : 0,
+        d = spread(z).filter(v => v > 1e-9);
+      if (u > U && d.length) ((U = u), (L = Math.min(...d) * (A.geo.axi ? 2 : 1)));
+    }
+    if (!(U > 0) || !isNum(s.material.mu) || !(+s.material.mu > 0)) return null;
+    const body = Z.filter(z => /^(body|airfoil|part|car|wing|foil|cylinder|sphere|box|building|blade)/i.test(z.name) && s.bc[z.name] && s.bc[z.name].type === 'wall')[0];
+    if (body) L = Math.max(...spread(body));
+    return { n: (+s.material.rho * U * L) / +s.material.mu, body: !!body };
+  }
+  // how a steady run that used up its iterations stands, and what to do next
+  function standing() {
+    const c = A.setup.conv,
+      goal = k => (k === 'cont' ? c.cont : /^[uvw]$/.test(k) ? c.u : k === 'T' ? c.T : k === 's' ? c.s : c.turb),
+      late = resKeys()
+        .map(k => ({ k, v: trace.res[k][trace.res[k].length - 1], goal: goal(k) }))
+        .filter(q => q.goal > 0 && q.v > q.goal)
+        .sort((a, b) => b.v / b.goal - a.v / a.goal)[0];
+    if (!late) return '';
+    const a = trace.res[late.k],
+      n = a.length,
+      mid = L => L.slice().sort((x, y) => x - y)[L.length >> 1],
+      flat1 = n > 120 && mid(a.slice(-40)) > 0.75 * mid(a.slice(-100, -60)),
+      hint = issues().find(i => /turbulent, but|inside out/.test(i.text));
+    return (
+      ` ${RES[late.k] ? RES[late.k][0] : late.k} is at ${late.v.toExponential(1)} and should fall below ${late.goal.toExponential(0)}. ` +
+      (hint ? hint.text : flat1 ? 'It has stopped falling: check that your report values are steady, or try First Order Upwind, a finer mesh, or a transient run if the flow swings.' : 'It is still falling, so press Calculate to go on.')
+    );
+  }
   function issues() {
     const s = A.setup,
       out = [];
@@ -750,24 +1152,30 @@
     const add = (go, text, block) => out.push({ go, text, block });
     const types = Object.values(s.bc).map(b => b.type),
       has = t => types.includes(t);
+    if (A.draft && !sk.on && A.recipe && A.recipe.template === A.draft.template) add('mesh', 'The shape settings have changed since this mesh was built. Rebuild the mesh to use them.');
     if (A.geo.quality.bad) add('mesh', plural(A.geo.quality.bad, 'cell is', 'cells are') + ' inside out. Change the mesh settings and rebuild.', true);
-    if ((has('velocity-inlet') || has('mass-flow-inlet')) && !has('pressure-outlet') && !has('outflow') && !has('far-field') && !has('pressure-inlet')) add('bcs', 'Fluid enters but has no way out. Make one boundary a pressure outlet.', true);
+    if ((has('velocity-inlet') || has('mass-flow-inlet')) && !types.some(t => /outlet|outflow|far-field|pressure-inlet|vent|fan/.test(t))) add('bcs', 'Fluid enters but has no way out. Make one boundary a pressure outlet.', true);
     if (has('outflow') && (has('pressure-outlet') || has('pressure-inlet'))) add('bcs', 'Outflow cannot be combined with pressure boundaries. Change it to a pressure outlet.', true);
     if (has('far-field') && s.material.density !== 'ideal-gas') add('material', 'A pressure far-field boundary needs the density set to Ideal Gas under Materials.', true);
-    if (has('axis') && !A.geo.axi) add('bcs', 'An axis boundary only works on an axisymmetric mesh.', true);
+    if (has('axis') && !A.geo.axi) add('general', 'An axis boundary needs 2D Space set to Axisymmetric.', true);
     if (s.models.visc === 'les' && s.general.time !== 'transient') add('general', 'Large eddy simulation needs a transient run.');
     if (s.models.visc === 'les' && A.geo.dim === 2) add('models', 'Large eddies are three-dimensional. Extrude the mesh to 3D for a meaningful result.');
+    const quietNow = still(),
+      Re = quietNow ? 0 : reynolds();
+    if (quietNow) add('bcs', quietNow);
+    if (Re && s.models.visc === 'laminar' && Re.n > (Re.body ? 2e4 : 4000)) add('models', `The Reynolds number is about ${big(Re.n)}, where this flow is normally turbulent, but the model is Laminar. SST k-omega suits most cases; a laminar run may never settle.`);
+    if (Re && !/^(laminar|inviscid)$/.test(s.models.visc) && Re.n < 1000) add('models', `The Reynolds number is about ${big(Re.n)}. That is laminar, so a turbulence model adds mixing that is not there.`);
     if (s.general.gravity.some(v => +v) && s.material.density === 'constant' && !s.vof) add('general', 'Gravity has no effect while the density is constant.');
     if (!(s.ref.U > 0)) add('ref', 'The reference velocity is zero, so coefficients cannot be computed.');
     if (A.courant > 20 && transient()) add('run', `The Courant number is ${fmt(A.courant, 2)}. A smaller time step size would follow the flow better.`);
     if (A.setupError) add(A.badGo || 'run', A.setupError, true);
     for (const p in A.bad) {
       const K = keys(p);
-      add(K[0] === 'bc' ? 'bc:' + K[1] : K[0] === 'cells' ? 'cell:' + K[1] : panelOf(p), A.bad[p]);
+      add(K[0] === 'bc' ? 'bc:' + K[1] : K[0] === 'cells' ? 'cell:' + K[1] : panelOf(p), A.bad[p] + (/^(bc|cells)$/.test(K[0]) ? ` (${K[1]})` : ''), true);
     }
     for (const f of MR.schema.issues || [])
       try {
-        out.push(...(f(s, A.geo) || []));
+        out.push(...(f(s, A.geo) || []).map(i => ({ ...i, text: MR.wording(i.text) })));
       } catch (e) {
         /* an add-on's check must not break the page */
       }
@@ -783,15 +1191,32 @@
     if (!box || !text || (mute && kind !== 'err')) return;
     const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 40,
       last = box.lastElementChild;
+    if (kind === 'cmd') taped.push(text);
+    else if (MR.wording) text = MR.wording(String(text));
     for (const line of String(text).split('\n')) box.append(h('p.' + kind, {}, line));
     while (box.childElementCount > 600) box.firstElementChild.remove();
     if (stick || !last) box.scrollTop = box.scrollHeight;
+    // an answer someone just asked for is shown over the page while the console is folded or on another tab
+    if (/^(info|ok|warn)$/.test(kind) && !A.running && !quiet && performance.now() - asked < 2500 && ($('#console').classList.contains('shut') || (innerWidth < 640 && document.body.dataset.tab !== 'console'))) {
+      told = performance.now() - told.at < 900 ? { at: performance.now(), text: told.text + '\n' + text } : { at: performance.now(), text: String(text) };
+      toast(told.text.split('\n').slice(0, 14).join('\n'), 7000);
+    }
   }
+  let asked = -1e9, // when a button, key or menu was last used
+    told = { at: -1e9, text: '' };
+  for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => (asked = performance.now()), true);
+  const taped = []; // every command so far, clicked or typed: what the script window offers
   // what a click would have been, typed: teaches the commands and makes scripts easy to copy
   let quiet = 0;
   const echo = text => {
     if (!quiet) log(text, 'cmd');
   };
+  // do what a line in the console does, and show the line there
+  async function doLine(line) {
+    echo(line);
+    const w = words(line);
+    await COMMANDS[w[0]].run(w.slice(1), line.slice(w[0].length));
+  }
   const words = s => [...s.matchAll(/"([^"]*)"|(\S+)/g)].map(m => (m[1] !== undefined ? m[1] : m[2]));
   const pairs = list => {
     const o = {},
@@ -864,8 +1289,15 @@
       if (v.length < 2 || v.some(q => !isFinite(q))) throw Error('This needs numbers for x, y and z.');
       return [v[0], v[1], v[2] || 0];
     }
+    if (f && /^(expr|number)$/.test(f.type) && text.trim() === '') {
+      if (f.opt || f.def !== undefined) return undefined;
+      const K = keys(path),
+        d = K[0] === 'bc' ? (MR.defaultBC((A.setup.bc[K[1]] || {}).type, K[1]) || {})[K[2]] : K[0] === 'cells' ? 0 : K.reduce((o, k) => (o || {})[k], MR.defaultSetup());
+      if (d === 0) return 0; // an empty flux, force or gauge pressure means none
+      if (d !== undefined || f.type === 'number') throw Error('This needs a value.');
+      return undefined;
+    }
     if (f && f.type === 'expr') {
-      if (text.trim() === '') return undefined;
       const r = U.read(text, f.unit, { expr: true, bare });
       if (!r.ok) throw Error(r.error);
       if (r.note) coerce.note = r.note;
@@ -897,8 +1329,9 @@
     const i = w.findIndex(x => /^(on|at|in|over|for)$/i.test(x));
     return i < 0 ? [w, []] : [w.slice(0, i), w.slice(i + 1)];
   };
-  const HOWS = { 'area-average': 'area', 'mass-average': 'mass', min: 'min', max: 'max', integral: 'integral', 'mass-flow': 'flow', area: 'size', 'volume-average': 'mean', 'volume-integral': 'integral', 'volume-min': 'min', 'volume-max': 'max', volume: 'size' },
-    HOW_SAME = { average: 'area-average', mean: 'area-average', avg: 'area-average', mass: 'mass-average', minimum: 'min', maximum: 'max', 'facet-minimum': 'min', 'facet-maximum': 'max', 'mass-flow-rate': 'mass-flow', 'area-weighted-average': 'area-average', 'area-weighted-avg': 'area-average', 'mass-weighted-average': 'mass-average', 'mass-weighted-avg': 'mass-average', 'volume-avg': 'volume-average', 'volume-minimum': 'volume-min', 'volume-maximum': 'volume-max' };
+  const HOWS = { 'area-average': 'area', 'mass-average': 'mass', min: 'min', max: 'max', integral: 'integral', 'mass-flow': 'flow', 'volume-flow': 'vflow', area: 'size', 'volume-average': 'mean', 'volume-mass-average': 'mass', 'volume-integral': 'integral', 'volume-min': 'min', 'volume-max': 'max', volume: 'size' },
+    VOLS = /^volume(-(average|mass-average|integral|min|max))?$/, // over cells, not over a surface
+    HOW_SAME = { 'volume-flow-rate': 'volume-flow', 'volumetric-flow-rate': 'volume-flow', average: 'area-average', mean: 'area-average', avg: 'area-average', mass: 'mass-average', minimum: 'min', maximum: 'max', 'facet-minimum': 'min', 'facet-maximum': 'max', 'mass-flow-rate': 'mass-flow', 'area-weighted-average': 'area-average', 'area-weighted-avg': 'area-average', 'mass-weighted-average': 'mass-average', 'mass-weighted-avg': 'mass-average', 'volume-avg': 'volume-average', 'volume-minimum': 'volume-min', 'volume-maximum': 'volume-max' };
   const COMMANDS = {
     help: {
       use: 'help [command]',
@@ -942,7 +1375,7 @@
       words: () => ['case', 'mesh'],
       run([k]) {
         pickFile(/^(mesh|grid)/i.test(k || '') ? readable().join(',') + ',.zip,.stl' : '', f => act(openFile(f)));
-        log(`Choose the ${/^(mesh|grid)/i.test(k || '') ? 'mesh' : 'case'} file in the window that opens. If none opens, use File, ${/^(mesh|grid)/i.test(k || '') ? 'Read Mesh' : 'Read Case'}.`);
+        log(`Choose the ${/^(mesh|grid)/i.test(k || '') ? 'mesh' : 'case'} file in the window that opens. If none opens, use File, ${/^(mesh|grid)/i.test(k || '') ? 'Read Mesh' : 'Read Case and Data'}.`);
       }
     },
     write: {
@@ -971,32 +1404,47 @@
         const [o, [id]] = pairs(w),
           t = near(need(id, 'new cylinder D=0.05'), MR.templates.map(t => t.id));
         if (!t) throw Error('The shapes are: ' + MR.templates.map(t => t.id).join(', ') + '.');
-        A.name = templateOf(t).name;
         if (templateOf(t).sketch) return select('mesh', { template: t });
+        if (!(await leave(NEW_SHAPE, 'Build Mesh'))) return;
+        A.name = templateOf(t).name;
         await buildMesh({ template: t, params: numbers(o) });
+        settled();
       }
     },
     mesh: {
       use: 'mesh <check | quality | name=value ... | ...>',
-      text: 'Checks or changes the mesh. Also: mesh scale <k>, mesh mark <name> <condition>, mesh periodic <a> <b>, mesh extrude <depth> [cells].',
+      text: 'Checks or changes the mesh. Also: mesh scale <k>, mesh mark <name> <condition>, mesh periodic <a> <b>, mesh space <planar | axisymmetric>, mesh extrude <depth> [cells].',
       eg: 'mesh n=120 hmax=1',
-      words: a => (a.length > 1 && a[0] === 'periodic' ? zoneNames() : ['check', 'quality', 'scale', 'mark', 'periodic', 'extrude', ...(A.recipe && A.recipe.template ? templateOf(A.recipe.template).params.map(p => p.k + '=') : [])]),
+      words: a => (a.length > 1 && a[0] === 'periodic' ? zoneNames() : ['check', 'quality', 'scale', 'mark', 'periodic', 'space', 'extrude', ...(A.recipe && A.recipe.template ? templateOf(A.recipe.template).params.map(p => p.k + '=') : [])]),
       async run(w, rest) {
         const a = lower(w[0] || 'check');
         if (!A.geo) throw Error('Build or read a mesh first.');
         if (a === 'check') return meshCheck();
         if (/^(quality|info|size)$/.test(a)) return log(qualityText());
-        if (a === 'mark') return meshOp({ op: 'mark', name: need(w[1], 'mesh mark filter x > 0.4 && x < 0.5'), expr: need(rest.replace(/^\s*mark\s+("[^"]*"|\S+)\s*/i, ''), 'mesh mark filter x > 0.4 && x < 0.5'), type: 'fluid' });
-        if (a === 'periodic') return meshOp({ op: 'periodic', a: zoneOf(need(w[1], 'mesh periodic inlet outlet')), b: zoneOf(need(w[2], 'mesh periodic inlet outlet')) });
+        if (a === 'mark') return changeMesh({ op: 'mark', name: need(w[1], 'mesh mark filter x > 0.4 && x < 0.5'), expr: need(rest.replace(/^\s*mark\s+("[^"]*"|\S+)\s*/i, ''), 'mesh mark filter x > 0.4 && x < 0.5'), type: 'fluid' });
+        if (a === 'periodic') return changeMesh({ op: 'periodic', a: zoneOf(need(w[1], 'mesh periodic inlet outlet')), b: zoneOf(need(w[2], 'mesh periodic inlet outlet')) });
+        if (a === 'space') return setSpace(/^axi/i.test(need(w[1], 'mesh space axisymmetric')), false);
         if (a === 'scale') {
           const k = +need(w[1], 'mesh scale 0.001');
           if (!(k > 0)) throw Error('Write it like this: mesh scale 0.001');
-          return meshOp({ op: 'scale', k });
+          return changeMesh({ op: 'scale', k });
         }
         if (!A.recipe || !A.recipe.template) throw Error('This mesh was read from a file, so it has no shape settings to change.');
         const p = a === 'extrude' ? { depth: +need(w[1], 'mesh extrude 0.1 8'), nz: +w[2] || 8 } : numbers(pairs(w)[0]);
         if (!Object.keys(p).length) throw Error(`I don't know "mesh ${w[0]}". Try: mesh check, mesh quality, mesh scale 0.001, or a setting such as mesh n=120.`);
+        if (!(await mayDrop(NEW_MESH, 'Rebuild Mesh'))) return;
         await buildMesh({ ...A.recipe, params: { ...A.recipe.params, ...p } }, { keep: true });
+      }
+    },
+    'mesh-part': {
+      use: 'mesh-part [name=value ...]',
+      text: 'Meshes the part that is open, a CAD or STL file, again with other settings.',
+      eg: 'mesh-part size=0.01 layers=8',
+      async run(w) {
+        const r = A.recipe || {};
+        if (!r.template || !(r.template === 'cad' || (templateOf(r.template) || {}).stl)) throw Error('Open the part first, with Read Case and Data or CAD Part, and mesh it once.');
+        if (!(await mayDrop(NEW_MESH, 'Rebuild Mesh'))) return;
+        await buildMesh({ ...r, params: { ...r.params, ...numbers(pairs(w)[0]) } }, { keep: true });
       }
     },
     /* ----- setup ----- */
@@ -1047,7 +1495,7 @@
         const text = rest.replace(/^\s*("[^"]*"|\S+)\s+\S+\s*/, '');
         if (w[1] === 'type') {
           const t = typeOf(need(text, 'boundary inlet type velocity-inlet'));
-          if (!t) throw Error('The types are: ' + MR.schema.bcTypes.map(t => t[0]).join(', ') + '.');
+          if (!t || !typesFor(z).some(q => q[0] === t)) throw Error('The types for ' + z + ' are: ' + typesFor(z).map(t => t[0]).join(', ') + '.');
           return setType(z, t, { echo: false });
         }
         const F = (MR.schema.bc[b.type] || []).filter(f => f.path),
@@ -1090,44 +1538,62 @@
     'compute-from': { use: 'compute-from <boundary>', text: 'Takes the reference velocity and density from a boundary.', words: zoneNames, run: ([z]) => computeRef(zoneOf(need(z, 'compute-from inlet')), false) },
     /* ----- solution ----- */
     monitor: {
-      use: 'monitor <drag | lift> <wall ...>',
-      text: 'Adds a report definition to watch while solving. Also: monitor <result> on <surface>, monitor <result> at x,y.',
+      use: 'monitor <drag | lift | moment | force-x> <wall ...>',
+      text: 'Adds a report definition to watch while solving. Also: monitor <result> [max | min | mass-average | integral] on <surface>, monitor <result> at x,y, monitor mass-flow on <surface>, monitor volume-average <result>. Add name="..." or angle=... if you like.',
       eg: 'monitor temperature on outlet',
-      words: a => (a.length < 2 ? ['drag', 'lift', 'mass-flow', ...shownFields().map(f => f.id)] : surfaces().map(s => s.name)),
-      run(w) {
-        const a = lower(need(w[0], 'monitor drag body'));
-        if (a === 'drag' || a === 'lift') return addMonitor({ kind: 'coef', dir: a, angle: 0, name: a === 'drag' ? 'Drag Coefficient' : 'Lift Coefficient', zones: (w.length > 1 ? w.slice(1).filter(x => lower(x) !== 'on') : walls()).map(zoneOf) }, false);
+      words: a => (a.length < 2 ? ['drag', 'lift', 'moment', 'force-x', 'force-y', 'mass-flow', 'volume-flow', 'volume-average', ...shownFields().map(f => f.id)] : surfaces().map(s => s.name)),
+      run(w0) {
+        const [o, w] = pairs(w0),
+          a = lower(need(w[0], 'monitor drag body')),
+          add = (m, name) => addMonitor({ ...m, name: o.name || name }, false),
+          on1 = L => (L.length ? L.filter(x => lower(x) !== 'on') : walls()).map(zoneOf);
+        if (/^(drag|lift)$/.test(a)) return add({ kind: 'coef', dir: a, angle: +o.angle || 0, zones: on1(w.slice(1)) }, a === 'drag' ? 'Drag Coefficient' : 'Lift Coefficient');
+        if (a === 'moment') {
+          const k = /^[xyz]$/i.test(w[1] || '') ? lower(w[1]) : 'z';
+          return add({ kind: 'moment', axis: k, zones: on1(w.slice(/^[xyz]$/i.test(w[1] || '') ? 2 : 1)) }, 'Moment Coefficient' + (is3() ? ' about ' + k.toUpperCase() : ''));
+        }
+        if (/^force-[xyz]$/.test(a)) {
+          const z = on1(w.slice(1));
+          return add({ kind: 'force', dir: a.slice(6), zones: z }, `Force, ${a.slice(6).toUpperCase()} on ${z.join(', ')}`);
+        }
+        if (VOLS.test(a) && a !== 'volume') {
+          const f = fieldOf(need(w.slice(1).join(' '), 'monitor volume-average temperature'));
+          return add({ kind: 'volume', field: f, how: HOWS[a] }, `${fieldLabel(f)} over the Volume`);
+        }
         const at = w.findIndex(x => lower(x) === 'at'),
           [f0, on] = splitOn(w);
         if (at > 0 && /^-?[\d.]+,/.test(w[at + 1] || '')) {
           const f = fieldOf(w.slice(0, at).join(' '));
-          return addMonitor({ kind: 'point', field: f, point: point(w[at + 1]), name: `${fieldLabel(f)} at ${w[at + 1]}` }, false);
+          return add({ kind: 'point', field: f, point: point(w[at + 1]) }, `${fieldLabel(f)} at ${w[at + 1]}`);
         }
         const s = surfaceOf(need(on[0] || (f0.length > 1 ? f0.pop() : ''), 'monitor temperature on outlet'));
-        if (/^mass-?flow/.test(a)) return addMonitor({ kind: 'flow', ...onSurface(s), name: 'Mass Flow Rate on ' + s.name }, false);
+        if (/^(mass|volum\w*)-?flow/.test(a)) return add({ kind: a[0] === 'm' ? 'flow' : 'vflow', ...onSurface(s) }, `${a[0] === 'm' ? 'Mass' : 'Volume'} Flow Rate on ${s.name}`);
+        const last = lower(f0[f0.length - 1] || ''),
+          how = f0.length > 1 && !VOLS.test(last) && HOWS[HOW_SAME[last] || last];
+        if (how) f0.pop();
         const f = fieldOf(f0.join(' '));
-        addMonitor({ kind: 'surface', field: f, ...onSurface(s), how: 'area', name: `${fieldLabel(f)} on ${s.name}` }, false);
+        add({ kind: 'surface', field: f, ...onSurface(s), how: how || 'area' }, `${how === 'max' ? 'Maximum ' : how === 'min' ? 'Minimum ' : ''}${fieldLabel(f)} on ${s.name}`);
       }
     },
     initialize: {
-      use: 'initialize [hybrid | standard [from <boundary>]] [u=... T=...]',
+      use: 'initialize [hybrid | standard [from <boundary>] | previous] [u=... T=...]',
       text: 'Starts the solution over from a fresh first guess.',
       eg: 'initialize standard from inlet',
-      words: a => (a.includes('from') ? zoneNames() : ['hybrid', 'standard', 'from']),
+      words: a => (a.includes('from') ? zoneNames() : ['hybrid', 'standard', 'previous', 'from']),
       async run(w) {
         const [o, [mode, ...more]] = pairs(w),
           from = lower(mode || '') === 'from' ? more[0] : more.length ? more[more.length - 1] : null;
         if (mode || Object.keys(o).length) {
           remember('init');
-          const id = { hybrid: 'hybrid', standard: 'values', values: 'values', from: 'values', inlet: 'inlet', formula: 'expr', expr: 'expr' }[lower(mode || 'values')];
-          if (!id) throw Error('Write it like this: initialize hybrid, or initialize standard from inlet');
+          const id = { hybrid: 'hybrid', standard: 'values', values: 'values', from: 'values', previous: 'previous', last: 'previous', inlet: 'inlet', formula: 'expr', expr: 'expr' }[lower(mode || 'values')];
+          if (!id) throw Error('Write it like this: initialize hybrid, initialize previous, or initialize standard from inlet');
           A.setup.init = { ...A.setup.init, mode: id, ...numbers(o) };
           if (from) await computeInit(zoneOf(from), false);
           changed('init');
         }
         quiet++;
         try {
-          await initCase({});
+          await startOver();
         } finally {
           quiet--;
         }
@@ -1253,12 +1719,25 @@
         return viewSet({ particles: { on: true, ...releaseFrom(surfaceOf(lower(a) === 'from' ? need(b, 'particle-tracks from inlet d=2e-5') : a)), ...numbers(o) } }, false);
       }
     },
+    'delete-surface': {
+      use: 'delete-surface <name>',
+      text: 'Deletes a plane, line or point surface.',
+      words: () => surfaces().filter(s => s.kind !== 'zone').map(s => s.name),
+      run([n]) {
+        const v = A.view,
+          q = surfaceOf(need(n, 'delete-surface line-1'));
+        if (q.kind === 'zone') throw Error(q.name + ' is a boundary of the mesh and stays.');
+        viewSet({ planes: v.planes.filter(p => p.name !== q.name), rakes: v.rakes.filter(p => p.name !== q.name), points: v.points.filter(p => p.name !== q.name) }, false);
+      }
+    },
     plane: {
-      use: 'plane <x | y | z> <position> | off',
+      use: 'plane <x | y | z> <position> [name] | off',
       text: 'Creates a plane surface in a 3D flow.',
       words: () => ['x', 'y', 'z', 'off'],
-      run([a, p]) {
+      run([a, p, name]) {
         if (lower(a) === 'off') return viewSet({ planes: [] }, false);
+        const add = (origin, normal) => viewSet({ planes: [...A.view.planes.filter(q => q.name !== name), { name: name || freeName('plane'), origin, normal, on: true }] }, false);
+        if (/,/.test(a || '') && is3()) return add(point(need(p, 'plane 1,1,0 0,0,0')), point(a)); // any direction: normal, then a point on it
         const i = 'xyz'.indexOf(lower(need(a, 'plane x 0.1')));
         if (i < 0) throw Error('Write it like this: plane x 0.1');
         if (!is3()) throw Error('Planes need a 3D mesh. In 2D, create a line instead: line 0.5,0 0.5,1');
@@ -1266,7 +1745,7 @@
           n = [0, 0, 0];
         n[i] = 1;
         if (p !== undefined) o[i] = +p;
-        return viewSet({ planes: [...A.view.planes, { name: freeName('plane'), origin: o, normal: n, on: true }] }, false);
+        return add(o, n);
       }
     },
     'iso-surface': {
@@ -1329,22 +1808,54 @@
           const z = w.length > 1 ? w.slice(1).filter(x => lower(x) !== 'on').map(zoneOf) : walls(),
             F = await call('report.forces', { zones: z }),
             c = coefs(F);
-          return log(`Forces on ${z.join(', ')}\n  X ${U.text(F.x, 'N')} (pressure ${fmt(F.px)}, viscous ${fmt(F.vx)})\n  Y ${U.text(F.y, 'N')} (pressure ${fmt(F.py)}, viscous ${fmt(F.vy)})${is3() ? `\n  Z ${U.text(F.z, 'N')}` : ''}\n  Cd ${fmt(c.cd)}   Cl ${fmt(c.cl)}   Cm ${fmt(c.cm)}`);
+          rep.zones = z;
+          rep.forces = F;
+          panelSoon();
+          const N = v => fmt(U.to('N')(v), 5);
+          return log(`Forces on ${z.join(', ')}\n${columns([['', 'Pressure', 'Viscous', 'Total'], ...['x', 'y', 'z'].slice(0, A.geo.dim).map(k => [`${k.toUpperCase()}, ${U.label('N')}`, N(F['p' + k]), N(F['v' + k]), N(F[k])])])}\n${columns(coefRows(c).map(([n, v]) => [n, fmt(v, 5)]))}`);
         }
         if (/^flux|^mass-balance/.test(a)) {
           const L = await call('report.flux');
-          return log('  ' + 'Boundary'.padEnd(24) + 'Mass Flow Rate'.padEnd(20) + (energyOn() ? 'Heat Transfer Rate' : '') + '\n' + L.filter(z => !/wall|symmetry|axis/.test(z.type) || z.heat).map(z => '  ' + z.name.padEnd(24) + U.text(z.mdot, 'kg/s').padEnd(20) + (energyOn() ? U.text(z.heat, 'W') : '')).join('\n') + `\n  ${'Net'.padEnd(24)}${U.text(L.reduce((s, z) => s + z.mdot, 0), 'kg/s').padEnd(20)}${energyOn() ? U.text(L.reduce((s, z) => s + z.heat, 0), 'W') : ''}`);
+          rep.flux = L;
+          panelSoon();
+          const e = energyOn(),
+            sc = A.setup.models.scalar,
+            row = (n, z) => [n, U.show(z.mdot, 'kg/s', 5).text, ...(e ? [U.show(z.heat, 'W', 5).text] : []), ...(sc ? [fmt(z.scalar, 5)] : [])],
+            sum = k => L.reduce((t, z) => t + (z[k] || 0), 0);
+          return log(
+            columns([
+              ['Boundary', `Mass Flow Rate, ${U.label('kg/s')}`, ...(e ? [`Heat Transfer Rate, ${U.label('W')}`] : []), ...(sc ? ['Tracer'] : [])],
+              ...L.filter(z => z.mdot || z.heat || !/wall|symmetry|axis/.test(z.type)).map(z => row(z.name, z)),
+              row('Net', { mdot: sum('mdot'), heat: sum('heat'), scalar: sum('scalar') })
+            ])
+          );
         }
         const how = HOWS[a] ? a : HOW_SAME[a];
         if (!how) throw Error('Write it like this: report area-average pressure on inlet');
         let [f0, on] = splitOn(w.slice(1));
-        if (!on.length && f0.length > 1 && !/^volume/.test(how)) on = [f0.pop()];
-        const bare = /^(mass-flow|area|volume)$/.test(how),
-          f = bare ? null : fieldOf(need(f0.join(' '), `report ${how} pressure${/^volume/.test(how) ? '' : ' on inlet'}`));
-        if (/^volume/.test(how)) return log(`${how === 'volume' ? 'Volume' : `${fieldLabel(f)}, ${VHOW.find(v => v[0] === HOWS[how])[1].toLowerCase()}`}: ${U.text(await call('report.volume', { field: f, how: HOWS[how] }), how === 'volume' ? 'm³' : how === 'volume-integral' ? '' : unitOf(f), 5)}`);
+        const vol = VOLS.test(how);
+        if (!on.length && f0.length > 1 && !vol) on = [f0.pop()];
+        const bare = /^(mass-flow|volume-flow|area|volume)$/.test(how),
+          f = bare ? null : fieldOf(need(f0.join(' '), `report ${how} pressure${vol ? '' : ' on inlet'}`)),
+          unit = { 'mass-flow': 'kg/s', 'volume-flow': 'm³/s', area: 'm²', volume: 'm³', integral: '', 'volume-integral': '' }[how],
+          name = (vol ? VHOW : HOW).find(q => q[0] === HOWS[how])[1],
+          say = (list, where, v) => {
+            // the same line in the console and on the page that asked
+            const t = U.text(v, unit === undefined ? unitOf(f) : unit, 5);
+            log(`${where}, ${lower(name)}${bare ? '' : ' of ' + fieldLabel(f)}: ${t}`);
+            rep[list].unshift([`${where}: ${name}${bare ? '' : ' of ' + fieldLabel(f)}`, t]);
+            rep[list].splice(24);
+          };
+        if (vol) {
+          const cells = on.length ? near(on[0], A.geo.cellZones.map(z => z.name)) : '';
+          if (on.length && !cells) throw Error('The cell zones are: ' + A.geo.cellZones.map(z => z.name).join(', ') + '.');
+          say('vfound', cells || 'All cell zones', await call('report.volume', { field: f, how: HOWS[how], cells }));
+          return panelSoon();
+        }
         const S = (on.length ? on : bare ? w.slice(1) : []).map(surfaceOf);
         if (!S.length) throw Error(`Say where: report ${how}${f ? ' ' + f : ''} on ${zoneNames()[0]}`);
-        for (const s of S) log(`${f ? fieldLabel(f) + ' on ' : ''}${s.name}, ${lower(HOW.find(h => h[0] === HOWS[how])[1])}: ${U.text(await call('report.surface', { ...target(s), field: f, how: HOWS[how] }), how === 'mass-flow' ? 'kg/s' : how === 'area' ? 'm²' : how === 'integral' ? '' : unitOf(f), 5)}`);
+        for (const q of S) say('found', q.name, await call('report.surface', { ...target(q), field: f, how: HOWS[how] }));
+        panelSoon();
       }
     },
     probe: {
@@ -1361,6 +1872,7 @@
     mouse: { use: 'mouse', text: 'Chooses which mouse button rotates, pans and zooms.', run: () => mouseSheet() },
     undo: { use: 'undo', text: 'Takes back the last change of settings.', run: () => (quiet++, step(true), quiet--) },
     redo: { use: 'redo', text: 'Puts it back.', run: () => (quiet++, step(false), quiet--) },
+    stretch: { use: 'stretch <on | off>', text: 'Draws a long thin 2D flow taller, so that it fills the picture.', words: () => ['on', 'off'], run: ([v]) => viewSet({ stretch: onOff(v || 'on', A.view.stretch) }, false) },
     clear: { use: 'clear', text: 'Empties this log.', run: () => $('#log').replaceChildren() }
   };
   // other words for the same commands: earlier names, and what other programs call them
@@ -1381,6 +1893,11 @@
   };
   const walls = () => A.geo.zones.filter(z => A.setup.bc[z.name].type === 'wall').map(z => z.name);
   const typeLabel = t => (MR.schema.bcTypes.find(q => q[0] === t) || [t, t])[1];
+  // the wall between a solid and a fluid stays what it is, and no other boundary can become one
+  const typesFor = z => {
+    const now = (A.setup.bc[z] || {}).type;
+    return MR.schema.bcTypes.filter(t => (/^interface/.test(now) ? t[0] === now : !/^interface/.test(t[0])));
+  };
   // 'velocity inlet', 'Velocity-Inlet', 'pressure far-field' -> the type's id
   const typeOf = text => {
     const q = flat(text),
@@ -1429,6 +1946,10 @@
   /* What people type out of habit from other programs, turned into our own commands. First match wins; a function may say no by returning null.
      Typed paths such as solve/iterate 200 arrive here as separate words. */
   const HABITS = [
+    [/^(?:report )?facet[- ](max(?:imum)?|min(?:imum)?|average|avg)(?: of)? (.+?)(?: (?:on|at) (.+))?$/, m => `report ${{ ma: 'max', mi: 'min', av: 'area-average' }[m[1].slice(0, 2)]} ${m[2]}${m[3] ? ' on ' + m[3] : ''}`],
+    [/^(?:set )?(?:residuals?|convergence)(?: absolute)?[- ](?:criteri(?:a|on)|limits?|targets?)(?: (?:to|=|of))? ?([\d.]+(?:e-?\d+)?)$/, m => ['cont', 'u', 'T', 'turb', 's'].map(k => `set conv.${k} ${m[1]}`)],
+    [/^(?:display )?filled[- ]contours?(?: (?:of )?(.+))?$/, m => (m[1] && !/^(on|yes)$/.test(m[1]) ? 'contour ' + m[1] : 'contour on')],
+    [/^print[- ]residuals?$/, () => 'set conv.print on'],
     [/^(?:solve )?(?:iterate|iter|it|calc|calculate|run|solve|go|start|run (?:the )?(?:calculation|solver|solution|simulation))(?: for)?(?: (\d+))?(?: more)?(?: (?:iterations?|iters?|time[- ]?steps?|steps?))?$/, m => 'calculate' + (m[1] ? ' ' + m[1] : '')],
     [/^(?:solve )?(?:dual[- ]time[- ]iterate|advance) (\d+)(?: (\d+))?$/, m => [m[2] && 'set run.inner ' + m[2], 'calculate ' + m[1]]],
     [/^(?:solve )?(?:initialize )?(?:hyb(?:rid)?[- ]?init\w*|(?:init|initiali[sz]e|initialization)(?: the)?(?: solution| flow| field| case)?(?: with| using)? hybrid.*)$/, 'initialize hybrid'],
@@ -1438,7 +1959,7 @@
     [/^(?:report |mesh |grid )?(?:the )?(?:mesh |grid )?(?:quality|(?:mesh|grid)[- ](?:info|statistics|stats|size(?:[- ]info)?))$/, 'mesh quality'],
     [/^(?:mesh |grid )?scale(?: (?:the )?(?:mesh|grid))?(?: by)? ([\d.e+-]+)(?: [\d.e+-]+)*$/, m => 'mesh scale ' + m[1]],
     [/^(?:file )?(?:read|open|load|import)[- ](?:a |the )?case(?:[- ](?:and[- ])?data)?(?: .*)?$|^(?:file )?(?:read|load)[- ]data(?: .*)?$/, 'read case'],
-    [/^(?:file )?(?:read|open|load|import)[- ](?:a |the )?(?:mesh|grid|msh|geometry|cad|stl|step)(?: .*)?$/, 'read mesh'],
+    [/^(?:file )?(?:read|open|load|import)[- ](?:a |the )?(?:mesh|grid|msh|geometry|cad|stl|step)(?: .*)?$/, m => (MR.schema.examples.some(x => m[0] === 'open ' + x.id) ? null : 'read mesh')],
     [/^(?:file )?(?:write|save|export)[- ](?:a |the )?(?:case|data|project|session|case[- ](?:and[- ]|& )?data)(?: .*)?$/, 'write case'],
     [/^(?:file )?(?:write|save|export)[- ](?:a |the )?(?:mesh|grid)(?: .*)?$/, 'write mesh'],
     [/^(?:display |file )?(?:save|write|export|take)[- ]?(?:a |the )?(?:picture|image|screenshot|hardcopy|png)(?: .*)?$|^(?:display )?hardcopy.*$|^screenshot$/, 'write picture'],
@@ -1487,7 +2008,7 @@
     [/^(?:use )?(?:the )?(?:rainbow|jet)(?: colou?r ?map| colou?rs)?$/, 'colormap classic'],
     [/^(?:set )?(?:colou?r )?(?:auto(?:matic)?[- ]?(?:range|scale)|range[- ]auto(?:matic)?|rescale)$/, 'range auto'],
     [/^(?:check[- ]?(?:my )?(?:case|setup|settings)|case[- ]check)$/, 'check-case'],
-    [/^(?:exit|bye|close|quit fluent)$/, () => (log('To leave, close the browser tab. This case is kept here for next time.'), '')]
+    [/^(?:exit|bye|close|quit fluent)$/, () => (log(atRisk() ? 'To leave, close the browser tab. These results are not kept anywhere yet: use File, Write Case and Data first.' : 'To leave, close the browser tab. The case is kept in this browser for next time; a file from Write Case and Data is safer.'), '')]
   ];
   function typeChange(a, b) {
     const Z = zoneNames(),
@@ -1503,6 +2024,8 @@
     if (/^[a-z][\w?-]*(\/[a-z][\w?-]*)+\/?(\s|$)/i.test(t)) t = t.replace(/^\S+/, p => p.replace(/\//g, ' ').trim());
     t = t.replace(/\s+/g, ' ');
     const one = t => {
+      const own = /^open (\S+)$/i.exec(t);
+      if (own && MR.schema.examples.some(x => x.id === lower(own[1]))) return null; // 'open step' is the example of that name
       for (const [re, to] of HABITS) {
         const m = re.exec(/["=]/.test(t) ? t : lower(t));
         if (!m) continue;
@@ -1528,7 +2051,7 @@
     const g = e.go,
       f = e.field || '';
     if (g.startsWith('show:')) return 'contour ' + g.slice(5);
-    if (g.startsWith('new:')) return 'new ' + g.slice(4);
+    if (g.startsWith('new:')) return 'new ' + g.slice(4).replace(/\?(\w+)=(.*)$/, ' $1="$2"');
     if (g.startsWith('open:')) return 'open ' + g.slice(5);
     if (g.startsWith('mat:')) return 'material ' + lower(g.slice(4));
     if (g.startsWith('do:')) return { save: 'write case', open: 'read case', examples: 'open airfoil', script: 'script', image: 'write picture', undo: 'undo', mouse: 'mouse' }[g.slice(3)] || '';
@@ -1603,11 +2126,13 @@
           return false;
         }
         const same = /^(forces|fluxes|flux)$/.test(head) ? [head] : [];
+        typing1++;
+        setTimeout(() => typing1--, 0); // the part a command does at once
         await COMMANDS[k].run([...same, ...w.slice(1)], t.slice(t.match(/^\S+/)[0].length));
       }
       return true;
     } catch (e) {
-      log(e.message, 'err');
+      if (!e.told) log(e.message, 'err');
       if (e.near) guess(text);
       return false;
     }
@@ -1624,11 +2149,16 @@
   async function script(text) {
     const L = text.split('\n').filter(l => l.trim() && !/^\s*#/.test(l));
     log(`Running a script of ${plural(L.length, 'line')}.`);
-    for (const l of L)
-      if (!(await exec(l))) {
-        log('The script stopped here.', 'err');
-        return false;
-      }
+    scripted++;
+    try {
+      for (const l of L)
+        if (!(await exec(l))) {
+          log('The script stopped here.', 'err');
+          return false;
+        }
+    } finally {
+      scripted--;
+    }
     log('Script finished.', 'ok');
     return true;
   }
@@ -1788,11 +2318,21 @@
           ...(spec.series.length > 1 || !spec.title
             ? spec.series.map((s, i) => h('span', {}, h('i.swatch', { style: `background:var(--s${(s.slot !== undefined ? s.slot : i) % 8 + 1})` }), s.name))
             : []),
-          h('button.mini', { type: 'button', onclick: () => this.copy() }, 'Copy Data')
+          (this.now = h('b.now', {})),
+          h('span.acts', {}, h('button.mini', { type: 'button', onclick: () => axesSheet(this) }, 'Axes…'), h('button.mini', { type: 'button', onclick: () => act(this.save()) }, 'Write to File…'), h('button.mini', { type: 'button', onclick: () => this.copy() }, 'Copy Data'))
         );
         this.canvas.setAttribute('aria-label', `${spec.title || 'Chart'}: ${spec.series.map(s => s.name).join(', ')}`);
       }
+      this.now.textContent = spec.now || '';
       this.draw();
+    }
+    // limits someone set for this chart; they are saved with the case
+    get axes() {
+      const all = (A.view && A.view.axes) || {};
+      return all[this.spec.id || this.spec.title] || {};
+    }
+    save() {
+      return saveFile(fileName(lower(this.spec.title || 'plot').replace(/,.*$/, '').replace(/[^\w]+/g, '-')) + '.csv', this.csv());
     }
     copy() {
       copyText(this.csv('\t'), 'The numbers are copied. Paste them into a spreadsheet.');
@@ -1830,11 +2370,18 @@
         x1 = -Infinity,
         y0 = Infinity,
         y1 = -Infinity;
+      const A1 = this.axes,
+        set = v => typeof v === 'number' && isFinite(v);
       for (const s of series)
         for (let i = 0; i < s.xs.length; i++) {
           const a = s.xs[i],
             b = s.ys[i];
-          if (!ok(a, X) || !ok(b, Y)) continue;
+          if (!ok(a, X) || !ok(b, Y) || (set(A1.x0) && a < A1.x0) || (set(A1.x1) && a > A1.x1)) continue;
+          if (i < (s.skip || 0)) {
+            // the first jumps of a run do not set the scale
+            if (a < x0) x0 = a;
+            continue;
+          }
           if (a < x0) x0 = a;
           if (a > x1) x1 = a;
           if (b < y0) y0 = b;
@@ -1844,6 +2391,13 @@
       for (const m of marks) if (m.y !== undefined && ok(m.y, Y) && m.fit !== false) ((y0 = Math.min(y0, m.y)), (y1 = Math.max(y1, m.y)));
       const fx = X.log ? Math.log10 : v => v,
         fy = Y.log ? Math.log10 : v => v;
+      if (set(A1.x0) && ok(A1.x0, X)) x0 = A1.x0;
+      if (set(A1.x1) && ok(A1.x1, X)) x1 = A1.x1;
+      const fix0 = set(A1.y0) && ok(A1.y0, Y),
+        fix1 = set(A1.y1) && ok(A1.y1, Y);
+      if (fix0) y0 = A1.y0;
+      if (fix1) y1 = A1.y1;
+      if (y0 > y1) [y0, y1] = [y1, y0];
       let [a0, a1, b0, b1] = [fx(x0), fx(x1), fy(y0), fy(y1)];
       if (a1 - a0 < 1e-12 * Math.max(1, Math.abs(a1))) ((a0 -= 0.5), (a1 += 0.5));
       if (b1 - b0 < 1e-9 * Math.max(1e-6, Math.abs(b1))) {
@@ -1851,12 +2405,13 @@
         b0 -= p;
         b1 += p;
       }
-      if (Y.log) ((b0 = Math.floor(b0 + 0.02)), (b1 = Math.ceil(b1 - 0.02)));
+      if (Y.log) ((b0 = fix0 ? b0 : Math.floor(b0 + 0.02)), (b1 = fix1 ? b1 : Math.ceil(b1 - 0.02)));
       else {
         const p = (b1 - b0) * 0.06;
-        b0 -= p;
-        b1 += p;
+        if (!fix0) b0 -= p;
+        if (!fix1) b1 += p;
       }
+      const up = v => (A1.flip ? (v - b0) / (b1 - b0) : 1 - (v - b0) / (b1 - b0)); // 0 at the top, 1 at the bottom
       g.font = `13px ${getComputedStyle(this.el).fontFamily}`;
       const dec = (a, b, room) => {
           const st = Math.max(1, Math.ceil((b - a) / Math.max(1, room))),
@@ -1876,13 +2431,13 @@
       const tx = X.log ? dec(a0, a1, pw / 60) : ticksFor(a0, a1, clamp(Math.floor(pw / 86), 2, 10)),
         lx = v => (X.log ? '1e' + Math.round(v) : fmt(v, 5)),
         px = v => left + ((fx(v) - a0) / (a1 - a0)) * pw,
-        py = v => top + (1 - (fy(v) - b0) / (b1 - b0)) * ph;
+        py = v => top + up(fy(v)) * ph;
       this.map = { px, py, left, right: left + pw, top, bottom: top + ph };
       g.lineWidth = 1;
       g.textBaseline = 'middle';
       g.textAlign = 'right';
       for (const v of ty) {
-        const y = Math.round(top + (1 - (v - b0) / (b1 - b0)) * ph) + 0.5;
+        const y = Math.round(top + up(v) * ph) + 0.5;
         g.strokeStyle = ink('line');
         g.beginPath();
         g.moveTo(left, y);
@@ -2030,6 +2585,32 @@
       this.el.remove();
     }
   }
+  // limits of a chart's axes; empty boxes are automatic
+  function axesSheet(c) {
+    const id = c.spec.id || c.spec.title,
+      a = { ...c.axes },
+      put = () => ((A.view.axes = { ...A.view.axes, [id]: a }), c.draw(), autosave()),
+      box = (k, label) =>
+        h('div.row', {}, h('label', { for: 'ax-' + k }, label), h('div.ctl', {}, h('input.in', { id: 'ax-' + k, inputmode: 'decimal', placeholder: 'Automatic', value: a[k] === undefined ? '' : String(a[k]), onchange: e => {
+          const v = e.target.value.trim();
+          e.target.setAttribute('aria-invalid', String(v !== '' && !isNum(v)));
+          if (v === '') delete a[k];
+          else if (isNum(v)) a[k] = +v;
+          put();
+        } })));
+    openSheet(
+      'Axes: ' + String(c.spec.title || 'Chart').replace(/,.*$/, ''),
+      [
+        box('y0', 'Y Minimum'),
+        box('y1', 'Y Maximum'),
+        box('x0', 'X Minimum'),
+        box('x1', 'X Maximum'),
+        h('div.checks', {}, h('label', {}, h('input', { type: 'checkbox', checked: !!a.flip, onchange: e => ((a.flip = e.target.checked), put()) }), h('span', {}, 'Low values at the top, as for pressure coefficients'))),
+        h('div.btns', {}, h('button.btn.main', { onclick: () => $('#sheet').close() }, 'OK'), h('button.btn', { onclick: () => (Object.keys(a).forEach(k => delete a[k]), put(), $('#sheet').close()) }, 'Automatic'))
+      ],
+      { small: true }
+    );
+  }
   const monotone = s => {
     if (s._n === s.xs.length) return s._m;
     let m = true;
@@ -2066,7 +2647,8 @@
     }
     const c = A.setup.conv,
       extra = K.filter(k => !RES[k]),
-      series = K.map(k => ({ name: RES[k] ? RES[k][0] : k, slot: RES[k] ? RES[k][1] : 7 - (extra.indexOf(k) % 3), xs: trace.x, ys: trace.res[k] })),
+      wild = a => (a.length > 2 && a[0] > 1e4 * a[1] ? 1 : 0), // the first value has nothing to be scaled by
+      series = K.map(k => ({ skip: wild(trace.res[k]), name: RES[k] ? RES[k][0] : k, slot: RES[k] ? RES[k][1] : 7 - (extra.indexOf(k) % 3), xs: trace.x, ys: trace.res[k] })),
       marks = c.on
         ? [
             { y: c.cont, label: 'Continuity criterion', slot: 0 },
@@ -2095,8 +2677,7 @@
     }
     const groups = new Map();
     for (const m of live) {
-      const key = m.kind === 'coef' ? 'coef' : m.id;
-      (groups.get(key) || groups.set(key, []).get(key)).push(m);
+      groups.set(m.id, [m]);
     }
     const sig = [...groups.values()].map(g => g.map(m => m.id + m.name).join()).join('|');
     if (sig !== panes.sig) {
@@ -2110,8 +2691,10 @@
       const unit = U.label(monitorUnit(g[0])),
         to = U.to(monitorUnit(g[0])),
         spec = {
-          title: g.length > 1 ? 'Force Coefficients' : g[0].name + (unit ? `, ${unit}` : ''),
-          series: g.map((m, j) => ({ name: m.name, slot: j, unit, xs: tr ? trace.t : trace.x, ys: skipStart(trace.mon[m.id]).map(v => (v === null ? null : to(v))) })),
+          id: 'monitor:' + g[0].id,
+          title: g[0].name + (unit ? `, ${unit}` : ''),
+          now: (v => (v === null || v === undefined ? '' : fmt(to(v), 5)))(trace.mon[g[0].id][trace.mon[g[0].id].length - 1]),
+          series: g.map(m => ({ name: m.name, slot: i % 8, unit, skip: skipStart(trace.mon[m.id]), xs: tr ? trace.t : trace.x, ys: trace.mon[m.id].map(v => (v === null ? null : to(v))) })),
           x: { label: tr ? 'Flow Time, s' : 'Iteration', short: tr ? 't' : 'Iteration' },
           y: {}
         };
@@ -2121,11 +2704,7 @@
   }
   // the first few values are start-up noise that would flatten everything after them
   const skipStart = a => {
-    if (a.length < 30) return a;
-    const n = Math.min(12, Math.floor(a.length / 10)),
-      b = a.slice();
-    for (let i = 0; i < n; i++) b[i] = null;
-    return b;
+    return a.length < 30 ? 0 : Math.min(12, Math.floor(a.length / 10));
   };
 
   /* ================= 7 view, color scale and mouse ================= */
@@ -2156,8 +2735,10 @@
   function startViewer() {
     const cv = $('#gl');
     if (!MR.Viewer) return noView('The viewer did not load. Everything else still works.');
+    useMouse();
     V = new MR.Viewer(cv, {
       onError: noView,
+      onBand: band,
       onView: () => {
         placeLabels();
         if (sk.on) sk.moved();
@@ -2197,6 +2778,7 @@
         if (p.zone && A.setup.bc[p.zone]) {
           select('bc:' + p.zone, { stay: true });
           V.highlight(p.zone);
+          if (innerWidth < 640) toast(`${p.zone}: ${typeLabel(A.setup.bc[p.zone].type)}`, 2500);
         } else V.highlight(null);
       },
       onMenu: p => {
@@ -2215,18 +2797,19 @@
           !(p.zone && A.setup.bc[p.zone]) && is3() && { label: 'Show All', do: () => showOnly(null) },
           { sep: 1 },
           { label: 'Fit to Window', do: () => V.fit() },
-          is3() && { label: 'Reset View', do: () => V.view('iso') },
+          { label: 'Reset View', do: () => (is3() ? V.view('iso') : V.fit()) },
           { label: 'Mouse Buttons…', do: mouseSheet }
         ].filter(Boolean));
       }
     });
+    V.margin = 48;
     if (V.ok === false) return;
     paint();
   }
   function noView(text) {
     const b = $('#blank');
     b.hidden = false;
-    b.textContent = text || 'This browser cannot draw the view. Results are still available as plots, reports and console output.';
+    b.textContent = text || 'This browser cannot draw the picture. Results are still available as plots, reports and console output.';
   }
   function paint() {
     ink.reset();
@@ -2241,6 +2824,7 @@
     go('graphics');
     if (innerWidth < 640) phoneTab('view');
     $('#tab-note').textContent = note;
+    toast('Click a place in the picture. Escape cancels.', 5000);
     return new Promise(r => (picking = (p, z) => r(p, z)));
   }
 
@@ -2259,8 +2843,9 @@
         await drawField();
         if (!o.light) await drawLayers();
       } catch (e) {
-        log(e.message, 'err');
+        if (e.message !== 'Build a mesh first.') log(e.message, 'err'); // asked between two meshes, like the field below
       }
+      if (A.sel === 'contours' && !A.view.range && !A.running && V) (r => r !== R.shown && ((R.shown = r), panelSoon()))(String(V.range));
       R.last = performance.now();
       R.cost = R.last - t;
       if (!o.light) R.slow = R.last;
@@ -2293,6 +2878,7 @@
     try {
       f = await call('field', { name: v.field });
     } catch (e) {
+      if (e.message === 'Build a mesh first.') return; // asked between two meshes; the next one draws itself when it is ready
       if (v.field === 'velocity-magnitude') throw e;
       log(e.message, 'err');
       v.field = 'velocity-magnitude';
@@ -2329,18 +2915,44 @@
   async function drawArrows() {
     const q = A.view.vectors;
     if (!V) return;
-    if (!q.on) return V.setLayer('vectors', null);
+    if (!q.on) return keyed.delete('vectors'), V.setLayer('vectors', null);
     const pl = is3() && q.plane >= 0 ? A.view.planes[q.plane] : null,
       r = await call('vectors', { n: q.n, field: q.field, plane: pl ? { origin: pl.origin, normal: pl.normal } : null, box: windowBox() });
     V.setLayer('vectors', { type: 'vectors', pos: r.pos, vec: r.vec, val: r.val, scale: q.scale, even: q.even, ...own(q.field) });
+    noteKey('vectors', 'Vectors', q.field, [r.val]);
+    drawKeys();
   }
   const arrowsSoon = later(() => act(drawArrows()), 220);
   // a layer colored by another result than the surface keeps its own range
+  // what each colored layer shows, for its key: the values it was given, or nothing while the main scale covers it
+  const keyed = new Map();
+  function noteKey(id, label, f, values) {
+    if (f === A.view.field && scaleShown()) return void keyed.delete(id);
+    let lo = Infinity,
+      hi = -Infinity;
+    for (const v of values) for (let i = 0; i < v.length; i++) ((lo = Math.min(lo, v[i])), (hi = Math.max(hi, v[i])));
+    if (!(lo <= hi)) return void keyed.delete(id);
+    keyed.set(id, { label, f, lo, hi, map: A.view.map === 'diverging' ? MAP0 : A.view.map });
+  }
+  const scaleShown = () => A.view.fill || (is3() && A.view.planes.some(p => p.on !== false));
+  // layers of the same variable share a key when their ranges agree
+  function drawKeys() {
+    let box = $('#keys');
+    if (!box) $('#view').append((box = h('div', { id: 'keys' })));
+    box.replaceChildren(
+      ...(sk.on ? [] : [...keyed.values()]).map(k => {
+        const u = unitOf(k.f),
+          to = U.to(u),
+          t = scaleText([to(k.lo), to((k.lo + k.hi) / 2), to(k.hi)]);
+        return h('div.key1', {}, h('b', {}, k.label), ` ${fieldLabel(k.f)}${u ? ', ' + U.label(u) : ''}`, h('i', { style: 'background:' + (V && V.gradient ? V.gradient(k.map, A.view.bands, 'to right') : '') }), h('div', {}, ...t.map(x => h('span', {}, x))));
+      })
+    );
+  }
   const own = f => (f === A.view.field && A.view.fill ? {} : { map: A.view.map === 'diverging' ? MAP0 : A.view.map, range: undefined, auto: true });
   async function drawPaths(id, extra) {
     const q = A.view[id];
     if (!V) return;
-    if (!q.on) return V.setLayer(id, null);
+    if (!q.on) return keyed.delete(id), V.setLayer(id, null);
     const from = seedsOf(q);
     if (from.plane) {
       // spread over a plane: start where evenly spaced arrows on it would sit
@@ -2355,7 +2967,8 @@
       const p = $('#fates');
       if (p) p.replaceWith(fatesTable());
     }
-    V.setLayer(id, { type: 'lines', lines: r.lines, width: q.width, ...own(q.field || A.view.field) });
+    V.setLayer(id, { type: 'lines', lines: r.lines, width: q.width, edge: scaleShown(), ...own(q.field || A.view.field) });
+    noteKey(id, id === 'lines' ? 'Pathlines' : 'Particle Tracks', (extra && extra.field) || q.field || A.view.field, r.lines.map(l => l.v).filter(Boolean));
   }
   async function drawLayers() {
     const v = A.view;
@@ -2373,15 +2986,18 @@
       }
     }
     drawLayers.n = L.length;
+    keyed.delete('iso');
     if (!v.iso.on) V.setLayer('iso', null);
     else if (is3()) {
       const r = await call('iso', { field: v.iso.field, value: v.iso.value, color: v.iso.color });
       V.setLayer('iso', { type: 'tris', pos: r.pos, val: r.val, light: true, ...own(v.iso.color) });
+      noteKey('iso', 'Iso-Surface', v.iso.color, [r.val]);
     } else {
       const r = await call('iso', { field: v.iso.field, value: v.iso.value });
       V.setLayer('iso', { type: 'lines', lines: r.lines, width: 2.2, color: ink('ink') });
     }
     drawMarks();
+    drawKeys();
   }
   // line and point surfaces, drawn thinly so people see where they are
   function drawMarks() {
@@ -2392,6 +3008,15 @@
     V.setLayer('points', Q.length ? { type: 'points', pos: Float32Array.from(Q.flatMap(q => q.p)), size: 9, color: ink('spark') } : null);
   }
   const layersSoon = later(() => refresh(), 90);
+  // how much taller a long thin 2D flow is drawn when that is switched on: enough to fill the picture
+  const tall = () => {
+    if (!A.view.stretch || !A.geo || is3()) return 1;
+    const b = A.geo.bounds,
+      w = b.hi[0] - b.lo[0],
+      e = b.hi[1] - b.lo[1],
+      c = $('#view');
+    return +Math.max(1, (w / e) * 0.55 * ((c.clientHeight || 500) / (c.clientWidth || 800))).toPrecision(2);
+  };
   // change what is shown; nested groups merge
   function viewSet(o, say = true) {
     const v = A.view;
@@ -2404,7 +3029,8 @@
       const m = Math.max(-V.range[0], V.range[1]);
       v.range = [-m, m];
     }
-    if (V) V.set({ zones: zonesShown(), mesh: v.mesh, outline: v.outline });
+    if (V) V.set({ zones: zonesShown(), mesh: v.mesh, outline: v.outline, stretch: tall() });
+    if ('stretch' in o && V) (V.fit(), drawLegend());
     if (['planes', 'rakes', 'points', 'iso'].some(k => k in o) && A.setup.monitors.some(m => m.surface)) applySoon();
     const only = Object.keys(o).every(k => ['mesh', 'outline', 'names', 'zones', 'opacity'].includes(k));
     if (!only) {
@@ -2413,6 +3039,7 @@
         drawLegend();
       } else layersSoon();
     }
+    if (['planes', 'rakes', 'points'].some(k => k in o)) (typing1 || quiet ? noteSurfaces : noteSoon)();
     drawTools();
     placeLabels();
     drawOutline();
@@ -2420,6 +3047,27 @@
     drawLegend();
     autosave();
   }
+  // planes, lines and points as the commands that make them. Whatever changes, by a name, a box or a drag, is written once it rests
+  let typing1 = 0; // a line of the console is being carried out: it is on record already
+  const surfaceLines = () => {
+    const f = v => +(+v).toPrecision(6),
+      at = p => p.slice(0, A.geo.dim).map(f).join(',');
+    return new Map([
+      ...A.view.planes.map(p => [p.name, planeAxis(p) >= 0 ? `plane ${AXES[planeAxis(p)]} ${f(p.origin[planeAxis(p)])} ${quote(p.name)}` : `plane ${p.normal.map(f).join(',')} ${at(p.origin)} ${quote(p.name)}`]),
+      ...A.view.rakes.map(q => [q.name, `line ${at(q.a)} ${at(q.b)} ${quote(q.name)}`]),
+      ...A.view.points.map(q => [q.name, `point ${at(q.p)} ${quote(q.name)}`])
+    ]);
+  };
+  let onRecord = new Map();
+  const noteSurfaces = () => A.geo && (onRecord = surfaceLines()),
+    noteSoon = later(() => {
+      if (!A.geo) return;
+      const now = surfaceLines(),
+        was = onRecord;
+      onRecord = now;
+      for (const n of was.keys()) if (!now.has(n)) echo('delete-surface ' + quote(n));
+      for (const [n, l] of now) if (was.get(n) !== l) echo(l);
+    }, 500);
   function sayView(k, v, all = {}) {
     const f = v => (v && v.toPrecision ? +v.toPrecision(5) : v);
     const run1 = q => `from ${quote(q.from === 'surface' ? q.surface : seedsOf(q).zone)}`,
@@ -2432,6 +3080,7 @@
         smooth: () => 'node-values ' + (v ? 'on' : 'off'),
         log: () => 'log-scale ' + (v ? 'on' : 'off'),
         mesh: () => 'edges ' + (v ? 'on' : 'off'),
+        stretch: () => 'stretch ' + (v ? 'on' : 'off'),
         names: () => 'zone-names ' + (v ? 'on' : 'off'),
         zones: () => (Object.values(v).every(x => x === undefined) ? 'show-all' : Object.keys(v).length === 1 ? (Object.values(v)[0] ? '' : 'hide ' + quote(Object.keys(v)[0])) : Object.values(v).some(Boolean) ? 'show-only ' + Object.keys(v).filter(k => v[k]).map(quote).join(' ') : ''),
         vectors: () => ('on' in v || 'n' in v ? `vectors ${A.view.vectors.on ? 'on ' + A.view.vectors.n : 'off'}` : ''),
@@ -2443,16 +3092,14 @@
           const q = A.view.particles;
           return !('on' in v) ? '' : !q.on ? 'particle-tracks off' : q.from === 'zone' || q.from === 'surface' ? `particle-tracks ${run1(q)} d=${q.d} rho=${q.rho} n=${q.n}` : '';
         },
-        planes: () => (p => (p && planeAxis(p) >= 0 ? `plane ${AXES[planeAxis(p)]} ${f(p.origin[planeAxis(p)])}` : ''))(v[v.length - 1]),
-        rakes: () => (q => (q ? `line ${q.a.slice(0, A.geo.dim).map(f).join(',')} ${q.b.slice(0, A.geo.dim).map(f).join(',')} ${quote(q.name)}` : ''))(v[v.length - 1]),
-        points: () => (q => (q ? `point ${q.p.slice(0, A.geo.dim).map(f).join(',')} ${quote(q.name)}` : ''))(v[v.length - 1]),
         iso: () => ('on' in v || 'value' in v ? (A.view.iso.on ? `iso-surface ${A.view.iso.field} ${f(A.view.iso.value)}` : 'iso-surface off') : '')
       };
     t.all = all;
     const s = t[k] && t[k]();
     if (s) echo(s);
   }
-  const act = p => Promise.resolve(p).catch(e => (log(e.message, 'err'), toast(e.message)));
+  // with a mesh on screen, this one message means that something was asked while one mesh was being replaced by the next
+  const act = p => Promise.resolve(p).catch(e => e.told || (e.message === 'Build a mesh first.' && A.geo) || (log(e.message, 'err'), toast(e.message)));
 
   /* ---------- names in the view ---------- */
   function placeLabels() {
@@ -2545,7 +3192,7 @@
   function drawLegend() {
     const el = $('#legend');
     if (!A.setup || !MR.Viewer) return;
-    el.hidden = sk.on || !A.view.fill;
+    el.hidden = sk.on || !scaleShown();
     $('#what-box').hidden = sk.on;
     const v = A.view,
       sig = JSON.stringify([shownFields().map(f => f.id), v.custom, v.field, v.fill]);
@@ -2578,7 +3225,7 @@
       el.replaceChildren(h('div.bar', {}, bar.grad, h('i.mark', { hidden: true }), bar.ticks, bar.hi, bar.lo));
     }
     const u = unitOf(v.field);
-    $('#what-unit').textContent = v.fill && u ? U.label(u) : '';
+    $('#what-unit').textContent = (v.fill && u ? U.label(u) : '') + (v.fill && !A.solved && !sk.on ? (u ? ', ' : '') + 'starting guess' : '') + (tall() > 1 ? `${v.fill && (u || !A.solved) ? ', ' : ''}height × ${tall()}` : '');
     $('#tab-note').textContent = picking ? $('#tab-note').textContent : '';
     if (el.hidden) return;
     const H = bar.ticks.clientHeight || 400,
@@ -2589,101 +3236,23 @@
     bar.ticks.replaceChildren(...L.slice(1, -1).map(([t, text]) => h('span', { style: `bottom:${t * 100}%` }, text)));
   }
 
-  /* ---------- mouse buttons ----------
-     The viewer has fixed buttons of its own. Drags that should do something else are caught here before they reach it.
-     map: what dragging does in 3D for left, middle, right; +shift and +ctrl for extra keys. In 2D there is nothing to rotate, so that button pans. */
+  /* ---------- mouse buttons: what a drag does in 3D. In 2D there is nothing to rotate, so that button pans ---------- */
   const MOUSE = [
-      { id: 'zoombox', label: 'Left Rotates, Middle Zooms, Right Pans', map: { 0: 'rotate', 1: 'box', 2: 'pan' } },
-      { id: 'pan', label: 'Left Rotates, Middle Pans, Right Zooms', map: { 0: 'rotate', 1: 'pan', 2: 'zoom' } },
-      { id: 'middle', label: 'Middle Rotates, Ctrl + Middle Pans, Shift + Middle Zooms', map: { 0: 'none', 1: 'rotate', '1ctrl': 'pan', '1shift': 'zoom', 2: 'box' } },
-      { id: 'leftpan', label: 'Left Pans, Middle Rotates, Right Zooms', map: { 0: 'pan', 1: 'rotate', 2: 'zoom' } }
+      { id: 'zoombox', label: 'Left Rotates, Middle Zooms, Right Pans', map: { left: 'rotate', middle: 'box', right: 'pan' } },
+      { id: 'pan', label: 'Left Rotates, Middle Pans, Right Zooms', map: { left: 'rotate', middle: 'pan', right: 'zoom' } },
+      { id: 'middle', label: 'Middle Rotates, Ctrl + Middle Pans, Shift + Middle Zooms', map: { left: 'none', middle: 'rotate', ctrlMiddle: 'pan', shiftMiddle: 'zoom', right: 'box' } },
+      { id: 'leftpan', label: 'Left Pans, Middle Rotates, Right Zooms', map: { left: 'pan', middle: 'rotate', right: 'zoom' } }
     ],
     DOES = { rotate: 'Rotate', pan: 'Pan', zoom: 'Zoom (drag up or down)', box: 'Zoom to a box (drag right; drag left to zoom out)', none: 'Select only' },
-    mouse = { id: MOUSE.some(m => m.id === store.get('mouse')) ? store.get('mouse') : 'zoombox' },
-    mouseNow = () => MOUSE.find(m => m.id === mouse.id);
-  function dragDoes(e) {
-    const m = mouseNow().map;
-    if (e.button === 0 && e.shiftKey) return 'pan';
-    if (e.button === 0 && (e.ctrlKey || e.metaKey)) return 'zoom';
-    const d = (e.ctrlKey && m[e.button + 'ctrl']) || (e.shiftKey && m[e.button + 'shift']) || m[e.button] || 'none';
-    return !is3() && (d === 'rotate' || d === 'none') ? 'pan' : d;
-  }
-  function wireMouse() {
-    const box = $('#view'),
-      cv = $('#gl'),
-      ours = new WeakSet(); // clicks handed on to the viewer
-    let drag = null;
-    const stopIt = e => (e.stopImmediatePropagation(), e.preventDefault());
-    box.addEventListener(
-      'pointerdown',
-      e => {
-        if (e.target !== cv || e.pointerType === 'touch' || ours.has(e) || !V || V.ok === false || sk.on) return;
-        const does = dragDoes(e),
-          own = is3() && e.button === 0 && !e.shiftKey ? 'rotate' : 'pan';
-        if (does === own || e.button > 2) return;
-        stopIt(e);
-        cv.focus({ preventScroll: true });
-        drag = { does, id: e.pointerId, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, moved: false, down: e };
-        try {
-          box.setPointerCapture(e.pointerId);
-        } catch (_) {
-          /* the pointer is already gone */
-        }
-      },
-      true
-    );
-    const local = (x, y) => (r => [x - r.left, y - r.top, r.width, r.height])(cv.getBoundingClientRect());
-    addEventListener(
-      'pointermove',
-      e => {
-        if (!drag || e.pointerId !== drag.id) return;
-        e.stopImmediatePropagation();
-        if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
-        drag.moved = true;
-        const dx = e.clientX - drag.x,
-          dy = e.clientY - drag.y,
-          cam = V.camera;
-        drag.x = e.clientX;
-        drag.y = e.clientY;
-        if (drag.does === 'rotate') V.camera = { ...cam, yaw: cam.yaw - dx * 0.0085, pitch: cam.pitch + dy * 0.0085 };
-        else if (drag.does === 'pan') V._pan(dx, dy);
-        else if (drag.does === 'zoom') V._zoom(Math.exp(dy * 0.006), ...local(drag.x0, drag.y0).slice(0, 2));
-        else if (drag.does === 'box') {
-          const [x0, y0] = local(drag.x0, drag.y0),
-            [x1, y1] = local(e.clientX, e.clientY),
-            z = $('#zoombox');
-          z.hidden = false;
-          z.classList.toggle('out', x1 < x0);
-          Object.assign(z.style, { left: Math.min(x0, x1) + 'px', top: Math.min(y0, y1) + 'px', width: Math.abs(x1 - x0) + 'px', height: Math.abs(y1 - y0) + 'px' });
-        }
-      },
-      true
-    );
-    const end = e => {
-      if (!drag || e.pointerId !== drag.id) return;
-      e.stopImmediatePropagation();
-      const d = drag;
-      drag = null;
-      $('#zoombox').hidden = true;
-      if (e.type === 'pointercancel') return;
-      if (!d.moved) {
-        // a click, not a drag: let the viewer pick or open its menu as usual
-        for (const type of ['pointerdown', 'pointerup']) {
-          const q = new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: d.id, pointerType: d.down.pointerType, button: d.down.button, buttons: type === 'pointerdown' ? 1 : 0, clientX: d.x0, clientY: d.y0, shiftKey: d.down.shiftKey, ctrlKey: d.down.ctrlKey, metaKey: d.down.metaKey });
-          ours.add(q);
-          cv.dispatchEvent(q);
-        }
-      } else if (d.does === 'box') {
-        const [x0, y0, W, H] = local(d.x0, d.y0),
-          [x1, y1] = local(e.clientX, e.clientY),
-          f = Math.max(Math.abs(x1 - x0) / W, Math.abs(y1 - y0) / H);
-        if (f < 0.01) return;
-        V._pan(W / 2 - (x0 + x1) / 2, H / 2 - (y0 + y1) / 2);
-        V._zoom(x1 > x0 ? f : 1 / f, W / 2, H / 2);
-      }
-    };
-    addEventListener('pointerup', end, true);
-    addEventListener('pointercancel', end, true);
+    mouseNow = () => MOUSE.find(m => m.id === store.get('mouse')) || MOUSE[0],
+    useMouse = () => (MR.Viewer.mouse = { shiftLeft: 'pan', ctrlLeft: 'zoom', ...mouseNow().map });
+  // the frame of a drag that zooms to a box
+  function band(b) {
+    const z = $('#zoombox');
+    z.hidden = !b;
+    if (!b) return;
+    z.classList.toggle('out', b.x1 < b.x0);
+    Object.assign(z.style, { left: Math.min(b.x0, b.x1) + 'px', top: Math.min(b.y0, b.y1) + 'px', width: Math.abs(b.x1 - b.x0) + 'px', height: Math.abs(b.y1 - b.y0) + 'px' });
   }
   function mouseSheet() {
     const body = h('div'),
@@ -2691,9 +3260,9 @@
         const m = mouseNow().map,
           row = (b, d) => h('tr', {}, h('td', {}, b), h('td', {}, d));
         body.replaceChildren(
-          h('div.checks.radio', { role: 'radiogroup', 'aria-label': 'Mouse buttons' }, ...MOUSE.map(q => h('label', {}, h('input', { type: 'radio', name: 'mouse', checked: q.id === mouse.id, onchange: () => ((mouse.id = q.id), store.set('mouse', q.id), draw()) }), q.label))),
+          h('div.checks.radio', { role: 'radiogroup', 'aria-label': 'Mouse buttons' }, ...MOUSE.map(q => h('label', {}, h('input', { type: 'radio', name: 'mouse', checked: q.id === mouseNow().id, onchange: () => (store.set('mouse', q.id), useMouse(), draw()) }), q.label))),
           h('h3', {}, 'What Each Button Does Now'),
-          h('div.table', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Drag With'), h('th', {}, 'In 3D (In 2D, Rotate Becomes Pan)'))), h('tbody', {}, row('Left', DOES[m[0]]), row('Middle', DOES[m[1]]), m['1ctrl'] ? row('Ctrl + Middle', DOES[m['1ctrl']]) : '', m['1shift'] ? row('Shift + Middle', DOES[m['1shift']]) : '', row('Right', DOES[m[2]]), row('Shift + Left', DOES.pan), row('Ctrl + Left', DOES.zoom)))),
+          h('div.table', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Drag With'), h('th', {}, 'In 3D (In 2D, Rotate Becomes Pan)'))), h('tbody', {}, row('Left', DOES[m.left]), row('Middle', DOES[m.middle]), m.ctrlMiddle ? row('Ctrl + Middle', DOES[m.ctrlMiddle]) : '', m.shiftMiddle ? row('Shift + Middle', DOES[m.shiftMiddle]) : '', row('Right', DOES[m.right]), row('Shift + Left', DOES.pan), row('Ctrl + Left', DOES.zoom)))),
           h('p.note', {}, 'Always: the wheel zooms to the pointer, a click selects a boundary, a double click centers the view, and a right click opens a menu. On a touch screen, one finger rotates or pans and two fingers pan and zoom.')
         );
       };
@@ -2712,6 +3281,13 @@
     } else if (!A.solved) s.textContent = `${plural(A.geo.nc, 'cell')}, ready to calculate`;
     else s.textContent = [transient() ? `Flow time ${U.text(A.time, 's')}` : plural(A.iter, 'iteration'), trace.res.cont ? `continuity ${fmt(trace.res.cont[trace.res.cont.length - 1], 2)}` : '', plural(A.geo.nc, 'cell')].filter(Boolean).join('  ·  ');
   }
+  // a chart next to the picture, or one thing at a time
+  function beside(on, keep = true) {
+    A.split = on;
+    if (keep) store.set('split', on);
+    if (on && !A.side) A.side = 'residuals';
+    go(on && !keep ? 'graphics' : A.tab || 'graphics');
+  }
   function drawRunbar() {
     const b = $('#b-run'),
       n = $('#run-n');
@@ -2723,15 +3299,22 @@
     $('#b-init').disabled = !A.geo || sk.on;
     if (document.activeElement !== $('#case-name')) $('#case-name').value = A.name;
   }
+  const roomy = () => !!A.split && innerWidth >= 1000 && $('#stage').clientWidth >= 640; // side by side only where both can be read
   function go(tab, focus) {
+    const all = $('#panes'),
+      two = roomy() && !sk.on;
+    if (tab !== 'graphics') A.side = tab;
     for (const t of ['graphics', 'residuals', 'monitors', 'plot']) {
       const b = $('#t-' + t),
         onIt = t === tab;
       b.setAttribute('aria-selected', String(onIt));
       b.tabIndex = onIt ? 0 : -1;
-      $('#pane-' + t).hidden = !onIt;
+      $('#pane-' + t).hidden = two ? t !== 'graphics' && t !== (A.side || 'residuals') : !onIt;
       if (onIt && focus) b.focus();
     }
+    all.classList.toggle('two', two);
+    all.classList.toggle('over', two && all.clientWidth < 1.25 * all.clientHeight);
+    $('#b-split').setAttribute('aria-pressed', String(!!A.split));
     A.tab = tab;
     drawCharts();
     if (tab === 'plot') drawPlot();
@@ -2752,7 +3335,7 @@
   const isOn = b => (b ? 'On' : 'Off');
   // current choice shown beside each entry
   const CHOICE = {
-    mesh: () => (A.geo ? A.geo.nc.toLocaleString('en-US') + (A.geo.nc < 1e4 ? ' cells' : '') : ''),
+    mesh: () => (A.draft && !sk.on ? 'Not Rebuilt' : A.geo ? A.geo.nc.toLocaleString('en-US') + (A.geo.nc < 1e4 ? ' cells' : '') : ''),
     general: s => (transient() ? 'Transient' : 'Steady'),
     models: s => shortVisc(s) + (energyOn() ? ', Energy' : '') + (s.models.scalar ? ', Tracer' : ''),
     viscous: s => shortVisc(s),
@@ -2781,7 +3364,7 @@
   const shortVisc = s => ({ inviscid: 'Inviscid', laminar: 'Laminar', sa: 'Spalart-Allmaras', ke: 'k-epsilon', rng: 'RNG k-epsilon', rke: 'Realizable k-epsilon', kw: 'k-omega', sst: 'SST k-omega', les: 'LES', smag: 'LES', dsmag: 'LES', sstdes: 'DES', sades: 'DES' })[s.models.visc] || optionLabel('models.visc', s.models.visc);
   const bcIcon = t => (/inlet/.test(t) ? 'inlet' : /outlet|outflow/.test(t) ? 'outlet' : t === 'symmetry' ? 'symmetry' : t === 'axis' ? 'axis' : t === 'far-field' ? 'far' : /inter/.test(t) ? 'axis' : 'wall');
   const GROUPS = [['mesh', 'Mesh'], ['setup', 'Setup'], ['solution', 'Solution'], ['results', 'Results'], ['help', 'Help']],
-    AFTER = { motion: 'bcs', devices: 'bcs', adapt: 'mesh', study: 'run' }; // add-on entries that belong next to one of ours
+    AFTER = { motion: 'bcs', devices: 'bcs', adapt: 'mesh', study: 'run', parallel: 'run' }; // add-on entries that belong next to one of ours
   // every entry in order, as [group name, [entries]]; an entry's children follow it and carry its id as parent
   function entries() {
     const s = A.setup,
@@ -2895,12 +3478,12 @@
     return [MR.titleCase(z.type || 'fluid'), c.porous ? 'Porous' : '', ['fx', 'fy', 'fz', 'q'].some(k => c[k] !== undefined && c[k] !== '' && c[k] !== 0) ? 'Source' : ''].filter(Boolean).join(', ');
   };
   // earlier entry names and '#section' links, kept so that search, add-ons and old cases still land in the right place
-  const MOVED = { 'monitors#add': 'reportdefs', 'monitors#list': 'reportdefs', 'lines#particles': 'tracks', 'lines#streamlines': 'lines', 'planes#iso': 'iso', 'plots#overlay': 'xyplot', 'plots#export': 'xyplot', 'reports#forces': 'forces', 'reports#flux': 'fluxes', 'reports#surface': 'surfint', 'reports#volume': 'volint', 'reports#probe': 'point', 'contours#surfaces': 'meshview', guide: 'ext:guide' };
+  const MOVED = { 'monitors#add': 'reportdefs', 'monitors#list': 'reportdefs', 'lines#particles': 'tracks', 'lines#streamlines': 'lines', 'planes#iso': 'iso', 'plots#overlay': 'xyplot', 'plots#export': 'xyplot', 'reports#forces': 'forces', 'reports#flux': 'fluxes', 'reports#surface': 'surfint', 'reports#volume': 'volint', 'reports#probe': 'point', 'contours#surfaces': 'meshview', guide: 'ext:guide', compare: 'xyplot' };
   function place(id, focus) {
     if (focus && MOVED[id + focus]) return { id: MOVED[id + focus], focus: /#(add|overlay|export|list)$/.test(focus) ? focus : '' };
     if (focus && id === 'monitors' && focus.startsWith('conv.')) return { id: 'residuals', focus };
     if (id === 'boundaries') return { id: 'bcs', focus };
-    if (MOVED[id]) return { id: MOVED[id], focus };
+    if (MOVED[id]) return { id: MOVED[id], focus: focus || (id === 'compare' ? '#overlay' : '') };
     if (/^(bc|cell):/.test(id) || panelDef(id)) return { id, focus };
     return panelDef('ext:' + id) ? { id: 'ext:' + id, focus } : { id, focus };
   }
@@ -2960,7 +3543,7 @@
     const L = actionsFor(id, at).filter(Boolean);
     if (L.length) openMenu(at, L);
   };
-  const typeMenu = (z, at) => openMenu(at, [{ head: 'Type of ' + z }, ...MR.schema.bcTypes.map(t => ({ label: t[1], check: A.setup.bc[z].type === t[0], do: () => setType(z, t[0]) }))]);
+  const typeMenu = (z, at) => openMenu(at, [{ head: 'Type of ' + z }, ...typesFor(z).map(t => ({ label: t[1], check: A.setup.bc[z].type === t[0], do: () => setType(z, t[0]) }))]);
   const shows = (k, o = {}) => ({ label: A.view[k].on ? 'Hide' : 'Display', do: () => (go('graphics'), viewSet({ [k]: { on: !A.view[k].on, ...o } })) });
   // actions on one boundary, shared by the outline, the list of zones and the picture
   const zoneActions = (z, at, inView) => {
@@ -3005,7 +3588,7 @@
       resplot: () => [{ label: 'Plot', do: () => showPane('residuals') }, { label: 'Convergence Criteria…', do: () => select('residuals', { focus: 'conv.on' }) }],
       monitors: () => [edit, { label: 'Plot Residuals', do: () => showPane('residuals') }, { label: 'Plot Report Definitions', do: () => showPane('monitors') }],
       reportdefs: () => [edit, { label: 'New…', do: () => select('reportdefs', { focus: '#add' }) }, { label: 'Plot', do: () => showPane('monitors') }],
-      init: () => [edit, { label: 'Initialize', off: A.running, do: () => initCase() }, { label: 'Patch…', do: () => select('init', { focus: '#patch' }) }],
+      init: () => [edit, { label: 'Initialize', off: A.running, do: startOver }, { label: 'Patch…', do: () => select('init', { focus: '#patch' }) }],
       run: () => [edit, { label: A.running ? 'Stop' : 'Calculate', do: () => (A.running ? stop() : run()) }, { label: 'Check Case', do: checkCase }],
       meshview: () => [edit, { label: 'Display', do: () => exec('display mesh') }, { label: 'Edges', check: A.view.mesh, do: () => viewSet({ mesh: !A.view.mesh }) }],
       contours: () => [edit, { label: A.view.fill ? 'Hide' : 'Display', do: () => (go('graphics'), viewSet({ fill: !A.view.fill })) }, { label: 'Auto Range', check: !A.view.range, do: () => viewSet({ range: A.view.range ? null : V.range.slice() }) }],
@@ -3033,6 +3616,8 @@
     const s = A.setup;
     if (f.type === 'heading') return h('h3', {}, f.label);
     if (f.type === 'note') return h('p.note', {}, f.label);
+    if (f.type === 'space')
+      return h('div.row', { 'data-sec': 'space' }, h('label', { for: 'space' }, f.label), h('div.ctl', {}, menuOf('space', A.geo.axi ? 'axi' : 'planar', [['planar', 'Planar'], ['axi', 'Axisymmetric']], v => act(setSpace(v === 'axi').finally(() => panelSoon())))), h('div.help', {}, f.help));
     if (f.type === 'fixed') return h('div.row', {}, h('span.lab', {}, f.label), h('div.ctl.fixed', {}, safe(() => f.value(s, A.geo)) || ''), f.help ? h('div.help', {}, f.help) : '');
     const path = base + f.path,
       id = 'f' + ++rowN,
@@ -3054,7 +3639,7 @@
       else {
         ctl = h('select.in', { id, 'data-path': path, onchange: e => set(path, L[e.target.selectedIndex][0]) }, ...L.map(o => h('option', { value: String(o[0]) }, o[1])));
         ctl.value = String(v === undefined ? (f.def !== undefined ? f.def : L[0][0]) : v);
-        wide = L.some(o => o[1].length > 25);
+        wide = L.some(o => o[1].length > 18);
       }
     } else if (f.type === 'bool') ctl = h('label.switch', {}, h('input', { type: 'checkbox', id, 'data-path': path, checked: v === undefined ? !!f.def : !!v, onchange: e => set(path, e.target.checked) }), h('span'));
     else if (f.type === 'vec3') {
@@ -3095,7 +3680,7 @@
         inputmode: expr || text || MR.units ? null : 'decimal',
         autocomplete: 'off',
         spellcheck: 'false',
-        placeholder: f.opt ? (base.startsWith('init') || f.path.startsWith('init') ? 'as at the inlet' : '0') : null,
+        placeholder: f.hint || (f.opt ? (f.path.startsWith('init') && !(s.init.mode === 'values' && /^init\.[uvwps]$/.test(f.path)) ? 'as at the inlet' : '0') : null),
         onchange: e => {
           const raw = e.target.value.trim();
           if (e.target.value === e.target.defaultValue && !A.bad[path]) return; // untouched: do not re-round it
@@ -3112,6 +3697,8 @@
             delete A.bad[path];
             delete badText[path];
             set(path, x);
+            if (raw === '' && x === 0) e.target.value = '0';
+            else if (!text && isNum(x)) e.target.value = U.edit(+x, f.unit).text; // 72 F reads as kelvin at once
             if (coerce.note) toast(coerce.note);
           } catch (err) {
             say(err.message);
@@ -3380,7 +3967,7 @@
     ];
   }
   const typeSelect = (zone, id) => {
-    const s = h('select.in', { id, 'aria-label': 'Type of ' + zone, 'data-path': 'type.' + zone, onchange: e => setType(zone, e.target.value) }, ...MR.schema.bcTypes.map(t => h('option', { value: t[0] }, t[1])));
+    const s = h('select.in', { id, 'aria-label': 'Type of ' + zone, 'data-path': 'type.' + zone, onchange: e => setType(zone, e.target.value) }, ...typesFor(zone).map(t => h('option', { value: t[0] }, t[1])));
     s.value = A.setup.bc[zone].type;
     return s;
   };
@@ -3476,7 +4063,7 @@
       z = (chosen.cells = Z.includes(chosen.cells) ? chosen.cells : Z[0]),
       kinds = MR.schema.cellTypes || [['fluid', 'Fluid']],
       cur = A.geo.cellZones.find(q => q.name === z) || {},
-      ty = menuOf('czt', cur.type || 'fluid', kinds, v => act(meshOp({ op: 'zonetype', name: z, type: v }).then(() => select('cells'))));
+      ty = menuOf('czt', cur.type || 'fluid', kinds, v => act(changeMesh({ op: 'zonetype', name: z, type: v }).then(() => select('cells'))));
     return [
       ...zoneList('cells', A.geo.cellZones.map(q => [q.name, cellNote(q), 'box'])),
       h('div.row', {}, h('label', { for: 'czt' }, 'Type'), h('div.ctl', {}, ty), kinds.length < 2 ? h('div.help', {}, 'Every cell zone is a fluid in this version. Solid parts are not included.') : ''),
@@ -3510,7 +4097,7 @@
               if (!n || !t) return toast('Give the region a name and a condition.');
               drop('mk-name', 'mk-expr');
               echo(`mesh mark ${quote(n)} ${t}`);
-              act(meshOp({ op: 'mark', name: n, expr: t, type: type ? type.value : 'fluid' }).then(() => select('cell:' + n)));
+              act(changeMesh({ op: 'mark', name: n, expr: t, type: type ? type.value : 'fluid' }).then(g => g && select('cell:' + n)));
             }
           },
           'Create'
@@ -3563,6 +4150,7 @@
   function resetPart(k) {
     remember(k);
     A.setup[k] = clone(MR.defaultSetup()[k]);
+    if (k === 'controls') suggestMomentum(false);
     log(`${k === 'methods' ? 'Solution methods' : 'Under-relaxation factors'} are back at their defaults.`, 'ok');
     applySoon();
     changed(k);
@@ -3595,7 +4183,23 @@
     applySoon();
     changed('monitors');
   }
-  const monitorLine = m => (m.kind === 'coef' && /drag|lift/.test(m.dir) ? `monitor ${m.dir} ${m.zones.map(quote).join(' ')}` : m.kind === 'point' ? `monitor ${m.field} at ${m.point.join(',')}` : m.kind === 'surface' || m.kind === 'flow' ? `monitor ${m.kind === 'flow' ? 'mass-flow' : m.field} on ${quote(m.zone || m.surface)}` : `# report definition ${m.name}`);
+  // the console line that makes this report definition again
+  const monitorLine = m => {
+    const Z = (m.zones || []).map(quote).join(' '),
+      at = () => quote(m.zone || m.surface || ''),
+      how = m.how && m.how !== 'area' ? ' ' + Object.keys(HOWS).find(k => HOWS[k] === m.how && !VOLS.test(k)) : '',
+      line = {
+        coef: () => `${m.dir}${m.angle ? ' angle=' + m.angle : ''} ${Z}`,
+        moment: () => `moment ${m.axis || 'z'} ${Z}`,
+        force: () => `force-${m.dir} ${Z}`,
+        point: () => `${m.field} at ${m.point.join(',')}`,
+        surface: () => `${m.field}${how} on ${at()}`,
+        flow: () => `mass-flow on ${at()}`,
+        vflow: () => `volume-flow on ${at()}`,
+        volume: () => `${Object.keys(HOWS).find(k => VOLS.test(k) && HOWS[k] === (m.how || 'mean'))} ${m.field}`
+      }[m.kind]();
+    return `monitor ${line} name="${String(m.name).replace(/"/g, '')}"`;
+  };
   const mform = { kind: 'drag', zones: null, on: '', field: 'temperature', how: 'area', point: [0, 0, 0], angle: 0, edit: '' },
     MKINDS = [
       ['drag', 'Drag Coefficient'],
@@ -3606,11 +4210,12 @@
       ['forcez', 'Force, Z'],
       ['surface', 'Surface Report'],
       ['flow', 'Mass Flow Rate'],
+      ['vflow', 'Volume Flow Rate'],
       ['volume', 'Volume Report'],
       ['point', 'Value at a Point']
     ];
   function editMonitor(m) {
-    Object.assign(mform, { edit: m.id, kind: m.kind === 'coef' ? m.dir : m.kind === 'force' ? 'force' + m.dir : m.kind, zones: m.zones ? m.zones.slice() : mform.zones, on: m.zone || m.surface || '', field: m.field || mform.field, how: m.how || mform.how, point: m.point ? m.point.slice() : mform.point, angle: m.angle || 0 });
+    Object.assign(mform, { edit: m.id, kind: m.kind === 'coef' ? m.dir : m.kind === 'force' ? 'force' + m.dir : m.kind, zones: m.zones ? m.zones.slice() : mform.zones, on: m.zone || m.surface || '', field: m.field || mform.field, how: m.how || mform.how, point: m.point ? m.point.slice() : mform.point, angle: m.angle || 0, axis: m.axis || 'z' });
     kept['mo-name'] = m.name;
     drawPanel(true, '#');
     flash('#add');
@@ -3627,7 +4232,7 @@
     if (!f.zones || !f.zones.every(z => A.setup.bc[z])) f.zones = walls().filter(z => /body|airfoil|part/i.test(z));
     if (!f.zones.length) f.zones = walls().slice(0, 1);
     if (!S.some(s => s.name === f.on)) f.on = (S.find(s => /outlet/.test(s.name)) || S[0]).name;
-    const hows = (f.kind === 'volume' ? VHOW : HOW).filter(o => !/^(flow|size)$/.test(o[0]));
+    const hows = (f.kind === 'volume' ? VHOW : HOW).filter(o => !/^(flow|vflow|size)$/.test(o[0]));
     if (!hows.some(o => o[0] === f.how)) f.how = hows[0][0];
     const save = () => {
       const s = S.find(q => q.name === f.on),
@@ -3637,13 +4242,13 @@
       const m = /drag|lift/.test(f.kind)
           ? { kind: 'coef', dir: f.kind, angle: +f.angle || 0, zones: z.slice(), name: label + (M.some(m => m.name === label && m.id !== f.edit) ? ' of ' + z.join(', ') : '') }
           : f.kind === 'moment'
-            ? { kind: 'moment', axis: 'z', zones: z.slice(), name: label }
+            ? { kind: 'moment', axis: is3() ? f.axis || 'z' : 'z', zones: z.slice(), name: label + (is3() ? ' about ' + (f.axis || 'z').toUpperCase() : '') }
             : force
               ? { kind: 'force', dir: f.kind.slice(5), zones: z.slice(), name: label + ' on ' + z.join(', ') }
               : f.kind === 'surface'
                 ? { kind: 'surface', ...onSurface(s), field: f.field, how: f.how, name: `${fieldLabel(f.field)} on ${s.name}` }
-                : f.kind === 'flow'
-                  ? { kind: 'flow', ...onSurface(s), name: 'Mass Flow Rate on ' + s.name }
+                : /flow/.test(f.kind)
+                  ? { kind: f.kind, ...onSurface(s), name: label + ' on ' + s.name }
                   : f.kind === 'point'
                     ? { kind: 'point', field: f.field, point: f.point.slice(), name: `${fieldLabel(f.field)} at ${f.point.slice(0, A.geo.dim).map(v => fmt(v, 3)).join(', ')}` }
                     : { kind: 'volume', field: f.field, how: f.how, name: `${fieldLabel(f.field)} over the Volume` },
@@ -3662,7 +4267,7 @@
     return [
       section(
         'list',
-        'Report Definitions',
+        '',
         ...M.map(m =>
           h(
             'div.item' + (m.id === f.edit ? '.on' : ''),
@@ -3679,9 +4284,11 @@
         f.edit ? 'Edit ' + ((M.find(m => m.id === f.edit) || {}).name || '') : 'New',
         h('div.row', {}, h('label', { for: 'mo-kind' }, 'Report Type'), h('div.ctl', {}, menuOf('mo-kind', f.kind, kinds, v => ((f.kind = v), (f.how = v === 'volume' ? 'mean' : 'area'), again())))),
         force ? zoneChecks(f.zones, z => (f.zones = z)) : '',
-        /drag|lift/.test(f.kind) ? numRow('mo-angle', 'Flow Direction', f.angle, '°', v => (f.angle = v), 'Angle of the oncoming stream above the x axis. Drag acts along it, lift across it.') : '',
+        ...(/drag|lift/.test(f.kind) ? ways() : []),
+        /drag|lift/.test(f.kind) ? numRow('mo-angle', is3() ? 'Stream Angle' : 'Flow Direction', f.angle, '°', v => (f.angle = v), is3() ? 'Turns the stream from the drag direction towards the lift direction.' : 'Angle of the oncoming stream above the x axis. Drag acts along it, lift across it.') : '',
+        f.kind === 'moment' && is3() ? h('div.row', {}, h('label', { for: 'mo-ax' }, 'Moment Axis'), h('div.ctl', {}, menuOf('mo-ax', f.axis || 'z', [['x', 'X'], ['y', 'Y'], ['z', 'Z']], v => (f.axis = v)))) : '',
         /surface|flow/.test(f.kind) ? h('div.row', {}, h('label', { for: 'mo-zone' }, 'Surface'), h('div.ctl', {}, menuOf('mo-zone', f.on, S.map(s => s.name), v => (f.on = v)))) : '',
-        /surface|volume/.test(f.kind) ? h('div.row', {}, h('label', { for: 'mo-how' }, 'Average or Extreme'), h('div.ctl', {}, menuOf('mo-how', f.how, hows, v => (f.how = v)))) : '',
+        /surface|volume/.test(f.kind) ? h('div.row.wide', {}, h('label', { for: 'mo-how' }, 'Average or Extreme'), h('div.ctl', {}, menuOf('mo-how', f.how, hows, v => (f.how = v)))) : '',
         /surface|point|volume/.test(f.kind) ? h('div.row', {}, h('label', { for: 'mo-field' }, 'Field Variable'), h('div.ctl', {}, fieldSelect('mo-field', f.field, v => (f.field = v)))) : '',
         f.kind === 'point' ? pointRow('mo-pt', 'Point', f.point, v => (f.point = v)) : '',
         f.kind === 'point' && A.view.points.length ? h('div.row', {}, h('label', { for: 'mo-ps' }, 'Point Surface'), h('div.ctl', {}, menuOf('mo-ps', '', [['', 'Choose…'], ...A.view.points.map(p => p.name)], v => v && ((f.point = A.view.points.find(p => p.name === v).p.slice()), again())))) : '',
@@ -3793,6 +4400,8 @@
     if (A.needInit) await initCase({ quiet: true });
     const n = await call('patch', { field: v[0], value: r.expr !== undefined ? r.expr : r.value, cells: o.cells || '', where: o.where || '' });
     if (say) echo(`patch ${v[0]} ${/\s/.test(o.value) ? '"' + o.value + '"' : o.value}${o.cells ? ' in ' + quote(o.cells) : ''}${o.where ? ' where ' + o.where : ''}`);
+    if (n.cells) undo.past.push({ patch: true, what: 'Patch of ' + v[1] });
+    undo.path = '';
     log(n.cells ? `Patched ${v[1].toLowerCase()} in ${plural(n.cells, 'cell')}.` : 'No cell matches that condition, so nothing changed.', n.cells ? 'ok' : 'warn');
     await refresh();
     drawStatus();
@@ -3826,7 +4435,7 @@
       rows[0],
       from,
       ...rows.slice(1),
-      h('div.btns', {}, h('button.btn.main', { onclick: () => act(initCase()) }, 'Initialize')),
+      h('div.btns', {}, h('button.btn.main', { onclick: () => act(startOver()) }, 'Initialize')),
       h('p.note', {}, 'Initializing throws away the current solution. Changing settings and calculating again does not.'),
       section(
         'patch',
@@ -3855,8 +4464,8 @@
       h('div.btns', {}, h('button.btn', { onclick: checkCase }, 'Check Case…')),
       caseNote ? section('check', '', caseNote.length ? caseNote.map(i => h('div.item', {}, h('div.t', {}, i.text), h('button.btn', { onclick: () => select(i.go) }, 'Show'))) : h('p.note', {}, 'No problems found.')) : '',
       ...fieldRows(p.fields),
-      transient() ? h('p.note', {}, `This covers ${U.text(s.run.dt * s.run.steps, 's', 3)} of flow time.${A.courant ? ` Courant number now: ${fmt(A.courant, 3)}.` : ''}`) : '',
-      h('div.btns', {}, h('button.btn.main' + (A.running ? '.stop' : ''), { id: 'p-calc', onclick: () => act(A.running ? stop() : run()) }, icon(A.running ? 'stop' : 'play'), A.running ? 'Stop' : 'Calculate'), h('button.btn', { onclick: () => act(initCase()) }, 'Initialize')),
+      transient() ? h('p.note', {}, `${s.run.advance === 'adaptive' ? 'With the first step size this would cover' : 'This covers'} ${U.text(s.run.dt * s.run.steps, 's', 3)} of flow time.${A.courant ? ` Courant number now: ${fmt(A.courant, 3)}.` : ''}`) : '',
+      h('div.btns', {}, h('button.btn.main' + (A.running ? '.stop' : ''), { id: 'p-calc', onclick: calc }, icon(A.running ? 'stop' : 'play'), A.running ? 'Stop' : 'Calculate'), h('button.btn', { onclick: () => act(startOver()) }, 'Initialize')),
       h('p.note', {}, A.solved ? 'Calculate carries on from the present solution.' : ''),
       A.running ? '' : resTable()
     ];
@@ -3869,7 +4478,7 @@
     step: 'A duct that suddenly gets taller.',
     nozzle: 'A passage that narrows to a throat and opens again.',
     cylinder: 'A round, square or slender bar in a wide stream.',
-    airfoil: 'Any NACA four-digit wing section in a wide stream.',
+    airfoil: 'Any NACA four-digit wing section in a wide stream. The angle of attack turns the section, not the stream, so lift is the force along y. The quarter chord sits at x = 0.',
     plate: 'A thin plate with the stream running along it.',
     tee: 'Two streams that join.',
     fins: 'A row of blocks on the floor of a duct.',
@@ -3878,7 +4487,65 @@
     sketch: 'Your own outline and bodies, drawn or typed.',
     stl: 'A closed part from an STL file, in a box of air.'
   };
-  const groupOf = t => MR.titleCase(t.group || (t.sketch ? 'Your own' : t.three ? '3D' : '2D'));
+  const groupOf = t => (g => ({ 'Heat Transfer': 'Heat', '3D': '3D Shapes' })[g] || g)(groupName(t)),
+    groupName = t => MR.titleCase(t.group || (t.sketch ? 'Your own' : t.three ? '3D' : '2D'));
+  const changedShape = () => {
+    const a = A.draft.params,
+      b = { ...MR.defaults(A.recipe.template), ...A.recipe.params };
+    return Object.keys(a).some(k => String(a[k]) !== String(b[k] === undefined ? a[k] : b[k]));
+  };
+  // sizes and counts a mesher cannot use, said before it tries
+  function shapeError(t, params) {
+    const usual = MR.defaults(t.id);
+    for (const p of t.params) {
+      const v = params[p.k];
+      if (p.opts || p.text || (p.show && !safe(() => p.show(params)))) continue;
+      if (!isNum(v)) return `${MR.titleCase(p.label)} needs a number.`;
+      if (p.min !== undefined && +v < p.min) return `${MR.titleCase(p.label)} cannot be below ${fmt(p.min)}.`;
+      if (p.max !== undefined && +v > p.max) return `${MR.titleCase(p.label)} cannot be above ${fmt(p.max)}.`;
+      if (+usual[p.k] > 0 && !/angle|offset|attack|position|bias/i.test(p.label) && p.min === undefined && !(+v >= 1e-9) && !(+v === 0 && /layer|gap/i.test(p.label))) return `${MR.titleCase(p.label)} must be above zero.`;
+    }
+    return '';
+  }
+  // an outline that crosses itself, doubles a point or encloses nothing cannot be meshed at any cell size
+  function sketchError(d) {
+    const loops = [['The outline', d.outer], ...(d.bodies || []).map(b => ['The body ' + b.name, b.pts])],
+      side = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
+      say = p => p.map(v => fmt(U.to('m')(v), 3)).join(', ');
+    for (const [name, P] of loops) {
+      const n = P.length,
+        size = Math.max(...[0, 1].map(k => Math.max(...P.map(p => p[k])) - Math.min(...P.map(p => p[k])))),
+        area = P.reduce((s, p, i) => s + p[0] * P[(i + 1) % n][1] - P[(i + 1) % n][0] * p[1], 0) / 2;
+      for (let i = 0; i < n; i++) if (Math.hypot(P[i][0] - P[(i + 1) % n][0], P[i][1] - P[(i + 1) % n][1]) < 1e-9 * size) return `${name} has two points in the same place, at ${say(P[i])}. Delete one of them.`;
+      if (n < 400)
+        for (let i = 0; i < n; i++)
+          for (let j = i + 2; j < n; j++) {
+            if (i === 0 && j === n - 1) continue;
+            const [a, b, c, e] = [P[i], P[i + 1], P[j], P[(j + 1) % n]];
+            if (side(a, b, c) * side(a, b, e) < 0 && side(c, e, a) * side(c, e, b) < 0) return `${name} crosses itself: the edge that starts at ${say(a)} meets the one that starts at ${say(c)}. Move a point so that no edges cross.`;
+          }
+      if (!(Math.abs(area) > 1e-6 * size * size)) return `${name} encloses no area: its points lie on one line.`;
+    }
+    return '';
+  }
+  // about how many cells these settings give: the mesh there is, or a usual one of this shape, scaled by the counts and sizes that changed
+  function guessCells(t, params) {
+    const same = A.recipe && A.recipe.template === t.id && A.geo,
+      from = same ? { ...MR.defaults(t.id), ...A.recipe.params } : MR.defaults(t.id),
+      three = t.three || t.stl || /3D/i.test(groupOf(t) + t.name) || +params.depth > 0,
+      dims = three ? 3 : 2,
+      counts = t.params.filter(p => !p.opts && !p.text && (/cells|elements? (along|across|around)|number of/i.test(p.label) || /^n[a-z]?$/.test(p.k)) && !/layer/i.test(p.label)),
+      sizes = t.params.filter(p => !p.opts && !p.text && /element size|cell size/i.test(p.label));
+    if (!sizes.length && counts.length > 1 && counts.every(p => /cells/i.test(p.label)) && !same) return { n: counts.reduce((k, p) => k * +params[p.k], +params.depth > 0 ? +params.nz || 8 : 1), sure: true };
+    let n = same ? A.geo.nc : t.stl ? 160000 : three ? 30000 : 8000,
+      by = 1;
+    const single = counts.length === 1; // one number that sets the fineness everywhere
+    for (const p of counts) by *= Math.max(1e-6, +params[p.k] / (+from[p.k] || 1)) ** (single ? (t.stl ? dims : Math.min(dims, 2)) : 1);
+    for (const p of sizes) by *= ((+from[p.k] || 1) / Math.max(1e-30, +params[p.k])) ** dims;
+    const deep = q => (+q.depth > 0 && !t.three ? +q.nz || 8 : 1);
+    n *= (by * deep(params)) / (same ? deep(from) : 1);
+    return { n, sure: same || by !== 1 };
+  }
   const draftNow = () => {
     if (A.draft) return A.draft;
     if (A.recipe && A.recipe.template && templateOf(A.recipe.template)) return { template: A.recipe.template, params: { ...MR.defaults(A.recipe.template), ...A.recipe.params }, sketch: A.recipe.sketch, extra: A.recipe.extra };
@@ -3891,10 +4558,10 @@
     f.onchange = () => f.files[0] && fn(f.files[0]);
     f.click();
   };
-  const readable = () => ['.msh', '.cas', ...Object.keys(MR.importers || {}).map(k => '.' + k), ...((MR.importers || {}).step ? ['.stp'] : [])].filter((x, i, a) => a.indexOf(x) === i);
+  const readable = () => ['.msh', '.cas', ...Object.keys(MR.importers || {}).map(k => '.' + k), ...((MR.importers || {}).step ? ['.stp'] : []), ...Object.keys(MR.openers || {}).map(k => '.' + k)].filter((x, i, a) => a.indexOf(x) === i);
   function qualityText() {
     const q = A.geo.quality;
-    return `${plural(q.cells, 'cell')}, ${plural(q.faces, 'face')}, ${plural(q.nodes, 'node')}\n  Worst face angle ${fmt(q.maxNon, 3)}°, average ${fmt(q.meanNon, 3)}°\n  Longest cell ${fmt(q.maxAR, 3)} times its width\n  Smallest cell ${fmt(q.minV, 3)}, largest ${fmt(q.maxV, 3)} ${is3() ? 'm³' : 'm²'}`;
+    return `${plural(q.cells, 'cell')}, ${plural(q.faces, 'face')}, ${plural(q.nodes, 'node')}\n  Minimum orthogonal quality ${fmt(q.orth, 3)} (1 is best), maximum skewness ${fmt(q.skew, 3)} (0 is best)\n  Worst face angle ${fmt(q.maxNon, 3)}°, average ${fmt(q.meanNon, 3)}°\n  Longest cell ${fmt(q.maxAR, 3)} times its width\n  Smallest cell ${fmt(q.minV, 3)}, largest ${fmt(q.maxV, 3)} ${is3() ? 'm³' : 'm²'}`;
   }
   const clone2 = d => ({ ...d, params: { ...d.params } }); // keeps file buffers by reference
   // the usual questions about a mesh, answered in the console
@@ -3915,7 +4582,7 @@
     if (wrong.length) for (const w of wrong) log(w, 'err');
     else log('Mesh check done: no problems found.', 'ok');
   }
-  const readMesh = () => pickFile(readable().join(',') + ',.zip,.stl', f => act(openFile(f)));
+  const readMesh = () => desk ? act(desk.ask('mesh')) : pickFile(readable().join(',') + ',.zip,.stl', f => act(openFile(f)));
   PANEL.mesh = () => {
     const d = draftNow(),
       t = d && templateOf(d.template),
@@ -3942,6 +4609,7 @@
       if (!A.draft) A.draft = clone2(d);
       A.draft.params[k] = v;
       panelSoon();
+      drawOutline();
     };
     const rows = [];
     if (t) {
@@ -3952,12 +4620,12 @@
         if (p.opts) {
           const o = h('select.in', { id, onchange: e => put(p.k, e.target.value) }, ...p.opts.map(x => (Array.isArray(x) ? h('option', { value: x[0] }, x[1]) : h('option', {}, x))));
           o.value = v;
-          rows.push(h('div.row', {}, h('label', { for: id }, p.label), h('div.ctl', {}, o), p.help ? h('div.help', {}, p.help) : ''));
+          rows.push(h('div.row', {}, h('label', { for: id }, p.label === 'Shape' ? 'Cross-Section' : p.label), h('div.ctl', {}, o), p.help ? h('div.help', {}, p.help) : ''));
         } else if (p.text) rows.push(h('div.row', {}, h('label', { for: id }, p.label), h('div.ctl', {}, h('input.in', { id, value: v, autocomplete: 'off', onchange: e => put(p.k, e.target.value.trim()) })), p.help ? h('div.help', {}, p.help) : ''));
         else rows.push(numRow(id, p.label, v, p.unit === 'm' ? 'm' : '', x => put(p.k, x), p.help, p));
         if (p.unit && p.unit !== 'm' && !p.opts && !p.text) rows[rows.length - 1].querySelector('.ctl').append(h('span.unit', {}, p.unit));
       }
-      const flat = !t.three && !/axisym/.test(String(d.params.kind || '')) && !t.flat;
+      const flat = !t.three && !/3D/i.test(groupOf(t) + t.name) && !/axisym/.test(String(d.params.kind || '')) && !t.flat;
       if (flat)
         rows.push(
           numRow('p-depth', 'Depth', d.params.depth || 0, 'm', x => put('depth', Math.max(0, x)), 'Leave at 0 to stay in 2D. Any other value stretches the shape into 3D.'),
@@ -3973,10 +4641,18 @@
           own = t.sketch ? { sketch: sk.on ? sk.export() : r.sketch } : {};
         if (t.stl && !r.file && !(A.recipe && A.recipe.template === 'stl')) return toast('Choose an STL file first.');
         const same = A.recipe && A.recipe.template === r.template,
-          diff = Object.entries(r.params).filter(([k, v]) => MR.defaults(r.template)[k] !== v);
+          from = same ? { ...MR.defaults(r.template), ...A.recipe.params } : MR.defaults(r.template),
+          diff = Object.entries(r.params).filter(([k, v]) => from[k] !== v);
+        const wrong = shapeError(t, r.params);
+        if (wrong) return void (log(wrong, 'err'), toast(wrong));
+        const about = guessCells(t, r.params).n,
+          many = MR.desk ? 1e7 : 1.5e6;
+        if (about > many && !(await ask('A Very Large Mesh', `These settings give roughly ${big(about)} cells, which need about ${fmt((about * 1.4) / 1e6, 2)} GB of memory${MR.desk ? '' : '. A browser tab stops at about 4 GB'}. Fewer or larger cells give an answer much sooner.`, [['go', 'Build Anyway'], ['', 'Cancel']]))) return;
+        if (!(await (same ? mayDrop(NEW_MESH, 'Rebuild Mesh') : leave(NEW_SHAPE, 'Build Mesh')))) return;
         echo(`${same ? 'mesh' : 'new ' + r.template} ${diff.map(([k, v]) => k + '=' + (/\s/.test(v) ? '"' + v + '"' : v)).join(' ')}`.trim());
         if (!same) A.name = t.name;
         await buildMesh({ template: r.template, params: r.params, file: r.file, fileName: r.fileName, extra: r.extra, ops: same ? A.recipe.ops : [], ...own }, { keep: same });
+        if (!same) settled();
         go('graphics');
       };
     return [
@@ -3984,7 +4660,7 @@
       t && t.stl ? h('div.btns', {}, h('button.btn', { onclick: () => pickFile('.stl', async f => ((A.draft = { ...clone2(d), file: await f.arrayBuffer(), fileName: f.name }), drawPanel(true, '#'))) }, d.fileName || (A.recipe && A.recipe.stl) || 'Choose an STL file…')) : '',
       t && t.sketch ? sk.panel() : '',
       t ? section('params', '', ...rows) : '',
-      t ? h('div.btns', {}, h('button.btn' + (fresh || sk.on ? '.main' : ''), { id: 'b-build', onclick: () => act(build()) }, A.recipe && A.recipe.template === d.template ? 'Rebuild Mesh' : 'Build Mesh'), fresh || sk.on ? h('button.btn', { onclick: () => ((A.draft = null), sk.leave(true), drawPanel(true, '#')) }, 'Cancel') : '') : '',
+      t ? h('div.btns', {}, h('button.btn' + (fresh || sk.on ? '.main' : ''), { id: 'b-build', onclick: () => act(build()) }, A.recipe && A.recipe.template === d.template ? 'Rebuild Mesh' : 'Build Mesh'), fresh || sk.on ? h('button.btn', { onclick: () => ((A.draft = null), sk.leave(true), drawPanel(true, '#'), drawOutline()) }, 'Cancel') : '') : '',
       section(
         'quality',
         'Mesh Quality',
@@ -4001,6 +4677,8 @@
                 ['Cells', q.cells.toLocaleString('en-US')],
                 ['Faces', q.faces.toLocaleString('en-US')],
                 ['Size', size.map(v => U.show(v, 'm', 3).text).join(' × ') + ' ' + U.label('m')],
+                ['Minimum Orthogonal Quality', `${fmt(q.orth, 3)}, ${q.orth > 0.15 ? 'good' : q.orth > 0.05 ? 'usable' : 'poor'}`],
+                ['Maximum Skewness', `${fmt(q.skew, 3)}, ${q.skew < 0.85 ? 'good' : q.skew < 0.95 ? 'usable' : 'poor'}`],
                 ['Worst Face Angle', `${fmt(q.maxNon, 3)}°, ${rate}`],
                 ['Average Face Angle', fmt(q.meanNon, 3) + '°'],
                 ['Largest Aspect Ratio', fmt(q.maxAR, 3)],
@@ -4019,13 +4697,13 @@
       section(
         'files',
         'Files',
-        h('div.btns', {}, h('button.btn', { onclick: readMesh }, 'Read Mesh…'), ...(saver.ok() ? exporters('mesh').map(x => h('button.btn', { onclick: () => act(exportWith(x.id)) }, 'Write ' + x.label)) : [])),
+        h('div.btns', {}, h('button.btn', { onclick: readMesh }, 'Read Mesh…'), saver.ok() ? h('button.btn', { onclick: exportSheet }, 'Write Mesh…') : ''),
         h('p.note', {}, `Reads ${readable().join(', ')} files. A .msh or .cas file must be saved as text (ASCII).`)
       ),
       toolsSection()
     ];
   };
-  const tool = { a: '', b: '', k: 0.001 };
+  const tool = { a: '', b: '', k: '' };
   function toolsSection() {
     const Z = zoneNames();
     if (!Z.includes(tool.a)) tool.a = Z.find(z => /inlet|left|back/.test(z)) || Z[0];
@@ -4040,9 +4718,9 @@
       'Scale, Periodic and Zones',
       h('div.row', {}, h('label', { for: 'pa' }, 'Periodic Zone'), h('div.ctl', {}, sel('pa', 'a'))),
       h('div.row', {}, h('label', { for: 'pb' }, 'Shadow Zone'), h('div.ctl', {}, sel('pb', 'b')), h('div.help', {}, 'Joins two matching boundaries, so what leaves one enters the other. Drive the flow with a momentum source in the cell zone.')),
-      h('div.btns', {}, h('button.btn', { onclick: () => (echo(`mesh periodic ${quote(tool.a)} ${quote(tool.b)}`), act(meshOp({ op: 'periodic', a: tool.a, b: tool.b }))) }, 'Make Periodic')),
-      numRow('scale', 'Scale Factor', tool.k, '', v => (tool.k = v), 'Use 0.001 when the file was in millimeters.'),
-      h('div.btns', {}, h('button.btn', { onclick: () => (echo('mesh scale ' + tool.k), act(meshOp({ op: 'scale', k: tool.k }))) }, 'Scale')),
+      h('div.btns', {}, h('button.btn', { onclick: () => (echo(`mesh periodic ${quote(tool.a)} ${quote(tool.b)}`), act(changeMesh({ op: 'periodic', a: tool.a, b: tool.b }))) }, 'Make Periodic')),
+      h('div', { 'data-sec': 'scale' }, numRow('scale', 'Scale Factor', tool.k, '', v => (tool.k = v), 'Every size is multiplied by it. Use 0.001 when the file was in millimeters.')),
+      h('div.btns', {}, h('button.btn', { onclick: () => (tool.k > 0 ? (echo('mesh scale ' + tool.k), act(changeMesh({ op: 'scale', k: tool.k }))) : toast('Type a scale factor first.')) }, 'Scale')),
       markForm()
     );
   }
@@ -4117,7 +4795,7 @@
       bar.sig = '';
       if (back && A.geo && V) {
         V.setGeo(A.geo);
-        V.set({ zones: zonesShown(), mesh: A.view.mesh, outline: A.view.outline });
+        V.set({ zones: zonesShown(), mesh: A.view.mesh, outline: A.view.outline, stretch: tall() });
         refresh();
       }
       drawLegend();
@@ -4394,7 +5072,7 @@
             h(
               'table',
               {},
-              h('thead', {}, h('tr', {}, h('th', {}, 'x'), h('th', {}, 'y'), h('th', {}, 'Edge to Next'), h('th'))),
+              h('thead', {}, h('tr', {}, h('th', {}, 'x'), h('th', {}, 'y'), h('th', {}, 'Edge'), h('th'))),
               h(
                 'tbody',
                 {},
@@ -4785,7 +5463,7 @@
     plotDefaults();
     const d = { along: P.along, field: P.field, zone: P.zone, line: o.along ? '' : P.line, axis: P.axis, a: P.a, b: P.b, n: P.n, ...o };
     if (d.line) Object.assign(d, plotOn(d.line)); // where that line is now
-    if (!A.solved) log('There is no solution yet, so the plot shows the starting guess.', 'warn');
+    if (!A.solved && !quiet) log('There is no solution yet, so the plot shows the initial guess.', 'warn');
     const r = await plotData(d);
     if (!r.xs.length) throw Error('That line does not cross the flow.');
     Object.assign(P, { along: d.along, field: d.field, zone: d.zone, line: d.line || '', axis: d.axis, a: d.a, b: d.b });
@@ -4829,6 +5507,15 @@
   function savePlot() {
     if (!panes.plot) throw Error('Make a plot first.');
     return saveFile(fileName('plot') + '.csv', panes.plot.csv());
+  }
+  // the numbers behind the charts of one tab, or of the plot when the picture is up
+  async function saveTab(tab) {
+    if (tab === 'residuals') return drawResiduals(), panes.residuals.save();
+    if (tab !== 'monitors') return drawPlot(), savePlot();
+    const M = A.setup.monitors.filter(m => trace.mon[m.id]),
+      q = s => (/[",]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s),
+      head = [transient() ? 'Time Step' : 'Iteration', ...(transient() ? ['Flow Time (s)'] : []), ...M.map(m => q(m.name + (monitorUnit(m) ? ` (${U.label(monitorUnit(m))})` : '')))];
+    return saveFile(fileName('reports') + '.csv', [head.join(','), ...trace.x.map((x, i) => [x, ...(transient() ? [trace.t[i]] : []), ...M.map(m => (trace.mon[m.id][i] === null ? '' : U.to(monitorUnit(m))(trace.mon[m.id][i])))].join(','))].join('\n'));
   }
   PANEL.xyplot = () => {
     plotDefaults();
@@ -4888,9 +5575,16 @@
   function coefs(F, deg = rep.angle) {
     const r = A.setup.ref,
       q = 0.5 * r.rho * r.U * r.U * r.A || 1,
-      a = (deg * Math.PI) / 180;
-    return { cd: (F.x * Math.cos(a) + F.y * Math.sin(a)) / q, cl: (F.y * Math.cos(a) - F.x * Math.sin(a)) / q, cm: F.mz / (q * r.L || 1) };
+      w = MR.forceWays(r, A.geo.dim, deg),
+      along = v => (F.x * v[0] + F.y * v[1] + F.z * v[2]) / q,
+      m = q * r.L || 1;
+    return { cd: along(w.drag), cl: along(w.lift), cs: along(w.side), cm: F.mz / m, cmx: F.mx / m, cmy: F.my / m };
   }
+  // the coefficients as rows of name and value. In 3D there is a side force, and a moment about each axis
+  const coefRows = c =>
+    is3()
+      ? [['Drag Cd', c.cd], ['Lift Cl', c.cl], ['Side Force Cs', c.cs], ['Moment Cm about X', c.cmx], ['Moment Cm about Y', c.cmy], ['Moment Cm about Z', c.cm]]
+      : [['Drag Cd', c.cd], ['Lift Cl', c.cl], ['Moment Cm', c.cm]];
   const probeFields = () => ['velocity-magnitude', 'x-velocity', 'y-velocity', is3() && 'z-velocity', 'pressure', energyOn() && 'temperature', A.setup.models.scalar && 'tracer', A.setup.material.density === 'ideal-gas' && 'mach-number'].filter(Boolean);
   on('mesh', () => Object.assign(rep, { zones: null, forces: null, flux: null, found: [], vfound: [], probe: null, on: null, cells: '' }));
   on('done', async () => {
@@ -4907,7 +5601,13 @@
     s.value = value;
     return s;
   };
-  const HOW = [['area', 'Area-Weighted Average'], ['mass', 'Mass-Weighted Average'], ['integral', 'Integral'], ['min', 'Minimum'], ['max', 'Maximum'], ['flow', 'Mass Flow Rate'], ['size', 'Area']],
+  // lines of text in columns: the first to the left, the numbers to the right
+  const columns = rows => {
+    const n = Math.max(...rows.map(r => r.length)),
+      wide = Array.from({ length: n }, (_, i) => Math.max(...rows.map(r => String(r[i] === undefined ? '' : r[i]).length)));
+    return rows.map(r => '  ' + r.map((t, i) => (i ? String(t).padStart(wide[i] + 3) : String(t).padEnd(wide[0]))).join('')).join('\n');
+  };
+  const HOW = [['area', 'Area-Weighted Average'], ['mass', 'Mass-Weighted Average'], ['integral', 'Integral'], ['min', 'Minimum'], ['max', 'Maximum'], ['flow', 'Mass Flow Rate'], ['vflow', 'Volume Flow Rate'], ['size', 'Area']],
     VHOW = [['mean', 'Volume-Average'], ['mass', 'Mass-Average'], ['integral', 'Volume Integral'], ['min', 'Minimum'], ['max', 'Maximum'], ['size', 'Volume']];
   function balance() {
     const L = rep.flux.filter(z => z.mdot || z.heat || !/wall|symmetry|axis/.test(z.type)),
@@ -4919,15 +5619,17 @@
       m = into('mdot'),
       q = into('heat');
     return [
-      grid(['Boundary', 'Mass Flow Rate, ' + U.label('kg/s'), ...(e ? ['Heat Transfer Rate, ' + U.label('W')] : []), ...(sc ? ['Tracer'] : [])], [...L.map(z => row(z.name, z.mdot, z.heat, z.scalar)), row('Net', sum('mdot'), sum('heat'), sum('scalar'))], 'The fluxes'),
+      grid(['Boundary', 'Mass, ' + U.label('kg/s'), ...(e ? ['Heat, ' + U.label('W')] : []), ...(sc ? ['Tracer'] : [])], [...L.map(z => row(z.name, z.mdot, z.heat, z.scalar)), row('Net', sum('mdot'), sum('heat'), sum('scalar'))], 'The fluxes'),
       h('p.note', {}, `Positive goes into the domain.${m ? ` Mass is out of balance by ${fmt((100 * Math.abs(sum('mdot'))) / m, 2)}%.` : ''}${e && q ? ` Heat is out of balance by ${fmt((100 * Math.abs(sum('heat'))) / q, 2)}% of what enters.` : ''}${A.geo.dim === 2 && !A.geo.axi ? ' Amounts are per meter of depth.' : ''}`)
     ];
   }
   PANEL.fluxes = () => [
     h('p.lead', {}, 'What passes through each boundary: mass, and heat when the energy equation is on.'),
-    h('div.btns', {}, h('button.btn.main', { onclick: () => act((async () => (echo('report fluxes'), (rep.flux = await call('report.flux')), panelSoon()))()) }, 'Compute')),
+    h('div.btns', {}, h('button.btn.main', { onclick: () => act(doLine('report fluxes')) }, 'Compute')),
     rep.flux ? balance() : ''
   ];
+  // the directions of drag and lift, which every force report of the case shares
+  const ways = () => (is3() ? fieldRows(MR.schema.panels.find(p => p.id === 'ref').fields.filter(f => /^ref\.(along|up)$/.test(f.path || ''))) : []);
   PANEL.forces = () => {
     const W = walls();
     if (!rep.zones || !rep.zones.every(z => A.setup.bc[z])) rep.zones = W.filter(z => /body|airfoil|part|circle|block/i.test(z));
@@ -4937,18 +5639,17 @@
       c = F && coefs(F),
       go1 = async () => {
         if (!rep.zones.length) throw Error('Tick at least one wall zone.');
-        echo('report forces ' + rep.zones.map(quote).join(' '));
-        rep.forces = await call('report.forces', { zones: rep.zones });
-        panelSoon();
+        await doLine('report forces ' + rep.zones.map(quote).join(' '));
       };
     return [
       zoneChecks(rep.zones, z => (rep.zones = z)),
-      numRow('rp-a', 'Flow Direction', rep.angle, '°', v => ((rep.angle = v), panelSoon()), 'Angle of the oncoming stream above the x axis. Drag acts along it, lift across it.'),
+      ...ways(),
+      numRow('rp-a', is3() ? 'Stream Angle' : 'Flow Direction', rep.angle, '°', v => ((rep.angle = v), panelSoon()), is3() ? 'Turns the stream from the drag direction towards the lift direction.' : 'Angle of the oncoming stream above the x axis. Drag acts along it, lift across it.'),
       h('div.btns', {}, h('button.btn.main', { onclick: () => act(go1()) }, 'Compute'), h('button.btn', { onclick: () => select('ref') }, 'Reference Values…')),
       F
         ? [
             grid(['Force, ' + U.label('N'), 'Pressure', 'Viscous', 'Total'], [['X', N(F.px), N(F.vx), N(F.x)], ['Y', N(F.py), N(F.vy), N(F.y)], ...(is3() ? [['Z', N(F.pz), N(F.vz), N(F.z)]] : [])], 'The forces'),
-            grid(['Coefficient', 'Value'], [['Drag Cd', fmt(c.cd, 5)], ['Lift Cl', fmt(c.cl, 5)], ['Moment Cm', fmt(c.cm, 5)]], 'The coefficients'),
+            grid(['Coefficient', 'Value'], coefRows(c).map(([n, v]) => [n, fmt(v, 5)]), 'The coefficients'),
             h('p.note', {}, 'Coefficients use the velocity, density, area and length under Reference Values.')
           ]
         : ''
@@ -4958,40 +5659,26 @@
     const S = surfaces().filter(s => s.kind !== 'point');
     if (!shownFields().some(f => f.id === rep.field)) rep.field = 'pressure';
     if (!rep.on || !rep.on.every(n => S.some(s => s.name === n)) || !rep.on.length) rep.on = [(S.find(s => /outlet/.test(s.name)) || S[0]).name];
-    const bare = /^(flow|size)$/.test(rep.how),
-      name = HOW.find(o => o[0] === rep.how)[1],
-      unit = { flow: 'kg/s', size: 'm²', integral: '' }[rep.how],
+    const bare = /^(flow|vflow|size)$/.test(rep.how),
       go1 = async () => {
         if (!rep.on.length) throw Error('Tick at least one surface.');
-        for (const s of S.filter(s => rep.on.includes(s.name))) {
-          const v = await call('report.surface', { ...target(s), field: bare ? null : rep.field, how: rep.how });
-          echo(`report ${Object.keys(HOWS).find(k => HOWS[k] === rep.how && !/^vol/.test(k))}${bare ? '' : ' ' + rep.field} on ${quote(s.name)}`);
-          rep.found.unshift([`${s.name}: ${name}${bare ? '' : ' of ' + fieldLabel(rep.field)}`, U.text(v, unit === undefined ? unitOf(rep.field) : unit, 5)]);
-        }
-        rep.found.splice(24);
-        panelSoon();
+        await doLine(`report ${Object.keys(HOWS).find(k => HOWS[k] === rep.how && !VOLS.test(k))}${bare ? '' : ' ' + rep.field} on ${rep.on.map(quote).join(' ')}`);
       };
     return [
-      h('div.row', {}, h('label', { for: 'rp-h' }, 'Report Type'), h('div.ctl', {}, menuOf('rp-h', rep.how, HOW, x => ((rep.how = x), panelSoon())))),
+      h('div.row.wide', {}, h('label', { for: 'rp-h' }, 'Report Type'), h('div.ctl', {}, menuOf('rp-h', rep.how, HOW, x => ((rep.how = x), panelSoon())))),
       bare ? '' : h('div.row', {}, h('label', { for: 'rp-f' }, 'Field Variable'), h('div.ctl', {}, fieldSelect('rp-f', rep.field, x => (rep.field = x)))),
-      zoneChecks(rep.on, z => (rep.on = z), S.map(s => s.name), 'Surfaces'),
+      zoneChecks(rep.on, z => ((rep.on = z), /flow$/.test(rep.how) && panelSoon()), S.map(s => s.name), 'Surfaces'),
+      /flow$/.test(rep.how) && S.some(s => s.kind !== 'zone' && rep.on.includes(s.name)) ? h('p.note', {}, 'Boundaries give the exact flow rate. On a plane, line or iso-surface it is interpolated between cells and can be several percent off on a coarse mesh.') : '',
       h('div.btns', {}, h('button.btn.main', { onclick: () => act(go1()) }, 'Compute'), h('button.btn', { onclick: () => newSurface(is3() ? 'plane' : 'line') }, is3() ? 'New Plane…' : 'New Line…')),
       rep.found.length ? [grid(['Computed', 'Value'], rep.found, 'The list'), h('button.mini', { onclick: () => ((rep.found = []), panelSoon()) }, 'Clear')] : ''
     ];
   };
   PANEL.volint = () => {
     const Z = A.geo.cellZones.map(z => z.name),
-      bare = rep.vhow === 'size',
-      name = VHOW.find(o => o[0] === rep.vhow)[1];
+      bare = rep.vhow === 'size';
     if (!shownFields().some(f => f.id === rep.vfield)) rep.vfield = 'velocity-magnitude';
     if (!Z.includes(rep.cells)) rep.cells = '';
-    const go1 = async () => {
-      const v = await call('report.volume', { field: bare ? null : rep.vfield, how: rep.vhow, cells: rep.cells });
-      if (!rep.cells && rep.vhow !== 'mass') echo(`report ${{ mean: 'volume-average', integral: 'volume-integral', min: 'volume-min', max: 'volume-max', size: 'volume' }[rep.vhow]}${bare ? '' : ' ' + rep.vfield}`);
-      rep.vfound.unshift([`${rep.cells || 'All cell zones'}: ${name}${bare ? '' : ' of ' + fieldLabel(rep.vfield)}`, U.text(v, bare ? 'm³' : rep.vhow === 'integral' ? '' : unitOf(rep.vfield), 5)]);
-      rep.vfound.splice(24);
-      panelSoon();
-    };
+    const go1 = () => doLine(`report ${bare ? 'volume' : Object.keys(HOWS).find(k => VOLS.test(k) && HOWS[k] === rep.vhow) + ' ' + rep.vfield}${rep.cells ? ' in ' + quote(rep.cells) : ''}`);
     return [
       h('div.row', {}, h('label', { for: 'rp-vh' }, 'Report Type'), h('div.ctl', {}, menuOf('rp-vh', rep.vhow, VHOW, x => ((rep.vhow = x), panelSoon())))),
       bare ? '' : h('div.row', {}, h('label', { for: 'rp-vf' }, 'Field Variable'), h('div.ctl', {}, fieldSelect('rp-vf', rep.vfield, x => (rep.vfield = x)))),
@@ -5050,7 +5737,7 @@
   function searchIndex() {
     const out = [],
       add = (term, alias, where, go, field, note, kind, missing, near, more) => out.push({ term, words: [term, ...(alias || [])].map(flat), where, go, field, note, kind, missing, near, ...more });
-    const title = id => (panelDef(place(id).id) || { title: '' }).title || { 'do:save': 'File', 'do:open': 'File', 'do:examples': 'File', 'do:script': 'File', 'do:image': 'File', 'do:undo': 'File', 'do:mouse': 'View' }[id] || '';
+    const title = id => (panelDef(place(id).id) || { title: '' }).title || { 'do:save': 'File', 'do:open': 'File', 'do:examples': 'File', 'do:script': 'File', 'do:image': 'File', 'do:undo': 'File', 'do:mouse': 'View', export: 'File' }[id] || '';
     for (const e of MR.schema.search) if (!e.unless || !e.unless()) add(e.term, e.alias, title(e.go), e.go, e.field, e.note || e.text, e.arg ? 'help' : 'term', e.missing, e.near, { arg: e.arg });
     for (const [group, L] of entries()) for (const p of L) add(p.title, p.alias, p.parent ? (panelDef(p.parent) || {}).title || group : group, p.id, null, '', 'panel');
     for (const p of MR.schema.panels) if (!p.of) for (const f of visible(p.fields || [])) if (f.path) add(f.label, f.alias, p.title, p.id, f.path, '', 'field');
@@ -5062,7 +5749,10 @@
     for (const m of library('fluid')) add(m.name, [m.id], 'Fluid', 'mat:' + m.name, null, '', 'mat');
     // a real entry with the same words beats "not here"
     const real = new Set(out.filter(e => !e.missing).flatMap(e => e.words));
-    return out.filter(e => !e.missing || !e.words.some(w => real.has(w)));
+    // a "not here" entry goes when its own name is taken by a real one; otherwise it only gives up the words they share
+    return out
+      .filter(e => !e.missing || !real.has(e.words[0]))
+      .map(e => (e.missing ? { ...e, words: e.words.filter(w => !real.has(w)) } : e));
   }
   function searchFor(q, index) {
     const Q = flat(q),
@@ -5097,17 +5787,19 @@
       .slice(0, 40)
       .map(x => x.e);
   }
+  const doIt = id => ({ save: () => act(saveCase()), open: openAny, examples: examplesSheet, script: scriptSheet, image: () => act(savePicture()), undo: () => step(true), mouse: mouseSheet, export: exportSheet, reports: () => act(Object.keys(trace.mon).length ? saveTab('monitors') : Promise.reject(Error('Calculate with a report definition first; then its values can be written.'))) })[id]();
   // where a hit leads: a section, a setting, a boundary of the right type, or something to do
   function follow(e) {
     const go1 = e.go,
       f = e.field;
     if (e.note) toast(e.note, 6500);
     if (e.missing && e.near) toast(`${e.term} is not in this version. ${e.near}`, 7500);
-    if (go1.startsWith('do:')) return ({ save: () => act(saveCase()), open: openAny, examples: examplesSheet, script: scriptSheet, image: () => act(savePicture()), undo: () => step(true), mouse: mouseSheet })[go1.slice(3)]();
+    if (go1.startsWith('do:') || go1 === 'export') return doIt(go1.replace('do:', ''));
     if (go1.startsWith('show:')) return go('graphics'), showField(go1.slice(5));
     if (go1.startsWith('new:')) {
-      const id = go1.slice(4);
+      const [id, with1] = go1.slice(4).split('?');
       select('mesh', { template: id, focus: '#template' });
+      if (with1) (Object.assign(A.draft.params, pairs([with1])[0]), drawPanel(true, '#'));
       if (templateOf(id).sketch) (sk.enter(sk.data || sampleSketch()), drawPanel(true, '#'));
       return;
     }
@@ -5136,8 +5828,8 @@
   function openSearch() {
     const d = $('#find'),
       index = searchIndex(),
-      box = h('input', { id: 'q', type: 'text', placeholder: 'URF, y+, porous, drag, hybrid initialization…', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search' }),
-      list = h('div.hits', { role: 'listbox', 'aria-label': 'Results' });
+      box = h('input', { id: 'q', type: 'text', placeholder: 'URF, y+, porous, drag, hybrid initialization…', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'hits' }),
+      list = h('div.hits', { id: 'hits', role: 'listbox', 'aria-label': 'Results' });
     let hits = [],
       at = 0;
     const start = ['Under-Relaxation Factors', 'Turbulent Intensity', 'Drag Coefficient', 'Hybrid Initialization', 'Contours', 'Mouse Buttons', 'Examples', 'Script'];
@@ -5148,15 +5840,17 @@
       list.replaceChildren(
         ...(q && !hits.length ? [h('p.note', { style: 'padding:10px 12px' }, `Nothing here is called "${q}". Try another word for it, or see what this version cannot do.`), h('button.btn', { style: 'margin:0 12px 12px', onclick: () => (d.close(), select('checks', { focus: '#limits' })) }, 'What It Cannot Do')] : []),
         ...(q ? [] : [h('p.note', { style: 'padding:4px 12px 2px' }, 'Type the term you know from any flow program.')]),
-        ...hits.map((e, i) => h('button.hit' + (i === at ? '.on' : '') + (e.missing ? '.no' : ''), { role: 'option', 'aria-selected': String(i === at), onclick: () => (d.close(), follow(e)), onpointermove: () => at !== i && ((at = i), mark()) }, h('b', {}, e.term), h('span.w', {}, e.missing ? 'Not in this version' : e.where), e.missing ? h('small', {}, e.near) : e.note ? h('small', {}, e.note) : ''))
+        ...hits.map((e, i) => h('button.hit' + (i === at ? '.on' : '') + (e.missing ? '.no' : ''), { role: 'option', id: 'hit-' + i, tabindex: '-1', 'aria-selected': String(i === at), onclick: () => (d.close(), follow(e)), onpointermove: () => at !== i && ((at = i), mark()) }, h('b', {}, e.term), h('span.w', {}, e.missing ? 'Not in this version' : e.where), e.missing ? h('small', {}, e.near) : e.note ? h('small', {}, e.note) : ''))
       );
     };
     const mark = () => {
       list.querySelectorAll('.hit').forEach((b, i) => (b.classList.toggle('on', i === at), b.setAttribute('aria-selected', String(i === at))));
       const b = list.querySelectorAll('.hit')[at];
       if (b) b.scrollIntoView({ block: 'nearest' });
+      point1();
     };
-    box.addEventListener('input', () => ((at = 0), draw()));
+    const point1 = () => (hits.length ? box.setAttribute('aria-activedescendant', 'hit-' + at) : box.removeAttribute('aria-activedescendant'));
+    box.addEventListener('input', () => ((at = 0), draw(), point1()));
     box.addEventListener('keydown', e => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -5178,6 +5872,7 @@
     const m = $('#menu'),
       opener = at instanceof Element ? at : null;
     closeMenu();
+    if (opener) openMenu.last = opener;
     m.replaceChildren(
       ...items.filter(Boolean).map(i =>
         i.sep
@@ -5208,8 +5903,20 @@
     }
     openMenu.from = null;
   }
+  let cameFrom = null; // where the keyboard was before a window opened, to go back there
   function openSheet(title, body, o = {}) {
     const d = $('#sheet');
+    if (!d.open) {
+      const at = document.activeElement;
+      cameFrom = at && at !== document.body && at.isConnected && !at.closest('#menu') ? at : openMenu.last;
+      const back = () => {
+        if (d.open) return;
+        d.removeEventListener('close', back);
+        const now = document.activeElement;
+        if ((!now || now === document.body || now.closest('#menu') || !now.offsetParent) && cameFrom && cameFrom.isConnected) cameFrom.focus();
+      };
+      d.addEventListener('close', back);
+    }
     d.className = o.small ? 'small' : '';
     d.setAttribute('aria-label', title);
     d.replaceChildren(h('header', {}, h('h2', {}, title), h('button.icon', { 'aria-label': 'Close', title: 'Close', onclick: () => d.close() }, icon('close'))), h('div.sheet', {}, ...[body].flat(9)));
@@ -5225,7 +5932,7 @@
       // no clipboard here: show the text, selected, to copy by hand
       const t = h('textarea.in', { rows: 14, readonly: true, 'aria-label': 'Text to copy' });
       t.value = text;
-      openSheet('Copy this text', [h('p.note', {}, 'Copying is blocked here. Select the text and copy it yourself.'), t], { small: true });
+      openSheet('Copy This Text', [h('p.note', {}, 'Copying is blocked here. Select the text and copy it yourself.'), t], { small: true });
       t.select();
       return false;
     }
@@ -5255,6 +5962,7 @@
   const SAFE_EXT = 'gif png jpg jpeg webp mp4 webm mov txt json md docx pptx epub csv ttf html svg pdf xlsx zip fig ics mp3 m4a tif tiff otf woff2 psd ai sketch step stp stl 3mf'.split(' ');
   const fileName = tail => (A.name || 'case').trim().replace(/[^\p{L}\p{N} ._-]+/gu, '').replace(/\s+/g, '-').slice(0, 60) + (tail ? '-' + tail : '');
   async function saveFile(name, data) {
+    if (desk) return desk.write(name, data);
     if (!saver.ok()) {
       if (typeof data === 'string' && data.length < 3e6) return copyText(data, 'Saving is not available here, so the text is copied instead.');
       throw Error('Saving files is not available here. Open Rillwork from claude.ai to save.');
@@ -5374,6 +6082,7 @@
     return v;
   }
   function unpack(v) {
+    if (ArrayBuffer.isView(v)) return v;
     if (v && v.$a && v.n) return new TYPES[v.$a](v.n).fill(v.v);
     if (v && v.$a) {
       const s = atob(v.d),
@@ -5385,32 +6094,40 @@
     if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, unpack(x)]));
     return v;
   }
-  async function saveCase() {
+  const pagesNow = () => (MR.pageExt || []).map(x => [x.id, x.save && safe(() => x.save())]).filter(d => d[1]);
+  async function saveCase(as) {
     if (!A.geo) throw Error('There is nothing to save yet.');
+    if (desk) {
+      const kept = await desk.save(as === true);
+      if (kept) settled();
+      return kept;
+    }
     const o = caseState();
-    if (A.recipe.import || A.recipe.stl || A.recipe.changed) o.mesh = pack(await call('mesh.dump'));
+    if (ownMesh()) o.mesh = pack(await call('mesh.dump'));
     if (A.solved) {
       o.results = pack(await call('state'), A.geo.nc > 60000);
       o.trace = { x: trace.x, t: trace.t, res: trace.res, mon: trace.mon };
     }
     // what the add-on pages keep, such as saved views and studies
-    for (const x of MR.pageExt || []) {
-      const d = x.save && safe(() => x.save());
-      if (d) (o.pages || (o.pages = {}))[x.id] = d;
-    }
-    return saveFile(fileName() + '.rillwork.json', JSON.stringify(o));
+    for (const [k, d] of pagesNow()) (o.pages || (o.pages = {}))[k] = d;
+    const done = await saveFile(fileName() + '.rillwork.json', JSON.stringify(o));
+    if (done) settled();
+    return done;
   }
   async function openCase(o, name) {
-    if (!o || o.app !== 'Rillwork' || !o.setup) throw Error((name || 'That file') + ' is not a Rillwork case.');
+    if (!o || !OURS.includes(o.app) || !o.setup) throw Error((name || 'That file') + ' is not a Rillwork case.');
     if (A.running) await stop();
     quiet++;
     try {
-      const setup = o.setup,
-        opt = { setup: s => Object.assign(s, clone(setup)), view: mergeView(o.view) };
+      const setup = clone(o.setup);
+      // the vortex street used to start from a jump in velocity
+      if (setup.init && /^x > 0\.5 && x < 4 && abs\(y\) < 1\.2/.test(setup.init.v || '')) setup.init = { mode: 'saved', start: 'street' };
+      const opt = { setup: s => Object.assign(s, clone(setup)), view: mergeView(o.view) };
       if (o.mesh)
         await guarded('Opening the case…', async () => {
           const g = await call('mesh.load', { mesh: unpack(o.mesh), name: o.name });
           A.recipe = o.recipe || { import: o.name };
+          A.slow = true; // it was worth keeping once
           await adopt(g, opt);
         });
       else await buildMesh(o.recipe, opt);
@@ -5431,9 +6148,11 @@
       if (o.sel) A.sel = o.sel;
       changed();
       await refresh();
+      if (V && is3()) V.view('iso'); // from a corner, close enough to see the part and not only the space around it
       drawStatus();
       drawCharts();
       touched = true;
+      settled();
       autosave();
     } finally {
       quiet--;
@@ -5444,10 +6163,24 @@
     const n = newView();
     // cases from earlier versions: planes had no names
     if (v && v.planes) v = { ...v, planes: v.planes.map((p, i) => ({ on: true, ...p, name: p.name || 'plane-' + (i + 1) })) };
-    if (v && v.map && v.ownMap === undefined) v = { ...v, ownMap: false };
+    if (v && v.map && v.ownMap === undefined) v = { ...v, ownMap: false, ...(v.map === 'current' ? { map: MAP0, bands: v.bands || BANDS0 } : {}) };
     for (const k in v || {}) if (k in n) n[k] = n[k] && typeof n[k] === 'object' && !Array.isArray(n[k]) && v[k] ? { ...n[k], ...v[k] } : v[k];
     return n;
   };
+  // a case written by the desktop program: a first line, the case as JSON, then its arrays end to end (see desktop/engine.js)
+  async function openPacked(f) {
+    const b = await f.arrayBuffer(),
+      n = new DataView(b).getUint32(12, true),
+      from = Math.ceil((16 + n) / 8) * 8,
+      o = JSON.parse(new TextDecoder().decode(new Uint8Array(b, 16, n))),
+      find = v => {
+        if (!v || typeof v !== 'object') return v;
+        if (v.$a && v.at !== undefined) return new TYPES[v.$a](b.slice(from + v.at, from + v.at + v.n * TYPES[v.$a].BYTES_PER_ELEMENT));
+        return v.$a ? unpack(v) : Array.isArray(v) ? v.map(find) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, find(x)]));
+      };
+    for (const k of ['mesh', 'results']) if (o[k]) o[k] = find(o[k]);
+    return openCase(o, f.name);
+  }
   async function openFile(f) {
     const ext = lower((/\.([a-z0-9]+)$/i.exec(f.name) || [])[1] || '');
     if (ext === 'zip') {
@@ -5458,14 +6191,17 @@
     }
     if (ext === 'h5' && !(MR.importers && MR.importers.h5)) throw Error('HDF5 files (.cas.h5, .msh.h5) cannot be read here. In the program that wrote it, save the mesh as text (ASCII) .msh or .cas.');
     if (ext === 'json' || ext === 'rillwork' || ext === 'millrace') {
+      if ((await f.slice(0, 8).text()) === 'MILLRACE') return openPacked(f);
       let o;
       try {
         o = JSON.parse(await f.text());
       } catch (e) {
         throw Error(f.name + ' could not be read as a case file.');
       }
+      if (o && OURS.includes(o.app) && !(await leave('Opening another case replaces it.', 'Open'))) return;
       return openCase(o, f.name);
     }
+    if (MR.openers && MR.openers[ext]) return MR.openers[ext](f); // an add-on that asks how to use the file first
     if (ext === 'stl' && !(MR.importers && MR.importers.stl)) {
       select('mesh', { template: 'stl' });
       A.draft.file = await f.arrayBuffer();
@@ -5483,20 +6219,32 @@
       A.draft.params = { ...A.draft.params, h: +(L / 5).toPrecision(2), hb: +(L / 60).toPrecision(2), first: +(L / 400).toPrecision(2) };
       return drawPanel(true, '#');
     }
-    return importMesh(f);
+    if (!(await leave('Reading a mesh starts a new case.', 'Read Mesh'))) return;
+    await importMesh(f);
+    settled();
   }
-  const openAny = () => pickFile(['.json', '.rillwork', '.zip', '.stl', '.dat', '.txt', ...readable()].join(','), f => act(openFile(f)));
+  const openAny = () => desk ? act(desk.ask('case')) : pickFile(['.json', '.rillwork', '.millrace', '.zip', '.stl', '.dat', '.txt', ...readable()].join(','), f => act(openFile(f)));
   const exporters = kind => Object.entries(MR.exporters || {}).filter(([, x]) => x.kind === kind).map(([id, x]) => ({ id, ...x }));
   async function exportWith(id) {
     const x = MR.exporters[id];
     if (!x) throw Error('There is no export called "' + id + '".');
+    if (desk) return desk.export(id, x, fileName(x.kind === 'mesh' ? 'mesh' : 'results') + '.' + x.ext);
     busy('Writing the file…');
+    // the picture is never covered for good: after a while the note goes and the file still comes when it is ready
+    const slow = setTimeout(() => (busy(''), log('The file is still being written. You can go on working.', 'warn')), 45000),
+      twins = exporters(x.kind).filter(q => q.ext === x.ext).length > 1; // formats that share an ending get their own name
     try {
       const data = await call('export', { id, options: {} });
-      return await saveFile(fileName(x.kind === 'mesh' ? 'mesh' : 'results') + '.' + x.ext, data);
+      return await saveFile(fileName(twins ? id : x.kind === 'mesh' ? 'mesh' : 'results') + '.' + x.ext, data);
     } finally {
+      clearTimeout(slow);
       busy('');
     }
+  }
+  // every format the mesh and the results can be written in
+  function exportSheet() {
+    const rows = (kind, off) => exporters(kind).map(x => h('div.item', {}, h('div.t', {}, x.label), h('button.btn', { disabled: off, onclick: () => ($('#sheet').close(), act(exportWith(x.id))) }, 'Write')));
+    openSheet('Export', [h('h3', {}, 'Mesh'), ...rows('mesh', !A.geo), h('h3', {}, 'Results'), A.solved ? '' : h('p.note', {}, 'Calculate first; then the results can be written too.'), ...rows('results', !A.solved)], { small: true });
   }
   // the picture with its color scale and title
   async function savePicture() {
@@ -5592,6 +6340,7 @@
     ]);
   }
   async function openExample(x, o = {}) {
+    if (!(await leave('Opening an example replaces it.', 'Open'))) return;
     if (o.echo !== false) echo('open ' + x.id);
     quiet++;
     try {
@@ -5601,8 +6350,7 @@
       delete look.zoom;
       delete look.plot;
       if (look.planes) look.planes = look.planes.map((p, i) => ({ on: true, name: 'plane-' + (i + 1), ...p }));
-      if (!look.map) look.map = ((MR.schema.fields.find(f => f.id === look.field) || {}).signed && 'diverging') || MAP0;
-      if (look.map === 'diverging' && look.bands === undefined) look.bands = 0;
+      if (!look.map || look.map === 'diverging' || look.map === 'current') (look.map && look.bands === 0 && delete look.bands, (look.map = MAP0)); // every example opens in the usual bands from blue to red
       for (const k of ['lines', 'vectors', 'particles', 'iso'])
         if (look[k]) {
           look[k] = { on: true, ...look[k] };
@@ -5617,9 +6365,11 @@
             if (x.init) s.init = { ...s.init, ...x.init };
             if (x.run) Object.assign(s.run, x.run);
           },
-          view: mergeView(look)
+          view: mergeView(look),
+          fresh: true
         }
       );
+      go('graphics');
       if (V && v.zoom) V.fit({ lo: [...v.zoom.lo, 0].slice(0, 3), hi: [...v.zoom.hi, 0].slice(0, 3) });
       else if (V && is3()) V.view('iso');
       if (v.plot) await makePlot({ along: 'line', ...v.plot });
@@ -5629,20 +6379,19 @@
       quiet--;
     }
     log(x.text);
-    if (o.run || x.auto) act(run({ echo: false }));
+    settled();
+    if (desk) desk.fresh();
+    if (o.run || (x.auto && !o.still)) act(run({ echo: false, auto: true }));
   }
   function scriptSheet() {
     const t = h('textarea.in', { id: 'script', rows: 12, 'aria-label': 'Script', spellcheck: 'false', placeholder: 'open airfoil\nset models.visc sst\nboundary inlet U 60\ncalculate 200\nreport forces airfoil' });
     t.value = store.get('script') || '';
     const past = () =>
-      $$('#log .cmd')
-        .map(p => p.textContent)
-        .filter(l => !l.startsWith('#'))
-        .join('\n');
+      taped.filter(l => !l.startsWith('#')).join('\n');
     openSheet(
       'Script',
       [
-        h('p', {}, 'One command per line, the same ones the console takes. Lines starting with # are skipped. Everything you do with the mouse is written to the console as a command, so you can build a script from it.'),
+        h('p', {}, 'One command per line, the same ones the console takes. Lines starting with # are skipped. What you do with the mouse is written to the console as commands, so you can build a script from it. Files you open and parameter studies are not part of a script.'),
         t,
         h('div.btns', {}, h('button.btn.main', { onclick: () => (store.set('script', t.value), $('#sheet').close(), innerWidth < 640 && phoneTab('console'), act(script(t.value))) }, icon('play'), 'Run Script'), h('button.btn', { onclick: () => (t.value = past()) }, 'Fill In What I Did So Far'), h('button.btn', { onclick: () => copyText(t.value, 'The script is copied.') }, icon('copy'), 'Copy'))
       ],
@@ -5656,15 +6405,24 @@
   let install = null; // set when the Claude desktop app offers to install this page
   const groupItems = name => (entries().find(g => g[0] === name) || [0, []])[1].map(p => ({ label: p.title + '…', hint: choiceOf(p), in: !!p.parent, do: () => select(p.id, { enter: true }) }));
   const MENUS = {
+    help: () => [
+      guide() && { label: 'Guide', do: () => select('ext:guide') },
+      { label: 'Search…', hint: cmdKey + 'K', do: () => openSearch() },
+      { label: 'Examples…', do: examplesSheet },
+      { label: 'Checks and Limits', do: () => select('checks') },
+      { sep: 1 },
+      { label: 'Console Commands', do: () => (phoneTab && innerWidth < 640 && phoneTab('console'), exec('help')) }
+    ],
     file: () => [
-      { label: 'Read Case…', hint: cmdKey + 'O', do: openAny },
+      { label: 'Read Case and Data…', hint: cmdKey + 'O', do: openAny },
       { label: 'Read Mesh…', do: readMesh },
       { label: 'Examples…', do: examplesSheet },
+      ...(desk ? desk.menu.recent() : []),
       { sep: 1 },
       saver.ok() && { label: 'Write Case and Data', hint: cmdKey + 'S', do: saveCase },
-      ...(saver.ok() ? exporters('mesh').map(x => ({ label: 'Write ' + x.label, do: () => exportWith(x.id) })) : []),
-      ...(saver.ok() ? exporters('results').map(x => ({ label: 'Export ' + x.label, off: !A.solved, do: () => exportWith(x.id) })) : []),
-      saver.ok() && { label: 'Write Plot Data (CSV)', off: !P.items.length && !P.tests.length, do: () => (drawPlot(), savePlot()) },
+      desk && { label: 'Write Case and Data As…', hint: cmdKey + 'Shift S', do: () => saveCase(true) },
+      saver.ok() && { label: 'Export…', do: exportSheet },
+      saver.ok() && { label: 'Write Plot Data (CSV)', off: !trace.x.length && !P.items.length && !P.tests.length, do: () => saveTab(/^(residuals|monitors)$/.test(A.tab) ? A.tab : P.items.length || P.tests.length ? 'plot' : A.setup.monitors.some(m => trace.mon[m.id]) ? 'monitors' : 'residuals') },
       saver.ok() && { label: 'Save Picture', do: savePicture },
       { sep: 1 },
       { label: 'Undo', hint: cmdKey + 'Z', off: !(sk.on ? sk.past : undo.past).length, do: () => step(true) },
@@ -5672,16 +6430,17 @@
       { sep: 1 },
       { label: 'Script…', do: scriptSheet },
       install && { sep: 1 },
-      install
+      install,
+      ...(desk ? desk.menu.file() : [])
     ],
     mesh: () => [
       { label: 'Geometry and Mesh…', do: () => select('mesh', { focus: '#template' }) },
       { label: 'Check', do: meshCheck },
       { label: 'Report Quality', do: () => exec('mesh quality') },
-      { label: 'Scale…', do: () => select('mesh', { focus: 'scale' }) },
+      { label: 'Scale…', do: () => select('mesh', { focus: '#scale' }) },
       { sep: 1 },
       { label: 'Read Mesh…', do: readMesh },
-      ...(saver.ok() ? exporters('mesh').map(x => ({ label: 'Write ' + x.label, do: () => exportWith(x.id) })) : []),
+      saver.ok() && { label: 'Write Mesh…', do: exportSheet },
       { sep: 1 },
       { label: 'Mark a Region…', do: () => select('mesh', { focus: '#mark' }) },
       { label: 'Make Periodic…', do: () => select('mesh', { focus: '#tools' }) },
@@ -5690,7 +6449,7 @@
       { label: 'Display Mesh', do: () => exec('display mesh') }
     ],
     setup: () => groupItems('Setup'),
-    solution: () => [{ label: 'Initialize', do: () => initCase() }, { label: A.running ? 'Stop' : 'Calculate', hint: cmdKey + 'Enter', do: () => (A.running ? stop() : run()) }, { label: 'Check Case', do: checkCase }, { sep: 1 }, ...groupItems('Solution')],
+    solution: () => [{ label: 'Initialize', do: startOver }, { label: A.running ? 'Stop' : 'Calculate', hint: cmdKey + 'Enter', do: () => (A.running ? stop() : run()) }, { label: 'Check Case', do: checkCase }, { sep: 1 }, ...groupItems('Solution')],
     results: () => groupItems('Results'),
     view: () => {
       const v = A.view;
@@ -5700,6 +6459,7 @@
         { label: 'Mouse Buttons…', do: mouseSheet },
         { sep: 1 },
         { label: 'Contours', check: v.fill, do: () => viewSet({ fill: !v.fill }) },
+        !is3() && { label: 'Stretch Height to Fill', check: v.stretch, do: () => viewSet({ stretch: !v.stretch }) },
         { label: 'Mesh Edges', check: v.mesh, do: () => viewSet({ mesh: !v.mesh }) },
         { label: 'Outline', check: v.outline, do: () => viewSet({ outline: !v.outline }, false) },
         { label: 'Zone Names', check: v.names, do: () => viewSet({ names: !v.names }) },
@@ -5707,9 +6467,11 @@
         { label: 'Pathlines', check: v.lines.on, do: () => viewSet({ lines: { on: !v.lines.on } }) },
         { label: 'Particle Tracks', check: v.particles.on, do: () => viewSet({ particles: { on: !v.particles.on } }) },
         { sep: 1 },
-        { label: 'Console', check: !$('#console').classList.contains('shut'), do: () => $('#b-con').click() }
+        { label: 'Console', check: !$('#console').classList.contains('shut'), do: () => $('#b-con').click() },
+        ...(desk ? desk.menu.view() : [])
       ];
-    }
+    },
+    parallel: () => (MR.parallelMenu ? MR.parallelMenu(app) : [])
   };
 
   /* ================= 14 start ================= */
@@ -5764,9 +6526,25 @@
     set: (p, v) => set(p, v),
     get: p => get(p),
     apply: () => applyNow(),
-    mesh: async (template, params, extra) => buildMesh({ ...(A.recipe && A.recipe.template === template ? A.recipe : {}), template, params, ...(extra !== undefined ? { extra, sketch: extra } : {}) }, { keep: !!A.recipe && A.recipe.template === template }),
+    // o.name: what to call the case. Extra data is an outline for sketched shapes, and the add-on's own business for others
+    mesh(template, params, extra, o = {}) {
+      if (o.name) A.name = o.name;
+      const same = A.recipe && A.recipe.template === template,
+        t = templateOf(template) || {},
+        data = extra === undefined ? {} : t.sketch ? { sketch: extra } : t.stl ? { file: extra } : { extra };
+      if (!(MR.study && MR.study.running)) {
+        const from = same ? { ...MR.defaults(template), ...A.recipe.params } : MR.defaults(template),
+          list = Object.entries({ ...from, ...params })
+            .filter(([k, v]) => from[k] !== v && typeof v !== 'object')
+            .map(([k, v]) => `${k}=${/\s/.test(v) ? '"' + v + '"' : v}`)
+            .join(' ');
+        if (template === 'cad' || t.stl) echo('mesh-part ' + list);
+        else if (!t.sketch) echo((same ? 'mesh ' : 'new ' + template + ' ') + list);
+      }
+      return buildMesh({ ...(same ? A.recipe : {}), template, params, ...data }, { keep: !!same });
+    },
     init: o => initCase({ quiet: true, options: o }),
-    run: o => run({ ...o, echo: false }),
+    run: o => run({ ...o, echo: false, addon: true }),
     stop,
     on,
     off,
@@ -5792,6 +6570,11 @@
       if (el) (go('graphics'), $('#pane-graphics').append(el));
     },
     exec: line => exec(line),
+    do: id => doIt(id),
+    issues,
+    search: q => searchFor(q, searchIndex()),
+    leave: (happens, yes) => leave(happens, yes), // false when the person would rather keep the case on screen
+    ask,
     example: id => {
       const x = MR.schema.examples.find(x => x.id === id);
       return x ? openExample(x, { keepPanel: true }) : Promise.reject(Error('There is no example called "' + id + '".'));
@@ -5840,19 +6623,53 @@
     parse: U.parse,
     text: U.text,
     toast,
-    h,
+    h: (tag, props, ...kids) => h(tag, props, ...MR.named(tag, kids, props)),
     icon
   };
   MR.app = app;
 
+  // the edge between the page and the picture can be dragged, like the one above the console
+  function wireEdge() {
+    const bar = h('div', { id: 'page-size', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': 'Resize the page', tabindex: '0', title: 'Drag to make the page wider' }),
+      panel = $('#panel'),
+      root = document.documentElement;
+    panel.before(bar);
+    const size = px => {
+        const w = clamp(px, 280, Math.max(300, innerWidth - 560));
+        root.style.setProperty('--page', w + 'px');
+        return w;
+      },
+      w0 = store.get('page');
+    if (w0) size(w0);
+    bar.addEventListener('pointerdown', e => {
+      bar.setPointerCapture(e.pointerId);
+      const x = e.clientX,
+        from = panel.clientWidth,
+        move = q => store.set('page', size(from + q.clientX - x)),
+        up = () => bar.removeEventListener('pointermove', move);
+      bar.addEventListener('pointermove', move);
+      bar.addEventListener('pointerup', up, { once: true });
+      bar.addEventListener('pointercancel', up, { once: true });
+    });
+    bar.addEventListener('dblclick', () => (store.set('page', null), root.style.removeProperty('--page')));
+    bar.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      store.set('page', size(panel.clientWidth + (e.key === 'ArrowRight' ? 24 : -24)));
+    });
+  }
   function wire() {
-    const order = Object.keys(MENUS);
+    wireEdge();
+    $('.skip').onclick = e => (e.preventDefault(), $('#panel').focus());
+    A.split = !!store.get('split');
+    $('#tabs').append(h('button', { id: 'b-split', 'aria-pressed': String(A.split), title: 'Show a chart next to the picture', onclick: () => beside(!A.split) }, icon('split'), h('span', {}, 'Side by Side')));
+    const order = [...$('#menus').children].map(b => b.id.slice(2)).filter(m => MENUS[m]); // left to right, as on the bar
     for (const m of order) {
       const b = $('#m-' + m);
       b.onclick = () => (openMenu.from === b && !$('#menu').hidden ? closeMenu() : openMenu(b, MENUS[m]()));
       b.onpointerenter = () => openMenu.from && openMenu.from !== b && /^m-/.test(openMenu.from.id) && openMenu(b, MENUS[m]());
     }
-    $('#m-all').onclick = e => (openMenu.from === e.currentTarget && !$('#menu').hidden ? closeMenu() : openMenu(e.currentTarget, [{ head: 'File' }, ...MENUS.file(), { head: 'Mesh' }, ...MENUS.mesh(), { head: 'View' }, ...MENUS.view(), { sep: 1 }, { label: 'Initialize', off: A.running || !A.geo, do: () => initCase() }]));
+    $('#m-all').onclick = e => (openMenu.from === e.currentTarget && !$('#menu').hidden ? closeMenu() : openMenu(e.currentTarget, [{ head: 'File' }, ...MENUS.file(), { head: 'Mesh' }, ...MENUS.mesh(), { head: 'View' }, ...MENUS.view(), { head: 'Parallel' }, ...MENUS.parallel(), { head: 'Help' }, ...MENUS.help(), { sep: 1 }, { label: 'Initialize', off: A.running || !A.geo, do: startOver }]));
     addEventListener('pointerdown', e => {
       if (!$('#menu').hidden && !$('#menu').contains(e.target) && !(openMenu.from && openMenu.from.contains(e.target))) closeMenu();
     });
@@ -5871,7 +6688,6 @@
         openMenu($('#m-' + n), MENUS[n]());
       }
     });
-    wireMouse();
     $('#outline').addEventListener('keydown', e => {
       const n = e.target.closest('.node'),
         id = n && n.dataset.id;
@@ -5885,8 +6701,8 @@
     });
     $('#b-search').onclick = openSearch;
     $('#k-search').textContent = cmdKey + 'K';
-    $('#b-init').onclick = () => act(initCase());
-    $('#b-run').onclick = () => act(A.running ? stop() : run());
+    $('#b-init').onclick = () => act(startOver());
+    $('#b-run').onclick = () => calc();
     const n = $('#run-n');
     n.onchange = () => {
       const x = Math.round(+n.value);
@@ -5905,7 +6721,10 @@
       drawRunbar();
       autosave();
     };
-    $('#case-name').onkeydown = e => e.key === 'Enter' && e.target.blur();
+    $('#case-name').onkeydown = e => {
+      if (e.key === 'Escape') e.target.value = A.name;
+      if (e.key === 'Enter' || e.key === 'Escape') e.target.blur();
+    };
     for (const t of ['graphics', 'residuals', 'monitors', 'plot']) $('#t-' + t).onclick = () => go(t);
     $('#tabs').addEventListener('keydown', e => {
       const o = ['graphics', 'residuals', 'monitors', 'plot'],
@@ -5926,7 +6745,7 @@
       const mod = e.ctrlKey || e.metaKey,
         typing = /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '') && document.activeElement.type !== 'checkbox';
       if (mod && lower(e.key) === 'k') (e.preventDefault(), $('#find').open || openSearch());
-      else if (mod && lower(e.key) === 's') (e.preventDefault(), act(saveCase()));
+      else if (mod && lower(e.key) === 's') (e.preventDefault(), act(saveCase(!!desk && e.shiftKey)));
       else if (mod && lower(e.key) === 'o') (e.preventDefault(), openAny());
       else if (mod && e.key === 'Enter') (e.preventDefault(), act(A.running ? stop() : run()));
       else if (mod && lower(e.key) === 'z' && !typing) (e.preventDefault(), step(!e.shiftKey));
@@ -5939,11 +6758,17 @@
     addEventListener('drop', e => {
       if (!e.dataTransfer || !e.dataTransfer.files.length) return;
       e.preventDefault();
-      act(openFile(e.dataTransfer.files[0]));
+      act(desk ? desk.dropped(e.dataTransfer.files[0]) : openFile(e.dataTransfer.files[0]));
     });
     new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paint);
     addEventListener('resize', later(() => (placeLabels(), drawLegend()), 120));
+    // the number of figures on the color scale follows its height
+    let tall = 0;
+    new ResizeObserver(() => {
+      const now = $('#legend').clientHeight;
+      if (now && now !== tall) ((tall = now), requestAnimationFrame(drawLegend));
+    }).observe($('#legend'));
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => drawCharts());
   }
   async function findDesktop() {
@@ -6012,6 +6837,8 @@
       return;
     }
     startViewer();
+    go('graphics');
+    new ResizeObserver(later(() => !sk.on && roomy() !== $('#panes').classList.contains('two') && go(A.tab), 60)).observe($('#stage'));
     try {
       await engine.start(url);
     } catch (e) {
@@ -6023,21 +6850,48 @@
     findDesktop();
     drawTools();
     for (const x of MR.pageExt || []) if (x.start) safe(() => x.start(app));
-    const last = saved && saved.setup ? saved : store.get('last');
-    try {
-      if (last && last.setup && last.recipe && last.recipe.template && templateOf(last.recipe.template) && !(last.recipe.template === 'stl')) {
-        await openCase(last);
-        log('This is the case you had open. Press Calculate to solve it, or choose File, Examples.');
-        return;
+    if (desk) return desk.start({ A, trace, engine, app, act, log, toast, h, icon, clone, on, openSheet, openCase, openFile, openExample, examplesSheet, openAny, buildMesh, initCase, run, stop, step, caseState, pagesNow, select, drawPanel, drawRunbar, drawOutline, saveCase, saveFile, refresh, hear, busy, copyText, MENUS, groupItems, cmdKey, plural, fmt });
+    // what this browser kept: the newest of the settings and, if they belong to them, the mesh and the results
+    const had = saved && saved.setup ? {} : (await Promise.race([shelf.read().catch(() => ((shelf.off = true), {})), sleep(4000)])) || {},
+      flat1 = store.get('last'),
+      last = saved && saved.setup ? saved : [had.case, flat1].filter(q => q && q.setup && q.recipe).sort((a, b) => (b.at || 0) - (a.at || 0))[0];
+    if (last)
+      try {
+        const r = last.recipe,
+          mine = k => (had[k] && had[k].key === last.key && last.key ? had[k] : null),
+          mesh = mine('mesh'),
+          res = mine('results'),
+          file = r.import || r.stl;
+        if (!mesh && (file || r.changed || !templateOf(r.template))) {
+          log(`The case you had open used ${file ? 'the file ' + file : 'a mesh'}, which this browser could not keep. Read it again from the File menu; here is an example meanwhile.`, 'warn');
+          toast(`${file || 'The mesh'} was not kept. Read the file again.`, 7000);
+        } else {
+          await openCase({ ...last, pages: last.pages || (had.case && had.case.pages), mesh: mesh ? mesh.mesh : undefined, results: res ? res.state : undefined, trace: res ? res.trace : undefined });
+          A.meshKey = last.key || A.meshKey;
+          if (mesh) shelf.mesh = A.meshKey;
+          if (res) shelf.has = stamp();
+          A.mine = !!(res && last.mine);
+          if (last.clean === false) A.clean = '-';
+          log(res ? 'This is the case you had open, with its results. Press Calculate to go on.' : last.solved ? 'This is the case you had open. Its results were not kept, so press Calculate to solve it again.' : 'This is the case you had open. Press Calculate to solve it, or choose File, Examples.', res || !last.solved ? 'info' : 'warn');
+          if (last.solved && !res) toast('The settings are back, but the results were not kept.', 6000);
+          return;
+        }
+      } catch (e) {
+        log('Your last case could not be reopened: ' + e.message, 'err');
       }
-    } catch (e) {
-      log('Your last case could not be reopened: ' + e.message, 'err');
-    }
     const first = MR.schema.examples[0];
     await act(openExample(first, { keepPanel: true }));
+    if (!last) {
+      log('This is a ready-made example, running live. Stop pauses it. File, Examples has more; Help, Guide shows how to set up your own.');
+      toast('A ready-made example is running. For your own case, start with Help, Guide.', 9000);
+    }
     drawPanel(false);
   }
   on('setup', () => undo.past.length && (touched = true));
+  addEventListener('beforeunload', e => {
+    if (atRisk()) (e.preventDefault(), (e.returnValue = ''));
+  });
+  addEventListener('pagehide', () => touched && !MR.desk && A.setup && A.recipe && store.set('last', light()));
   const hot = window.claude && window.claude.hot;
   if (hot && hot.snapshot) hot.snapshot(() => (A.setup && A.recipe && !A.recipe.import ? clone(caseState()) : {}));
   if (hot && hot.ready) hot.ready(start);

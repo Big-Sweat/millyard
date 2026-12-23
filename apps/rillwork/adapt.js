@@ -1837,4 +1837,223 @@
   MR.AdaptTree = Tree;
   Object.assign(Tree, { KeyMap, TRI, QUAD, PGON, HEX, PRISM, PYR, TET, POLY });
   Object.assign(Tree, { moveSolver, arraysOf });
+
+  /* ================= commands for the app =================
+     options: by        what asks for smaller cells: gradient, curvature, value, yplus, region, boundary
+              field     the quantity (gradient, curvature, value); lo, hi its range (value)
+              share     percent of the cells to split, those with the largest change; merge: percent to merge back, those with the smallest
+              limit     y+ above which wall cells are split; expr a condition on x, y, z; zone and layers for cells beside a boundary
+              level     how often a cell may be split; most the largest number of cells */
+  const OPTIONS = { by: 'gradient', field: 'velocity-magnitude', share: 10, merge: 0, limit: 5, expr: '', zone: '', layers: 2, level: 2, most: 100000 };
+  MR.adaptDefaults = () => ({ ...OPTIONS });
+  const num = (v, d) => (v === '' || v === undefined || v === null || !isFinite(+v) ? d : +v);
+  function wishes(ctx, o) {
+    const S = ctx.S,
+      m = S ? S.m : ctx.mesh;
+    if (!m) throw Error('Build a mesh first.');
+    if (m.pairs && m.pairs.length) throw Error('Mesh adaption does not work with solid parts yet.');
+    if (S && S.ale) throw Error('Mesh adaption does not work while the mesh moves. Switch the dynamic mesh off first.');
+    const { nc, nInt, nf, owner, neigh } = m,
+      v = new Float64Array(nc),
+      by = o.by;
+    let ranked = false;
+    if (by === 'region' || by === 'boundary') {
+      if (by === 'region') {
+        if (!String(o.expr).trim()) throw Error('Say where to split cells, for example x > 0.2 && x < 0.5.');
+        const E = MR.expr(o.expr),
+          g = S ? S.g : MR.geometry(m);
+        for (let c = 0; c < nc; c++) v[c] = E({ x: g.cx[c], y: g.cy[c], z: g.cz[c], t: 0 }) ? 1 : 0;
+      } else {
+        const z = m.zones.find(z => z.name === o.zone);
+        if (!z) throw Error('Choose the boundary whose cells should be split.');
+        for (let f = z.start; f < z.start + z.count; f++) v[owner[f]] = 1;
+        for (let k = 1; k < Math.max(1, num(o.layers, 2)); k++) {
+          const w = v.slice();
+          for (let f = 0; f < nInt; f++) if (w[owner[f]] || w[neigh[f]]) v[owner[f]] = v[neigh[f]] = 1;
+        }
+      }
+    } else {
+      if (!S || !S.inited || !S.iter) throw Error('Run the case first. The solution shows where smaller cells are needed.');
+      if (by === 'yplus') {
+        const lim = Math.max(num(o.limit, 5), 1e-9);
+        if (!S.turb) throw Error('Wall y+ needs a turbulence model.');
+        for (let f = nInt; f < nf; f++) if (S.kind[f - nInt] === MR.KIND.wall && S.yp[f - nInt] > lim) v[owner[f]] = 1;
+      } else {
+        const F = S.field(o.field).c;
+        if (by === 'value') {
+          const lo = num(o.lo, -Infinity),
+            hi = num(o.hi, Infinity);
+          for (let c = 0; c < nc; c++) v[c] = F[c] >= lo && F[c] <= hi ? 1 : 0;
+        } else {
+          ranked = true;
+          for (let f = 0; f < nInt; f++) {
+            const P = owner[f],
+              N = neigh[f],
+              d = F[N] - F[P];
+            if (by === 'curvature') {
+              v[P] += d;
+              v[N] -= d;
+            } else {
+              v[P] = Math.max(v[P], Math.abs(d));
+              v[N] = Math.max(v[N], Math.abs(d));
+            }
+          }
+          if (by === 'curvature') for (let c = 0; c < nc; c++) v[c] = Math.abs(v[c]);
+        }
+      }
+    }
+    const T = m.adapt || new Tree(m);
+    T.sync();
+    const ops = new Int8Array(nc),
+      deep = c => T.cl[T.leaf[c]],
+      level = Math.max(1, Math.min(6, Math.round(num(o.level, 2))));
+    let split = 0,
+      merge = 0;
+    if (ranked) {
+      const rank = Array.from({ length: nc }, (_, c) => c).sort((a, b) => v[b] - v[a]),
+        want = Math.round((nc * Math.min(100, Math.max(0, num(o.share, 10)))) / 100),
+        back = Math.round((nc * Math.min(100, Math.max(0, num(o.merge, 0)))) / 100);
+      for (let i = 0; i < want && i < nc; i++) if (v[rank[i]] > 0 && deep(rank[i]) < level) (ops[rank[i]] = 1), split++;
+      for (let i = nc - 1; i >= nc - back && i >= 0; i--) if (!ops[rank[i]] && deep(rank[i]) > 0) (ops[rank[i]] = -1), merge++;
+    } else for (let c = 0; c < nc; c++) if (v[c] && deep(c) < level) (ops[c] = 1), split++;
+    const more = m.dim === 2 ? 3 : 7;
+    return { S, m, T, ops, split, merge, nc, after: nc + more * split - Math.floor((merge * more) / (more + 1)) };
+  }
+  Object.assign((MR.commands = MR.commands || {}), {
+    'adapt.mark'(ctx, o = {}) {
+      const w = wishes(ctx, { ...OPTIONS, ...o });
+      return { cells: w.nc, split: w.split, merge: w.merge, after: w.after };
+    },
+    'adapt.run'(ctx, o = {}) {
+      o = { ...OPTIONS, ...o };
+      const w = wishes(ctx, o),
+        most = Math.max(100, num(o.most, 100000));
+      if (!w.split && !w.merge) return { cells: w.nc, before: w.nc, split: 0, merge: 0 };
+      if (w.after > most) throw Error('That would make about ' + w.after.toLocaleString('en-US') + ' cells, more than the limit of ' + most.toLocaleString('en-US') + '. Split fewer cells or raise the limit.');
+      w.T.change(w.ops, false);
+      const m = w.T.make();
+      if (w.S && w.S.inited) {
+        moveSolver(w.S, m);
+        ctx.setMesh(m, { state: w.S.state() });
+      } else ctx.setMesh(m, {});
+      return { cells: m.nc, before: w.nc, split: w.split, merge: w.merge };
+    },
+  });
+
+  /* ================= on the page (the worker stops here) ================= */
+  if (typeof document === 'undefined') return;
+  const ui = { box: null, app: null, o: MR.adaptDefaults(), note: '', bad: '', busy: false, rounds: 3, its: 100 };
+  const WHY = [
+    ['gradient', 'Gradient'],
+    ['curvature', 'Curvature'],
+    ['value', 'Value Range'],
+    ['yplus', 'Wall y+'],
+    ['region', 'Region'],
+    ['boundary', 'Boundary'],
+  ];
+  function fieldsNow() {
+    const s = ui.app.setup;
+    return MR.schema.fields.filter(f => {
+      if (f.wall || /coordinate|volume$|^y-plus|^wall-|skin|heat-flux/.test(f.id)) return false;
+      try {
+        return !f.show || f.show(s, ui.app.geo);
+      } catch (e) {
+        return false;
+      }
+    });
+  }
+  async function go(what) {
+    const { app } = ui,
+      say = n => n.toLocaleString('en-US');
+    ui.busy = true;
+    ui.bad = ui.note = '';
+    paint();
+    try {
+      if (what === 'mark') {
+        const r = await app.call('adapt.mark', ui.o);
+        ui.note = r.split || r.merge ? `${say(r.split)} cells would be split${r.merge ? ` and ${say(r.merge)} merged` : ''}: from ${say(r.cells)} to about ${say(r.after)}.` : 'No cell meets this criterion.';
+      } else {
+        const N = what === 'auto' ? Math.max(1, Math.round(num(ui.rounds, 3))) : 1;
+        for (let k = 0; k < N; k++) {
+          const r = await app.call('adapt.run', ui.o);
+          ui.note = r.split || r.merge ? `The mesh went from ${say(r.before)} to ${say(r.cells)} cells. The solution was carried over.` : 'No cell meets this criterion, so the mesh is unchanged.';
+          app.log('Mesh adaption: ' + ui.note, 'ok');
+          paint();
+          if (what !== 'auto') break;
+          const d = await app.run({ iters: Math.max(1, Math.round(num(ui.its, 100))) });
+          if (d && d.why !== 'finished' && d.why !== 'converged') break;
+        }
+      }
+    } catch (e) {
+      ui.bad = e.message;
+    }
+    ui.busy = false;
+    paint();
+  }
+  function paint() {
+    const { box, app, o } = ui;
+    if (!box || !app || !app.setup || !app.geo) return;
+    const { h } = app,
+      row = (id, label, ctl, help) => h('div.row', {}, h('label', { for: id }, label), h('div.ctl', {}, ctl), ...(help ? [h('div.help', {}, help)] : [])),
+      menu = (id, list, now, f) => {
+        const s = h('select.in', { id, onchange: e => (f(e.target.value), paint()) }, ...list.map(q => h('option', { value: q[0] }, q[1])));
+        s.value = now;
+        return s;
+      },
+      box1 = (id, k, extra) => h('input.in', { id, value: String(o[k] ?? ''), autocomplete: 'off', spellcheck: 'false', onchange: e => ((o[k] = e.target.value.trim()), (ui.note = '')), ...extra }),
+      steady = app.setup.general.time !== 'transient',
+      ranked = o.by === 'gradient' || o.by === 'curvature',
+      F = fieldsNow(),
+      Z = app.geo.zones;
+    if (!F.some(f => f.id === o.field) && F.length) o.field = F[0].id;
+    if (!Z.some(z => z.name === o.zone) && Z.length) o.zone = (Z.find(z => z.type === 'wall') || Z[0]).name;
+    const kids = [
+      h('p.lead', {}, 'Splits cells where the solution needs finer ones and keeps the solution while doing so. Cells that were split can be merged back.'),
+      row('ad-by', 'Refinement Criterion', menu('ad-by', WHY, o.by, v => ((o.by = v), (ui.note = '')))),
+    ];
+    if (ranked || o.by === 'value') kids.push(row('ad-f', 'Field', menu('ad-f', F.map(f => [f.id, f.label]), o.field, v => (o.field = v)))); // prettier-ignore
+    if (ranked)
+      kids.push(
+        row('ad-s', 'Cells to Refine, %', box1('ad-s', 'share'), 'The share of all cells to split: those with the largest change to their neighbors.'),
+        row('ad-m', 'Cells to Coarsen, %', box1('ad-m', 'merge'), 'Merges back earlier splits where the change is smallest.'),
+      );
+    if (o.by === 'value') kids.push(row('ad-lo', 'Minimum', box1('ad-lo', 'lo')), row('ad-hi', 'Maximum', box1('ad-hi', 'hi'), 'In SI units. Leave one empty for no limit.'));
+    if (o.by === 'yplus') kids.push(row('ad-y', 'Maximum Allowed y+', box1('ad-y', 'limit'), 'Wall cells above this are split.'));
+    if (o.by === 'region') kids.push(row('ad-x', 'Cells Where', box1('ad-x', 'expr', { placeholder: 'x > 0.2 && x < 0.5' }), 'A condition on x, y and z of the cell centers, in meters.'));
+    if (o.by === 'boundary') kids.push(row('ad-z', 'Boundary', menu('ad-z', Z.map(z => [z.name, z.name]), o.zone, v => (o.zone = v))), row('ad-n', 'Cell Layers', box1('ad-n', 'layers'))); // prettier-ignore
+    kids.push(
+      row('ad-l', 'Maximum Refinement Level', box1('ad-l', 'level'), 'How often one cell may be split. Each split halves its size.'),
+      row('ad-c', 'Maximum Number of Cells', box1('ad-c', 'most')),
+      h('p.note', {}, app.geo.nc.toLocaleString('en-US') + ' cells now.'),
+      h('div.btns', {}, h('button.btn.main', { type: 'button', disabled: ui.busy || app.running, onclick: () => go('adapt') }, 'Adapt'), h('button.btn', { type: 'button', disabled: ui.busy || app.running, onclick: () => go('mark') }, 'Mark')),
+    );
+    if (ui.bad) kids.push(h('p.issue', { role: 'alert' }, ui.bad));
+    else if (ui.note) kids.push(h('p.note', { role: 'status' }, ui.note));
+    if (steady && !['region', 'boundary'].includes(o.by))
+      kids.push(
+        h('h3', {}, 'Automatic Adaption'),
+        row('ad-r', 'Number of Rounds', h('input.in', { id: 'ad-r', value: String(ui.rounds), onchange: e => (ui.rounds = e.target.value) })),
+        row('ad-i', 'Iterations After Each', h('input.in', { id: 'ad-i', value: String(ui.its), onchange: e => (ui.its = e.target.value) })),
+        h('div.btns', {}, h('button.btn', { type: 'button', disabled: ui.busy || app.running, onclick: () => go('auto') }, 'Adapt and Calculate')),
+      );
+    box.replaceChildren(...kids);
+  }
+  (MR.pageExt = MR.pageExt || []).push({
+    id: 'adapt',
+    panel: { group: 'mesh', title: 'Mesh adaption', alias: ['adapt', 'adaptive mesh refinement', 'AMR', 'adaptive refinement', 'gradient adaption', 'y+ adaption', 'refine mesh', 'coarsen', 'mark cells', 'region adaption', 'boundary adaption', 'isovalue adaption'] },
+    mount(el, app) {
+      ui.app = app;
+      ui.box = el;
+      paint();
+    },
+    unmount() {
+      ui.box = null;
+    },
+  });
+  (function join(k) {
+    const app = MR.app;
+    if (!app) return k < 600 ? setTimeout(join, 100, k + 1) : undefined;
+    ui.app = app;
+    for (const e of ['done', 'mesh', 'setup']) app.on(e, paint);
+  })(0);
 })(typeof globalThis !== 'undefined' ? globalThis : self);
