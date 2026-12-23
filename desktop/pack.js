@@ -1,8 +1,9 @@
 /* Makes the packages the launcher installs, and the catalog that lists them.
-   node pack.js <folder to write to> [version]     The engines come from prebuilds/<system>-<processor>/*.node, or from a build made on this computer. */
+   node pack.js [folder to write to, or packages/, which goes into the launcher's installer] [version]     The engines come from prebuilds/<system>-<processor>/*.node, or from a build made on this computer. */
 const fs = require('fs'), path = require('path'), crypto = require('crypto'), { execFileSync } = require('child_process'), zip = require('./zip'), { SHELL } = require('./programs');
-const to = path.resolve(process.argv[2] || 'out/packages'), version = (process.argv[3] || require('./package.json').version).replace(/^v/, ''), all = JSON.parse(fs.readFileSync(path.join(__dirname, 'apps.json'), 'utf8')), app = path.join(__dirname, 'app');
-fs.mkdirSync(to, { recursive: true }); const apps = [];
+const to = path.resolve(process.argv[2] || path.join(__dirname, 'packages')), version = (process.argv[3] || require('./package.json').version).replace(/^v/, ''), all = JSON.parse(fs.readFileSync(path.join(__dirname, 'apps.json'), 'utf8')), app = path.join(__dirname, 'app');
+fs.mkdirSync(to, { recursive: true }); for (const f of fs.readdirSync(to)) if (/-package\.zip$|^catalog\.json$/.test(f)) fs.rmSync(path.join(to, f)); // an older set would go into the installer as well
+const apps = [];
 const walk = (d, at) => fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1)).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name), at + e.name + '/') : [{ name: at + e.name, data: fs.readFileSync(path.join(d, e.name)) }]));
 for (const id of Object.keys(all)) {
   const info = all[id]; if (info.launcher) continue;

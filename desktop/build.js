@@ -29,7 +29,7 @@ html = html.replace(/<link[^>]+fonts\.(googleapis|gstatic)\.com[^>]*>\s*/g, '').
 /* files double-clicked in the file manager arrive as if they had been dropped on the page */
 if (!info.launcher) html = html.replace('</body>', `<script>if (window.shellApp) window.shellApp.onOpen((name, bytes) => { const d = new DataTransfer(); d.items.add(new File([bytes], name)); window.dispatchEvent(new DragEvent('drop', { dataTransfer: d, bubbles: true, cancelable: true })); });</script>\n</body>`);
 fs.writeFileSync(path.join(out, 'index.html'), html);
-fs.writeFileSync(path.join(out, 'shell.json'), JSON.stringify({ id, name: info.name, about: info.about, appId: info.appId, native: info.native, launcher: !!info.launcher, open: info.open, tools: info.tools }, null, 1));
+fs.writeFileSync(path.join(out, 'shell.json'), JSON.stringify({ id, name: info.name, about: info.about, appId: info.appId, native: info.native, launcher: !!info.launcher, open: info.open, tools: info.tools, preferences: info.preferences }, null, 1));
 if (info.launcher) { fs.copyFileSync(path.join(__dirname, 'apps.json'), path.join(out, 'apps.json')); copy(path.join(__dirname, 'icons'), path.join(out, 'icons')); }
 
 /* the multi-core engine, built beforehand in the app's own folder */
@@ -40,6 +40,7 @@ if (info.native && fs.existsSync(built)) {
   for (const f of fs.readdirSync(built)) if (f.endsWith('.node')) { fs.copyFileSync(path.join(built, f), path.join(to, 'build', 'Release', f)); has = true; }
   copy(to, path.join(out, 'native')); // for `npm start`
 }
+if (info.launcher && !fs.existsSync(path.join(__dirname, 'packages'))) console.warn('No packages/ folder, so this launcher only offers what has been released. node pack.js makes one.');
 if (info.native && !has) console.warn('The multi-core engine isn’t built, so this copy runs on one core. See apps/' + id + '/desktop/native.');
 const icon = path.join(__dirname, 'icons', id + '.png'); if (fs.existsSync(icon)) { fs.copyFileSync(icon, path.join(__dirname, 'icon.png')); fs.copyFileSync(icon, path.join(out, 'icon.png')); }
 
@@ -48,7 +49,7 @@ fs.writeFileSync(path.join(__dirname, 'builder.json'), JSON.stringify({
   appId: info.appId, productName: info.name, copyright: 'Copyright © 2026 the Millyard contributors', artifactName: name, asar: true, npmRebuild: false, publish: null,
   extraMetadata: { name: id, productName: info.name, description: info.about, homepage: 'https://github.com/Big-Sweat/millyard', desktopName: id + '.desktop' },
   directories: { output: 'out/' + id, buildResources: 'icons' }, files: ['main.js', 'programs.js', 'zip.js', 'preload.js', 'icon.png', ...(info.launcher ? ['preload-launcher.js', 'launcher-test.js'] : []), 'app/**/*', '!app/native/**'],
-  extraResources: has ? [{ from: 'native', to: 'native' }] : [], fileAssociations: info.files.map((f) => ({ ext: f.ext, name: f.name, role: f.role })),
+  extraResources: [...(has ? [{ from: 'native', to: 'native' }] : []), ...(info.launcher && fs.existsSync(path.join(__dirname, 'packages')) ? [{ from: 'packages', to: 'packages' }] : [])], fileAssociations: info.files.map((f) => ({ ext: f.ext, name: f.name, role: f.role })),
   win: { executableName: id, target: ['nsis'], icon: 'icons/' + id + '.png' }, nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true, shortcutName: info.name },
   mac: { target: ['dmg'], category: 'public.app-category.developer-tools', icon: 'icons/' + id + '.png', identity: '-', hardenedRuntime: false, gatekeeperAssess: false }, // '-' signs it for this machine only: Apple silicon refuses to start anything without a signature
   linux: { executableName: id, target: info.launcher ? ['AppImage', 'deb'] : ['AppImage'], syncDesktopName: true, category: 'Science', icon: 'icons/' + id + '.png', maintainer: 'Millyard contributors <noreply@users.noreply.github.com>', synopsis: info.about }

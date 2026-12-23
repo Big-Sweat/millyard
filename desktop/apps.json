@@ -16,6 +16,7 @@
       { "id": "impact", "name": "Impact", "about": "Drops, crashes and projectiles" },
       { "id": "commands", "name": "Commands", "about": "Typed commands and scripts" }
     ],
+    "preferences": "TR.analyze.sw.prefs()",
     "open": ["cribwork", "step", "stp", "stl", "3mf", "inp", "cdb", "dat", "bdf", "k"],
     "files": [{ "ext": "cribwork", "name": "Cribwork project", "role": "Editor" }]
   },

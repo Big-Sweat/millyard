@@ -1,6 +1,6 @@
 Early version, for learning and for comparing against other tools. **Don't use it to sign off on anything that could hurt someone.**
 
-**Get Millyard.** It's a small launcher that installs, updates and opens the programs.
+**Get Millyard.** It's a small launcher that installs, updates and opens the programs. Cribwork and Rillwork come with it, so installing them needs no internet.
 
 | Computer | File |
 |---|---|
@@ -14,6 +14,6 @@ Early version, for learning and for comparing against other tools. **Don't use i
 - Windows: choose **More info**, then **Run anyway**.
 - Mac: open it once, then go to **System Settings, Privacy & Security** and choose **Open Anyway**.
 
-**Want only one program, or have no internet on that computer?** The files starting with `Cribwork` and `Rillwork` are complete installers that work without Millyard.
+**Want only one program?** The files starting with `Cribwork` and `Rillwork` are complete installers that work without Millyard.
 
-The files ending in `package.zip` and `catalog.json` are what the launcher downloads. `SHA256SUMS.txt` lets you check that a download is the file built here.
+The files ending in `package.zip` and `catalog.json` are what the launcher downloads when there's something newer. `SHA256SUMS.txt` lets you check that a download is the file built here.

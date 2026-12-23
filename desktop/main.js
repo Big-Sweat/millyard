@@ -57,7 +57,7 @@ app.whenReady().then(() => {
     } catch (e) { return new Response('Not found', { status: 404 }); }
   });
   if (launcher) {
-    programs = new lib.Programs({ electron, base, builtIn: JSON.parse(fs.readFileSync(path.join(root, 'apps.json'), 'utf8')), source: testing ? arg('source') : '', tell: (s) => { if (win && !win.isDestroyed()) win.webContents.send('state', s); } });
+    programs = new lib.Programs({ electron, base, builtIn: JSON.parse(fs.readFileSync(path.join(root, 'apps.json'), 'utf8')), source: testing ? arg('source') : '', bundled: path.join(app.isPackaged ? process.resourcesPath : __dirname, 'packages'), tell: (s) => { if (win && !win.isDestroyed()) win.webContents.send('state', s); } });
     if (hand(early ? [early] : process.argv.slice(app.isPackaged ? 1 : 2))) return app.quit();
   }
   if (process.platform === 'darwin' && guest && app.dock) app.dock.setIcon(icon);
@@ -120,14 +120,14 @@ if (launcher) {
   const on = (n, f) => ipcMain.handle('launcher:' + n, (e, ...a) => { if (!programs) return null; return f(...a.map((x) => (typeof x === 'boolean' ? x : String(x)))); });
   on('state', () => programs.state()); on('check', () => { programs.check(); }); on('install', (id) => { programs.install(id); }); on('cancel', (id) => programs.cancel(id)); on('updateAll', () => { programs.updateAll(); }); on('remove', (id) => programs.remove(id));
   on('open', (id, start) => programs.open(id, { start })); on('shortcut', (id, yes) => (yes ? programs.link(id, 'desk') : programs.unlink(id))); on('auto', (yes) => programs.setAuto(yes));
-  on('folder', (id) => { const h = programs.installed(id); if (h) shell.openPath(h.dir); }); on('page', (what) => shell.openExternal(what === 'news' && programs.release ? programs.release.page : what === 'self' ? lib.PAGE + '/releases' : lib.PAGE));
+  on('folder', (id) => { const h = programs.installed(id); if (h) shell.openPath(h.dir); }); on('page', (what) => shell.openExternal(what === 'news' && programs.release && programs.release.page ? programs.release.page : what === 'self' ? lib.PAGE + '/releases' : lib.PAGE));
 }
 
 function menu() {
   const mac = process.platform === 'darwin', dev = [{ role: 'reload' }, { role: 'toggleDevTools' }];
   return Menu.buildFromTemplate([
     ...(mac ? [{ role: 'appMenu' }] : []),
-    { label: 'File', submenu: [mac ? { role: 'close' } : { role: 'quit' }] },
+    { label: 'File', submenu: [...(info.preferences ? [{ label: 'Preferences…', accelerator: 'CmdOrCtrl+,', registerAccelerator: false, click: () => { if (win) win.webContents.executeJavaScript(info.preferences).catch(() => {}); } }, { type: 'separator' }] : []), mac ? { role: 'close' } : { role: 'quit' }] },
     { role: 'editMenu' },
     { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn', accelerator: 'CmdOrCtrl+=' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' }, { type: 'separator' }, ...dev] },
     { role: 'windowMenu' },

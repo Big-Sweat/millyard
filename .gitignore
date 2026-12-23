@@ -9,3 +9,4 @@ desktop/icon.png
 *.log
 .DS_Store
 desktop/prebuilds/
+desktop/packages/
