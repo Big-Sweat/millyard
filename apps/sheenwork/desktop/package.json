@@ -1,0 +1,21 @@
+{
+  "name": "sheenwork-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop shell for Sheenwork",
+  "author": "Millyard contributors",
+  "license": "MIT OR Apache-2.0",
+  "main": "main.js",
+  "scripts": {
+    "start": "node build.js && electron .",
+    "test": "node build.js && electron . --self-test",
+    "dist": "node build.js && electron-builder --config builder.json --publish never"
+  },
+  "devDependencies": {
+    "@fontsource/barlow": "^5.2.0",
+    "@fontsource/barlow-semi-condensed": "^5.2.0",
+    "electron": "^45.8.0",
+    "electron-builder": "^26.18.0"
+  },
+  "homepage": "https://github.com/Big-Sweat/millyard"
+}

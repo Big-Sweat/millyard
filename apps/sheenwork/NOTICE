@@ -1,0 +1,12 @@
+Sheenwork, part of Millyard
+Copyright 2026 Big-Sweat and the Millyard contributors
+
+Licensed under either the MIT License or the Apache License 2.0, at your option.
+
+These parts come from other people and keep their own licenses:
+
+  vendor/occt-import-js.*                 occt-import-js by Viktor Kovacs, with Open CASCADE Technology.
+                                          LGPL-2.1, see the license files beside them. Used unmodified, as separate
+                                          files that can be replaced. Source: https://github.com/kovacsv/occt-import-js
+  Almond reference data in js/bench.js    Austin RCS Benchmark Suite. See vendor/austin-rcs-benchmarks-LICENSE.txt
+  Barlow fonts (desktop builds only)      The Barlow Project Authors. SIL Open Font License 1.1.
