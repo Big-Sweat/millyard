@@ -104,6 +104,7 @@
       for (let m = p0; m < p1; m++) { const row = who[m]; if (row < lo || row >= hi) continue; const o = 2 * (row - lo) * N; for (let v = q0; v < q1; v++) { const a = o + 2 * who[v], c = 2 * (3 * (m - p0) + v - q0); Z[a] += acc[c]; Z[a + 1] += acc[c + 1]; if (zs) { Z2[a] += ac2[c]; Z2[a + 1] += ac2[c + 1]; } } }
     };
     for (let b; (b = w.next()) * ROWS < N; ) {
+      if (S && Atomics.load(S, 0)) break; // stopped: the gate after this says so
       const lo = b * ROWS, hi = Math.min(N, lo + ROWS), size = 2 * (hi - lo) * N; Z.fill(0, 0, size); if (zs) Z2.fill(0, 0, size);
       for (let u = 2 * lo; u < 2 * hi; u++) { const p = tri[u]; if (seen[p] === b) continue; seen[p] = b; const c = m.x.far(geo, p, lo, hi, zp, z2, list); for (let i = 0; i < c; i++) pair(p, near[i], lo, hi); }
       if (zs) m.x.coated(hi - lo, N, ...Gc, zr, zi, yr, yi, zp, z2, wk);
