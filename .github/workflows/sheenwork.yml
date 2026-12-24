@@ -1,7 +1,8 @@
-# Builds Sheenwork's own installers for Windows and Apple silicon, and tries each on the machine that made it. The files stay with the run; nothing is released.
+# Tests Sheenwork whenever it changes, on main or in a pull request: builds its installers for Windows and Apple silicon, and tries each on the machine that made it. The files stay with the run; nothing is released.
 name: Sheenwork
 on:
-  push: { branches: [sheenwork], paths: ['apps/sheenwork/**', '.github/workflows/sheenwork.yml'] }
+  push: { branches: [main], paths: ['apps/sheenwork/**', '.github/workflows/sheenwork.yml'] }
+  pull_request: { paths: ['apps/sheenwork/**', '.github/workflows/sheenwork.yml'] }
   workflow_dispatch:
 permissions:
   contents: read

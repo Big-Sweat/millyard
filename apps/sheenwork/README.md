@@ -23,7 +23,7 @@ It uses every processor thread. Full-wave solves of more than 4,000 unknowns als
     cd desktop && npm test                         # opens the app unseen, solves, runs the checks, works the controls
     cd desktop && npm run dist                     # an installer for this computer, in desktop/out
 
-The installers aren't signed, so Windows and Mac warn before opening them the first time. A Mac installer has to be made on a Mac; `.github/workflows/sheenwork.yml` makes both on GitHub when the `sheenwork` branch is pushed.
+The installers aren't signed, so Windows and Mac warn before opening them the first time. A Mac installer has to be made on a Mac; `.github/workflows/sheenwork.yml` makes and tests both on GitHub when Sheenwork changes on `main` or in a pull request, or when started by hand.
 
 If `npm install` skips Electron's download step, run `node node_modules/electron/install.js` in `desktop`.
 
