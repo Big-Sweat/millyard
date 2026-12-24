@@ -1,0 +1,51 @@
+# Builds Sheenwork's own installers for Windows and Apple silicon, and tries each on the machine that made it. The files stay with the run; nothing is released.
+name: Sheenwork
+on:
+  push: { branches: [sheenwork], paths: ['apps/sheenwork/**', '.github/workflows/sheenwork.yml'] }
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: { group: "sheenwork-${{ github.ref }}", cancel-in-progress: true }
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, label: windows-x64, flags: --win --x64 }
+          - { os: macos-latest, label: mac-apple-silicon, flags: --mac --arm64 }
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { shell: bash, working-directory: apps/sheenwork } }
+    env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Engine tests
+        run: node tests/all.js
+      - name: Accuracy checks
+        run: node tests/verify/run.js
+      - name: Get the desktop tools
+        working-directory: apps/sheenwork/desktop
+        run: npm ci --no-audit --no-fund && { test -d node_modules/electron/dist || node node_modules/electron/install.js; }
+      - name: Build the installer
+        working-directory: apps/sheenwork/desktop
+        run: node build.js && npx electron-builder --config builder.json --publish never ${{ matrix.flags }}
+      - name: Open the app, solve, and work the controls
+        working-directory: apps/sheenwork/desktop
+        run: |
+          case "${{ runner.os }}" in
+            Windows) ./out/win-unpacked/sheenwork.exe --self-test --minutes=20 "--step=$(cygpath -w ../tests/boss-plate.step)" > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+            macOS) ./out/mac-arm64/Sheenwork.app/Contents/MacOS/Sheenwork --self-test --minutes=20 "--step=$PWD/../tests/boss-plate.step" > "$RUNNER_TEMP/self.log" 2>&1 || true ;;
+          esac
+          grep SELF-TEST "$RUNNER_TEMP/self.log" || { tail -40 "$RUNNER_TEMP/self.log"; exit 1; }
+          grep -q 'SELF-TEST {"ok":true' "$RUNNER_TEMP/self.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheenwork-${{ matrix.label }}
+          path: |
+            apps/sheenwork/desktop/out/*.exe
+            apps/sheenwork/desktop/out/*.dmg
+          if-no-files-found: error
